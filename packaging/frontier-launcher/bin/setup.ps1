@@ -341,7 +341,7 @@ function Get-SystemStatus($Adapters, $Modules, [string]$Checks) {
                     $v = ([int]$Matches[1] % 10) * 10000 + [int]$Matches[2]
                     $version = ($v / 100).ToString('F2', [Globalization.CultureInfo]::InvariantCulture)
                 }
-                $old = $version -match '^(\d{3})\.\d+$' -and [int]$Matches[1] -lt 572
+                $old = $version -match '^(\d{3})\.(\d{2})$' -and (([int]$Matches[1] * 100 + [int]$Matches[2]) -lt 62101)
             }
             $stale = $false
             if ($adapter.DriverDate) {
@@ -354,7 +354,7 @@ function Get-SystemStatus($Adapters, $Modules, [string]$Checks) {
                 } catch { }
             }
             if ($old -or $stale) {
-                $why = if ($old) { 'below 572.00' } else { 'over 180 days old' }
+                $why = if ($old) { 'below 621.01' } else { 'over 180 days old' }
                 $warnings += "Update the $name driver ($version is $why)."
             }
         }

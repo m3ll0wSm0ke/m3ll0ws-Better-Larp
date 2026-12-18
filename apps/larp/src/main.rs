@@ -30,6 +30,7 @@ mod prompt_switch;
 mod run;
 mod settings_schema;
 mod shader;
+mod spawn_spot;
 mod subrender;
 mod thread_policy;
 mod title_opt;
@@ -400,6 +401,12 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
+        /// Unified v0.7.0 `lmb.toml` config file path (fallback: `LARP_CONFIG`).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Atomic JSON startup/prewarm progress file path (fallback: `LARP_PROGRESS_FILE`).
+        #[arg(long, value_name = "PATH")]
+        progress_file: Option<PathBuf>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -614,21 +621,31 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            config,
+            progress_file,
             title_args,
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside larp.exe as its own
-            // dependency. A proxy or mod reads the process' name once, in its
-            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
-            // be in place by then, or a patch gated on that name stays off.
+            let active_cfg = larp_hle::settings::lmb_config::resolve_active_path(config.as_deref());
+            larp_gpu::bug_bundle::set_lmb_config_path(active_cfg.clone());
+            larp_gpu::bug_bundle::set_runtime_meta_provider(collect_host_runtime_meta);
+            larp_hle::settings::lmb_config::set_active_path(active_cfg);
+            if let Some(pf) = progress_file.as_deref() {
+                if !pf.as_os_str().is_empty() {
+                    // SAFETY: startup single-threaded before worker threads spawn.
+                    unsafe { std::env::set_var("LARP_PROGRESS_FILE", pf) };
+                }
+            }
+            larp_gpu::progress::init_from_env();
+            larp_gpu::progress::emit("starting", 0, 0, "Starting engine...");
+            // Establish the host name and all configuration seeds before a proxy DLL
+            // or the NVIDIA probe can observe them in its initialization routine.
             let host = execute.then(host_name::apply);
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
                 mods::load_xinput()?;
             }
-            // The start options chosen in the settings menu, where the
-            // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            #[cfg(windows)]
+            larp_hle::settings::shader_heap_is(nvprofile::startup_shader_heap(), nvprofile::running_heap_mb);
             let deferred = host.map(|host| {
                 // Load early mods before `advisor::check()` (which pulls in `nvapi64.dll` ->
                 // `winmm.dll` proxies like OptiScaler; loading mods first avoids re-entrant
@@ -848,5 +865,28 @@ mod view_limit_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+fn collect_host_runtime_meta() -> larp_gpu::bug_bundle::HostRuntimeMeta {
+    let (gpu_name, driver_version) = match advisor::detected_gpu() {
+        Some((g, d)) => (Some(g), d),
+        None => (None, None),
+    };
+    let driver_outdated = driver_version
+        .as_deref()
+        .and_then(advisor::parse_nvidia_driver_version)
+        .is_some_and(advisor::is_nvidia_driver_outdated);
+    #[cfg(windows)]
+    let nv_heap_mb = nvprofile::running_heap_mb().flatten();
+    #[cfg(not(windows))]
+    let nv_heap_mb = None;
+    larp_gpu::bug_bundle::HostRuntimeMeta {
+        winmm_proxy: mods::winmm_proxy_loaded(),
+        mfg_loaded: mods::mfg_loaded(),
+        gpu_name,
+        driver_version,
+        driver_outdated,
+        nv_heap_mb,
     }
 }

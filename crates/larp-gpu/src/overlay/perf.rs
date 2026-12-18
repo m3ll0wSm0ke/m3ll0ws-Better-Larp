@@ -126,6 +126,9 @@ fn poll_key() {
         let down = |vk| unsafe { GetAsyncKeyState(vk) < 0 };
         let held = down(0x78);
         key(held, held && [0x10, 0xA0, 0xA1].into_iter().any(down));
+        if !bench() {
+            crate::hdrshot::key_state(down(0x7A));
+        }
     }
 }
 

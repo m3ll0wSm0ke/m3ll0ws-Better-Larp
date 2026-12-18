@@ -17,7 +17,7 @@
 //! ray reconstruction.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::object::This;
 
@@ -36,7 +36,7 @@ const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
 /// Frames a G-buffer seen stays good for the upscaling (its targets are the
 /// same textures from frame to frame; this drops a set the title stopped
 /// binding: a menu, a load).
-pub(crate) const FRESH_FRAMES: u64 = 8;
+pub(crate) const FRESH_FRAMES: u64 = 1;
 
 /// Whether a render target set (eight colour formats, then depth's) is the
 /// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
@@ -101,6 +101,9 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
 /// takes them, `slots` the title's resources in the colour slots (0 where
 /// none). Kept if they are the G-buffer.
@@ -137,13 +140,64 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         SMALLER_PASSED.fetch_add(1, Relaxed);
         return;
     }
+    for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
+        target.store(resource, Relaxed);
+    }
     *slot = Some(seen);
 }
 
 /// Forgets the G-buffer seen: at the title's frame reset and when its upscaler context goes, the
 /// targets are made again (a stale one kept ray reconstruction off).
 pub(crate) fn clear() {
-    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    for target in &GUIDE_TARGETS {
+        target.store(0, Relaxed);
+    }
+    *seen = None;
+}
+
+static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// The guide slot title resource `resource` is bound to in the G-buffer kept, while binds are watched.
+pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+    if resource == 0 || !watching() {
+        return None;
+    }
+    GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+}
+
+/// Whether a title entry taking a guide target to the undefined layout keeps the host layout: no discard flag
+/// and host memory of its own, so ray reconstruction still samples the guide written this frame.
+pub(crate) fn keeps_guide_layout(layout: [u32; 2], flags: u32, guide: bool, pooled: bool, aliased: bool) -> bool {
+    const UNDEFINED: u32 = u32::MAX;
+    const DISCARD: u32 = 1;
+    guide && !pooled && !aliased && flags & DISCARD == 0 && layout[0] != UNDEFINED && layout[1] == UNDEFINED
+}
+
+static GUIDES_PLANNED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(crate) fn guides_planned() {
+    GUIDES_PLANNED.store(crate::frame::current(), Relaxed);
+}
+
+static GUIDE_DISCARDS: AtomicU64 = AtomicU64::new(0);
+
+/// Logs, rate limited, a title entry taking the target of guide `slot` to the undefined layout.
+pub(crate) fn guide_discarded(slot: usize, layout: [u32; 2], kept: bool, list: u64) {
+    let seen = GUIDE_DISCARDS.fetch_add(1, Relaxed);
+    if seen < 8 || seen % 4096 == 0 {
+        let frame = crate::frame::current();
+        tracing::info!(
+            slot,
+            ?layout,
+            kept,
+            list,
+            frame,
+            planned_this_frame = GUIDES_PLANNED.load(Relaxed) == frame,
+            seen = seen + 1,
+            "DLSS Ray Reconstruction: the title took a guide target to the undefined layout"
+        );
+    }
 }
 
 /// Frames the largest G-buffer seen is kept over smaller ones ([`targets_bound`]).
@@ -204,6 +258,20 @@ mod tests {
         assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 0, 0, 45]));
         assert!(!is_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 45]));
         assert!(!is_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 45]));
+    }
+
+    #[test]
+    fn only_a_guide_with_memory_of_its_own_keeps_its_layout_over_a_title_undefined_entry() {
+        let undefined = u32::MAX;
+        assert!(keeps_guide_layout([1, undefined], 0, true, false, false));
+        assert!(keeps_guide_layout([2, undefined], 0, true, false, false));
+        assert!(!keeps_guide_layout([1, undefined], 1, true, false, false));
+        assert!(!keeps_guide_layout([1, undefined], 0, false, false, false));
+        assert!(!keeps_guide_layout([1, undefined], 0, true, true, false));
+        assert!(!keeps_guide_layout([1, undefined], 0, true, false, true));
+        assert!(!keeps_guide_layout([undefined, undefined], 0, true, false, false));
+        assert!(!keeps_guide_layout([undefined, 2], 0, true, false, false));
+        assert!(!keeps_guide_layout([1, 2], 0, true, false, false));
     }
 
     #[test]

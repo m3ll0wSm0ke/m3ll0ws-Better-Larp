@@ -22,7 +22,7 @@ pub const SHADER_DISK_CACHE_UNLIMITED: u32 = u32::MAX;
 pub const MIN_DXCACHE_MB: u32 = 4096;
 pub const MAX_DXCACHE_MB: u32 = 1_048_576;
 /// The disk cache size set with the folder unless another is asked for, MiB.
-pub const DEFAULT_DXCACHE_MB: u32 = 10240;
+pub const DEFAULT_DXCACHE_MB: u32 = 16384;
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn the_size_comes_with_the_folder_unless_one_is_asked_for() {
         assert_eq!(default_dxcache_cap(true, &[]), Some((SHADER_DISK_CACHE_MAX_SIZE_SETTING, DEFAULT_DXCACHE_MB)));
-        assert_eq!(default_dxcache_cap(true, &[(0x0005_F543, 2)]), Some((SHADER_DISK_CACHE_MAX_SIZE_SETTING, 10240)));
+        assert_eq!(default_dxcache_cap(true, &[(0x0005_F543, 2)]), Some((SHADER_DISK_CACHE_MAX_SIZE_SETTING, 16384)));
         assert_eq!(default_dxcache_cap(true, &[(SHADER_DISK_CACHE_MAX_SIZE_SETTING, u32::MAX)]), None);
         assert_eq!(default_dxcache_cap(false, &[]), None);
     }

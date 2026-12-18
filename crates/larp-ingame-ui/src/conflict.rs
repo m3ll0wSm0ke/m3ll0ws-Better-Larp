@@ -48,7 +48,7 @@ impl Conflict {
                 s.known(SettingId::RayReconstruction) == Some(value::ON)
                     && s
                         .known(SettingId::Upscaler)
-                        .is_some_and(|u| u != value::UPSCALER_DLSS)
+                        .is_some_and(|u| u != value::UPSCALER_DLSS && u != value::UPSCALER_DLSS_RR)
             }
             Conflict::Fixed60TripleFg => {
                 s.known(SettingId::Refresh) == Some(value::FPS_60)

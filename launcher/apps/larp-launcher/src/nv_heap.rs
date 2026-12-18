@@ -66,7 +66,7 @@ impl Record {
         value: Option<u32>,
     ) -> Result<Self> {
         ensure!(
-            matches!(leaf, "larp.exe" | "larp-znver5.exe")
+            matches!(leaf, "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe")
                 && !adapter.is_empty()
                 && matches!(target, None | Some(1024 | 2048))
         );
@@ -161,7 +161,7 @@ impl Record {
             Win32::{
                 Foundation::*,
                 System::Threading::*,
-                UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
+                UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
             },
             core::{HSTRING, PCWSTR, w},
         };
@@ -179,7 +179,8 @@ impl Record {
                 lpFile: PCWSTR(file.as_ptr()),
                 lpParameters: PCWSTR(args.as_ptr()),
                 lpDirectory: PCWSTR(cwd.as_ptr()),
-                nShow: SW_HIDE.0,
+                // Use SW_SHOWNORMAL (never SW_HIDE) on elevated runas to avoid AV/EDR heuristics.
+                nShow: SW_SHOWNORMAL.0,
                 ..Default::default()
             };
             unsafe {
@@ -208,7 +209,7 @@ fn take_tool(
     r: &mut discover::Release,
 ) -> Result<(PathBuf, &'static str, fs::File)> {
     ensure!(
-        r.legacy && r.exe.file_name().is_some_and(|n| n == leaf),
+        (r.legacy || r.is_v07) && r.exe.file_name().is_some_and(|n| n == leaf),
         "NVIDIA profile unavailable for this build"
     );
     let tool = root.join("bin/larp.exe");
@@ -222,6 +223,7 @@ fn take_tool(
         match leaf {
             "larp.exe" => "",
             "larp-znver5.exe" => " --exe larp-znver5.exe",
+            "larp-alderlake.exe" => " --exe larp-alderlake.exe",
             _ => bail!("unknown profile"),
         },
         guard,
@@ -231,12 +233,10 @@ fn take_tool(
 pub fn query(root: &Path, leaf: &str) -> Result<Option<u32>> {
     run_query(root, leaf, verified_tool(root, leaf)?)
 }
-// Transfer the verified handle into the startup probe. Never reopen or hash
-// the executable between verification and the read-only profile query.
 #[cfg(windows)]
 pub fn open(root: &Path) -> Result<(discover::Release, Option<Probe>)> {
     let mut r = discover::verify_for_launch(root)?;
-    let probe = if r.legacy {
+    let probe = if r.legacy || r.is_v07 {
         let leaf = r
             .exe
             .file_name()

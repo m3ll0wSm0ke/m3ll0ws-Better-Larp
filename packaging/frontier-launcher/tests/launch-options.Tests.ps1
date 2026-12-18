@@ -45,6 +45,7 @@ foreach ($name in 'Find-MfgUnlockerDll', 'Test-MfgUnlockerDll', 'Get-MfgUnlocker
     . (Get-TestFunction $setup $name)
 }
 . (Get-TestFunction $launch 'Get-GameFrameGenSettings')
+. (Get-TestFunction $launch 'Get-ChosenFrameGenerator')
 . (Get-TestFunction $launch 'Resolve-FrameGeneratorGuard')
 . (Get-TestFunction $setup 'Test-Streamline')
 . (Get-TestFunction $launch 'Set-FrameGenerationEnvironment')
@@ -87,11 +88,12 @@ $runtimeOn = @('LARP_RT_OWN_COMPACTION', 'LARP_TABLE_MEMO', 'LARP_BUDGET_ZERO_AT
     'LARP_DSTORAGE_LOW_IO_PRIO', 'LARP_LIGHTING_SPLIT_4WAY', 'LARP_PSO_IDLE_HYDRATE',
     'LARP_HOST_BOUNDED_REAP', 'LARP_REGIONS_SEQLOCK', 'LARP_WCDEMAND_FAST',
     'LARP_PACKFILE_CACHE', 'LARP_DEFERRED_DRAIN', 'LARP_XMEM_LAZY_COMMIT')
-$runtimeOff = @('LARP_DEEP_BARRIERS', 'LARP_CARD_CLOCK', 'LARP_COPY_MEMO', 'LARP_DESC_WAIT_ON_ADDR', 'LARP_SENDPREP',
+$runtimeOff = @('LARP_DEEP_BARRIERS', 'LARP_CARD_CLOCK', 'LARP_COPY_MEMO', 'LARP_SENDPREP',
     'LARP_FIX_BOUND_SPLIT_RENDER_RES', 'LARP_READONLY_EXTENT_CACHE', 'LARP_GPU_UNTILE_SW4KB',
     'LARP_NATIVE_FENCE_WAIT', 'LARP_FILL_AT_CLOSE',
     'LARP_HOST_OFFLOCK_PREP', 'LARP_SUBMIT_PHASE_CLOCKS', 'LARP_RECOMP_TUPDATE_OPT', 'LARP_TUPDATE_JOB_TRACE')
 $runtimeNull = [ordered]@{
+    LARP_DESC_WAIT_ON_ADDR = '0'
     LARP_SLOW_SUBMIT_MS = '25'
     LARP_CS_SPIN_FLOOR = '400'
     LARP_SUBRENDER_WORKERS = '5'
@@ -109,6 +111,7 @@ $envNames = @(
     'LARP_W6_INPUT', 'LARP_W6_lower', 'LARP_W6_REMOVE', 'LARP_HAPTICS_GAIN_DB',
     'LARP_DS_TRIGGER_STRENGTH', 'LARP_DS_TRIGGERS', 'LARP_DS_HAPTICS',
     'LARP_DS_TRIGGER_RUMBLE', 'LARP_DS_LIGHTBAR', 'LARP_MFG_UNLOCKER',
+    'LARP_DS_SPEAKER', 'LARP_DS_SPEAKER_GAIN_DB', 'LARP_DS_POLICE_RADIO',
     'LARP_FLM3', 'LARP_SL_BUFFERS', 'LARP_FG_BACKEND', 'LARP_FRAME_WARP', 'LARP_FRAME_WARP_BACKEND',
     'LARP_DISPLAY_MODE', 'LARP_RESOLUTION',
     'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE', 'LARP_UPSCALER', 'LARP_DLSS_RR_SCALE', 'LARP_AUDIO_DEVICE_MS',
@@ -116,9 +119,17 @@ $envNames = @(
     'LARP_VIGNETTE', 'LARP_HDR_VIGNETTE',
     'LARP_CONTROLS', 'LARP_VSYNC', 'LARP_NO_TEARING', 'LARP_UNFOCUSED_FPS', 'LARP_OWNED',
     'LARP_FRAME_PACING', 'LARP_FRAME_PACING_FPS', 'LARP_FRAME_CAP', 'LARP_CORES', 'LARP_MIXED_INPUT', 'LARP_DOF',
-    'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_FRAME_GENERATOR', 'LARP_XESS_FG', 'LARP_MFG_UNLOCKER_DLL',
+    'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TTAS_SPIN_CAP', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_FRAME_GENERATOR', 'LARP_XESS_FG', 'LARP_MFG_UNLOCKER_DLL',
     'LARP_HDR', 'LARP_HDR_AUTO', 'LARP_HDR_PAPER_WHITE', 'LARP_HDR_MAX_NITS', 'LARP_HDR_TONEMAP',
-    'LARP_STREAMLINE_DIR', 'LARP_DLSS_PATH'
+    'LARP_STREAMLINE_DIR', 'LARP_DLSS_PATH',
+    'LARP_RR_DENOISER', 'LARP_DLSS_JITTER_32', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
+    'LARP_BIND_PLAN', 'LARP_FRAME_RING_PAGES', 'LARP_FRAME_RING_PAGE_KB', 'LARP_DSP_SILENCE_SKIP',
+    'LARP_DSP_FAST', 'LARP_OPUS_CACHE', 'LARP_OPUS_CACHE_MB', 'LARP_SAFECOPY_VEX128', 'LARP_STAGED_MEMO',
+    'LARP_DESC_BATCH_32', 'LARP_CONST_RAW_SRV_CACHE', 'LARP_PLACED_WORDS_FAST', 'LARP_DSTORAGE_ZLIB_PERSIST',
+    'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB',
+    'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES', 'LARP_SYSDEP_WAIT_MODE',
+    'LARP_SPLIT_CARD', 'LARP_COPY_SLAB', 'LARP_COPY_SLAB_REUSE', 'LARP_COPY_SLAB_BINS',
+    'LARP_COPY_SLAB_BUDGET', 'LARP_BIND_SPARE_TRIM', 'LARP_NATIVE_SETTINGS'
 ) + $runtimeKeys + $audioInputKeys
 function Read-TestRuntime(
     [int64]$RamMb,
@@ -222,13 +233,14 @@ try {
 
     Test-Case 'NVIDIA driver branch uses the last five WDDM digits' {
         $card = @{ Name = 'NVIDIA GeForce'; DriverDate = [datetime]::Today }
-        foreach ($v in '551.86', '31.0.15.5186') {
-            $card.DriverVersion = $v
+        foreach ($pair in @(@('551.86', '551.86'), @('31.0.15.5186', '551.86'), @('572.00', '572.00'), @('576.52', '576.52'),
+                @('32.0.15.7216', '572.16'), @('32.0.15.7652', '576.52'), @('621.00', '621.00'), @('32.0.16.2100', '621.00'))) {
+            $card.DriverVersion = $pair[0]
             $result = Get-SystemStatus $card @() 'on'
             Assert-Equal 1 $result.Warnings.Count
-            Assert-Equal $true $result.Warnings[0].Contains('551.86')
+            Assert-Equal $true $result.Warnings[0].Contains("($($pair[1]) is below 621.01)")
         }
-        foreach ($v in '572.00', '576.52', '621.47', '32.0.15.7216', '32.0.15.7652', '32.0.16.2147') {
+        foreach ($v in '621.01', '621.47', '32.0.16.2101', '32.0.16.2147') {
             $card.DriverVersion = $v
             Assert-Equal 0 (Get-SystemStatus $card @() 'on').Warnings.Count
         }
@@ -350,6 +362,24 @@ try {
         Assert-Equal 'wall' $env:LARP_DS_TRIGGER_RUMBLE
     }
 
+    Test-Case 'DualSense speaker, speaker gain and police radio options reach the engine' {
+        $options = Read-TestOptions $bundled
+        Set-ControllerAndMfgEnvironment $options.Values
+        Assert-Equal $null $env:LARP_DS_SPEAKER
+        Assert-Equal $null $env:LARP_DS_SPEAKER_GAIN_DB
+        Assert-Equal $null $env:LARP_DS_POLICE_RADIO
+        [IO.File]::WriteAllLines($optsIni, @('ds_speaker = off', 'ds_speaker_gain = -6', 'ds_police_radio = off'))
+        $options = Read-TestOptions $optsIni
+        Set-ControllerAndMfgEnvironment $options.Values
+        Assert-Equal '0' $env:LARP_DS_SPEAKER
+        Assert-Equal '-6' $env:LARP_DS_SPEAKER_GAIN_DB
+        Assert-Equal '0' $env:LARP_DS_POLICE_RADIO
+        [IO.File]::WriteAllLines($envIni, @('LARP_DS_SPEAKER = 1', 'LARP_DS_SPEAKER_GAIN_DB = 3'))
+        Set-EnvIni $envIni
+        Assert-Equal '1' $env:LARP_DS_SPEAKER
+        Assert-Equal '3' $env:LARP_DS_SPEAKER_GAIN_DB
+    }
+
     Test-Case 'MFG on and explicit off set the child environment' {
         foreach ($setting in @(@('on', '1'), @('off', '0'))) {
             [IO.File]::WriteAllText($optsIni, ('mfg_unlocker = ' + $setting[0]))
@@ -431,6 +461,9 @@ try {
                 [IO.File]::WriteAllText((Join-Path $streamlineDir $file), '')
             }
             & $launchWith 'auto' '3x' 'skodar' 'NVIDIA GeForce RTX 4070' $emptyOverrides
+            Assert-Equal $null $env:LARP_MFG_UNLOCKER
+            Assert-Equal $null $env:LARP_FG_BACKEND
+            & $launchWith 'on' '3x' 'skodar' 'NVIDIA GeForce RTX 4070' $emptyOverrides
             Assert-Equal '1' $env:LARP_MFG_UNLOCKER
             Assert-Equal 'native' $env:LARP_FG_BACKEND
             & $launchWith 'auto' '2x' 'skodar' 'NVIDIA GeForce RTX 4070' $emptyOverrides
@@ -490,6 +523,54 @@ try {
         }
     }
 
+    Test-Case 'MFG Unlocker auto leaves the unlocker off when Skodar is the frame generator, and on still turns it on' {
+        $binDir = Join-Path $temp 'mfg-skodar-auto\bin'
+        $fgIni = Join-Path $temp 'mfg-skodar-auto.ini'
+        $null = New-Item -ItemType Directory -Force -Path $binDir
+        [IO.File]::WriteAllText((Join-Path $binDir 'winmm.dll'), '')
+        $options = (Read-TestOptions $bundled).Values
+        $clear = { Remove-Item Env:LARP_MFG_UNLOCKER, Env:LARP_MFG_UNLOCKER_DLL, Env:LARP_FRAME_GENERATOR, Env:LARP_FRAME_GENERATION, Env:LARP_FG_BACKEND, Env:LARP_FRAME_WARP -ErrorAction SilentlyContinue }
+        $emptyOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $launchWith = {
+            param($setting, $multiplier, $generator, $gpuName)
+            & $clear
+            $options['mfg_unlocker'] = $setting
+            [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", "frame_generator = $generator"))
+            Set-ControllerAndMfgEnvironment $options $binDir $gpuName (Get-MenuMfgUnlocker $fgIni) (Get-ChosenFrameGenerator $fgIni)
+            Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $emptyOverrides
+        }
+        try {
+            Assert-Equal $true (Test-MfgUnlockerDll $binDir)
+            foreach ($gpuName in 'NVIDIA GeForce RTX 2080', 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 4090') {
+                foreach ($multiplier in '2x', '3x', '4x') {
+                    & $launchWith 'auto' $multiplier 'Skodar ; user choice' $gpuName
+                    Assert-Equal $null $env:LARP_MFG_UNLOCKER
+                    Assert-Equal $null $env:LARP_FG_BACKEND
+                    & $launchWith 'on' $multiplier 'skodar' $gpuName
+                    Assert-Equal '1' $env:LARP_MFG_UNLOCKER
+                    & $launchWith 'off' $multiplier 'skodar' $gpuName
+                    Assert-Equal '0' $env:LARP_MFG_UNLOCKER
+                    & $launchWith 'auto' $multiplier 'default' $gpuName
+                    Assert-Equal '1' $env:LARP_MFG_UNLOCKER
+                }
+            }
+            & $clear
+            $env:LARP_FRAME_GENERATOR = 'skodar'
+            $options['mfg_unlocker'] = 'auto'
+            [IO.File]::WriteAllLines($fgIni, @('frame_generation = 4x', 'frame_generator = default'))
+            Assert-Equal 'skodar' (Get-ChosenFrameGenerator $fgIni)
+            Set-ControllerAndMfgEnvironment $options $binDir 'NVIDIA GeForce RTX 4070' '' (Get-ChosenFrameGenerator $fgIni)
+            Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 4070' $false $emptyOverrides
+            Assert-Equal $null $env:LARP_MFG_UNLOCKER
+            & $clear
+            Assert-Equal 'default' (Get-ChosenFrameGenerator $fgIni)
+            Assert-Equal $true ($launch.Extent.Text.Contains('(Get-MenuMfgUnlocker $gameIniPath) (Get-ChosenFrameGenerator $gameIniPath)'))
+        } finally {
+            & $clear
+            Remove-Item -LiteralPath (Split-Path -Parent $binDir) -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Test-Case 'env.ini has final precedence over launcher choices' {
         [IO.File]::WriteAllLines($envIni, @('LARP_HAPTICS_GAIN_DB = 12', 'LARP_DS_TRIGGER_STRENGTH =', 'LARP_MFG_UNLOCKER = 0'))
         Set-EnvIni $envIni
@@ -531,6 +612,80 @@ try {
         } finally {
             [Environment]::SetEnvironmentVariable('LARP_SKIP_PIPELINES', $null)
             [Environment]::SetEnvironmentVariable('LARP_DOF', $null)
+        }
+    }
+
+    Test-Case 'heat haze off adds its three shaders to LARP_SKIP_PIPELINES after env.ini and keeps the hashes already there' {
+        $applyHeat = Get-TestStatement $launch '^if \(\$opt\[''launcher_heatwave''\]'
+        $environmentOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        . (Get-TestFunction $launch 'Add-SkipPipelines')
+        $heat = '0ae87df57872cddb,a9f81cb27f8acf70,731a39171b568298'
+        try {
+            foreach ($case in @(
+                    @('', $null, $null),
+                    @('launcher_heatwave = on', 'deadbeef00000001', 'deadbeef00000001'),
+                    @('launcher_heatwave = off', $null, $heat),
+                    @('launcher_heatwave = off', 'deadbeef00000001', "deadbeef00000001,$heat"),
+                    @('launcher_heatwave = off', ' deadbeef00000001 , A9F81CB27F8ACF70,DEADBEEF00000001 ', 'deadbeef00000001,a9f81cb27f8acf70,0ae87df57872cddb,731a39171b568298'))) {
+                [IO.File]::WriteAllText($optsIni, $case[0])
+                $opt = (Read-TestOptions $optsIni).Values
+                [Environment]::SetEnvironmentVariable('LARP_SKIP_PIPELINES', $case[1])
+                . $applyHeat
+                Assert-Equal $case[2] $env:LARP_SKIP_PIPELINES
+            }
+            Assert-Equal 'on' (Read-TestOptions $bundled).Values['launcher_heatwave']
+            [IO.File]::WriteAllText($optsIni, 'launcher_heatwave = off')
+            $opt = (Read-TestOptions $optsIni).Values
+            [IO.File]::WriteAllText($envIni, 'LARP_SKIP_PIPELINES = deadbeef00000002')
+            Set-EnvIni $envIni $environmentOverrides
+            . $applyHeat
+            Assert-Equal "deadbeef00000002,$heat" $env:LARP_SKIP_PIPELINES
+            . $applyHeat
+            Assert-Equal "deadbeef00000002,$heat" $env:LARP_SKIP_PIPELINES
+            [IO.File]::WriteAllText($envIni, 'LARP_SKIP_PIPELINES =')
+            Set-EnvIni $envIni $environmentOverrides
+            . $applyHeat
+            Assert-Equal $null $env:LARP_SKIP_PIPELINES
+            $text = $launch.Extent.Text
+            Assert-Equal $true ($text.IndexOf($applyHeat.ToString()) -gt $text.IndexOf('Set-EnvIni (Join-Path'))
+            Assert-Equal $true ($launcher.Extent.Text.Contains("Add-Choice 'launcher_heatwave' 'Heat haze'"))
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_SKIP_PIPELINES', $null)
+        }
+    }
+
+    Test-Case 'Ultra global illumination is off by default and on exports LARP_RT_GI_ULTRA=1' {
+        $applyGi = Get-TestStatement $launch '^if \(\$opt\[''rt_gi_ultra''\]'
+        try {
+            foreach ($case in @(@('', $null), @('rt_gi_ultra = off', $null), @('rt_gi_ultra = on', '1'))) {
+                [Environment]::SetEnvironmentVariable('LARP_RT_GI_ULTRA', $null)
+                [IO.File]::WriteAllText($optsIni, $case[0])
+                $opt = (Read-TestOptions $optsIni).Values
+                . $applyGi
+                Assert-Equal $case[1] $env:LARP_RT_GI_ULTRA
+            }
+            Assert-Equal 'off' (Read-TestOptions $bundled).Values['rt_gi_ultra']
+            Assert-Equal $true ($launcher.Extent.Text.Contains("Add-Choice 'rt_gi_ultra'"))
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_RT_GI_ULTRA', $null)
+        }
+    }
+
+    Test-Case 'RT tuning off leaves LARP_RT_ULTRA unset so the stock denoiser and the saved F10 choice stay in charge' {
+        $applyRt = Get-TestStatement $launch '^if \(\$opt\[''rt_ultra''\]'
+        try {
+            foreach ($case in @(
+                @('', $null, $null), @('rt_ultra = off', $null, $null), @('rt_ultra = crisp', $null, 'crisp'),
+                @('rt_ultra = off', 'raw', 'raw'), @('rt_ultra = crisp', 'max', 'max'))) {
+                [Environment]::SetEnvironmentVariable('LARP_RT_ULTRA', $case[1])
+                [IO.File]::WriteAllText($optsIni, $case[0])
+                $opt = (Read-TestOptions $optsIni).Values
+                . $applyRt
+                Assert-Equal $case[2] $env:LARP_RT_ULTRA
+            }
+            Assert-Equal 'off' (Read-TestOptions $bundled).Values['rt_ultra']
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_RT_ULTRA', $null)
         }
     }
 
@@ -651,20 +806,21 @@ try {
             Assert-Equal $true ($preset.Lines -ccontains 'upscaler_sharpening = off')
             Assert-Equal $true ($preset.Lines -ccontains 'launcher.rt_experimental = off')
             Assert-Equal $true ($preset.Lines -ccontains 'launcher.rt_ultra = off')
-            Assert-Equal $true ($preset.Lines -ccontains 'launcher.dlss_preset = k')
+            Assert-Equal $true ($preset.Lines -ccontains 'launcher.dlss_preset = default')
             Assert-Equal $true ($preset.Lines -ccontains 'upscaler_mode = quality')
         }
         $seriesS = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/Series S.ini')
         Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.rt_ultra = off')
         Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.rt_experimental = off')
-        Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.dlss_preset = k')
+        Assert-Equal $true ($seriesS.Lines -ccontains 'launcher.dlss_preset = default')
         Assert-Equal $true ($seriesS.Lines -ccontains 'upscaler_mode = balanced')
         $highEnd = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/High End PC.ini')
         foreach ($expected in @(
+            'launcher.dlss_preset = default',
             'launcher.rt_ultra = off',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = off',
-            'sync_interval = 2',
+            'launcher.rr_rt_blend = auto',
+            'rr_mode = default',
             'rr_preset = default',
             'world_height_shadow_quality = default',
             'taa = default',
@@ -672,15 +828,17 @@ try {
         )) {
             Assert-Equal $true ($highEnd.Lines -ccontains $expected)
         }
+        Assert-Equal $false ($highEnd.Lines -ccontains 'sync_interval = 2')
+        Assert-Equal $false ($launch.Extent.Text -cmatch "\$env:LARP_DLSS_REACTIVE\s*=\s*'0'")
         $ps5Pro = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/PS5 Pro.ini')
         foreach ($expected in @(
             'launcher._console = x',
             'launcher.resolution = monitor',
             'launcher.streamline = on',
-            'launcher.dlss_preset = k',
+            'launcher.dlss_preset = default',
             'launcher.rt_ultra = off',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = off',
+            'launcher.rr_rt_blend = auto',
             'launcher.weather_fix = on',
             'launcher.hair_tile_shadows = on',
             'launcher.aniso_16 = on',
@@ -690,7 +848,7 @@ try {
             'sync_interval = default',
             'upscaler = dlss-rr',
             'upscaler_mode = quality',
-            'rr_mode = balanced',
+            'rr_mode = default',
             'rr_preset = default',
             'bvh_quality = ultra',
             'global_illumination_quality = high',
@@ -715,7 +873,30 @@ try {
         $packaged = Read-TestOptions $bundled
         Assert-Equal 'off' $packaged.Values['rt_ultra']
         Assert-Equal 'off' $packaged.Values['rt_experimental']
-        Assert-Equal 'k' $packaged.Values['dlss_preset']
+        Assert-Equal 'default' $packaged.Values['dlss_preset']
+    }
+
+    Test-Case 'An explicit DLSS preset reaches the engine and default leaves Auto selected' {
+        $applyPreset = Get-TestStatement $launch '^if \(\$opt\[''dlss_preset''\]'
+        $previousPreset = $env:LARP_DLSS_PRESET
+        $presetIni = Join-Path $temp 'dlss-preset.ini'
+        try {
+            foreach ($preset in 'K', 'M', 'L', 'J', 'default', '') {
+                [Environment]::SetEnvironmentVariable('LARP_DLSS_PRESET', $null)
+                [IO.File]::WriteAllText($presetIni, "dlss_preset = $preset")
+                $opt = (Read-TestOptions $presetIni).Values
+                . $applyPreset
+                $expected = if ($preset -and $preset -ne 'default') { $preset.ToLowerInvariant() }
+                Assert-Equal $expected $env:LARP_DLSS_PRESET
+            }
+
+            $env:LARP_DLSS_PRESET = 'm'
+            $opt['dlss_preset'] = 'k'
+            . $applyPreset
+            Assert-Equal 'm' $env:LARP_DLSS_PRESET
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_DLSS_PRESET', $previousPreset)
+        }
     }
 
     Test-Case 'Skodar backend remains selectable separately from the Streamline toggle' {
@@ -1116,7 +1297,8 @@ try {
         Write-GameSettings $gameIniPath ([ordered]@{ rt_dynamic_shadows = 'off'; rt_lod_light_shadows = 'off' })
         . (Get-TestStatement $launch '^if \(\$Profile\)')
         $rows = Read-GameSettings $gameIniPath
-        foreach ($key in 'rt_ultra', 'rt_experimental', 'rr_rt_blend') { Assert-Equal 'off' $opt[$key] }
+        foreach ($key in 'rt_ultra', 'rt_experimental') { Assert-Equal 'off' $opt[$key] }
+        Assert-Equal 'auto' $opt['rr_rt_blend']
         Assert-Equal 'ultra' (Get-GameSettingValue $rows 'bvh_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'global_illumination_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'reflection_quality')
@@ -1235,6 +1417,25 @@ try {
         $binDir = Join-Path $temp 'warp-bin'
         $emptyOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $fgIni = Join-Path $temp 'warp-settings.ini'
+        foreach ($case in @(
+            @{ Streamline = 'auto'; Multiplier = '2x' },
+            @{ Streamline = 'off'; Multiplier = '2x' },
+            @{ Streamline = 'on' },
+            @{ Streamline = 'on'; Multiplier = 'off' },
+            @{ Streamline = 'on'; Multiplier = '0' },
+            @{ Streamline = 'on'; Multiplier = '2x'; Xess = $true },
+            @{ Streamline = 'on'; Multiplier = '2x'; Expected = 'streamline' },
+            @{ Streamline = 'on'; Multiplier = '4x'; Expected = 'streamline' }
+        )) {
+            Remove-Item Env:LARP_FRAME_WARP, Env:LARP_FRAME_WARP_BACKEND, Env:LARP_FG_BACKEND -ErrorAction SilentlyContinue
+            [IO.File]::WriteAllText($optsIni, "streamline = $($case.Streamline)")
+            $fgLines = @('frame_generator = dlss')
+            if ($case.Multiplier) { $fgLines += "frame_generation = $($case.Multiplier)" }
+            [IO.File]::WriteAllLines($fgIni, $fgLines)
+            $opt = (Read-TestOptions $optsIni).Values
+            Set-FrameGenerationEnvironment $opt $fgIni $binDir '' ([bool]$case.Xess) $emptyOverrides
+            Assert-Equal $case.Expected $env:LARP_FG_BACKEND
+        }
         [IO.File]::WriteAllText($fgIni, 'frame_generator = dlss')
         foreach ($value in 'off', 'on') {
             Remove-Item Env:LARP_FRAME_WARP, Env:LARP_FRAME_WARP_BACKEND, Env:LARP_FG_BACKEND -ErrorAction SilentlyContinue
@@ -1248,8 +1449,9 @@ try {
                 Assert-Equal 'native' $env:LARP_FRAME_WARP_BACKEND
                 Assert-Equal 'native' $env:LARP_FG_BACKEND
             } else {
+                Assert-Equal 'auto' $opt['streamline']
                 Assert-Equal $null $env:LARP_FRAME_WARP
-                Assert-Equal 'streamline' $env:LARP_FG_BACKEND
+                Assert-Equal $null $env:LARP_FG_BACKEND
             }
         }
         Remove-Item Env:LARP_FRAME_WARP, Env:LARP_FRAME_WARP_BACKEND, Env:LARP_FG_BACKEND
@@ -1931,63 +2133,48 @@ try {
         }
     }
 
-    Test-Case 'fast core placement uses free only on Windows Intel hybrid CPUs without an override' {
-        . (Get-TestFunction $launch 'Test-IntelHybridCpu')
-        function Get-ProcessorEfficiencyClasses { $case.Classes }
+    Test-Case 'default cpu_cores leaves LARP_CORES unset for Rust hybrid defaults while honoring no-lpe and overrides' {
         function Get-ChildItem { Get-Item Env:LARP_CORES -ErrorAction SilentlyContinue }
 
         $here = Split-Path -Parent $envIni
         $ToolEnv = Join-Path $here 'tool-env.ini'
         $runtimeDefaults = @{}
-        $intel = 'Intel64 Family 6 Model 183 Stepping 1, GenuineIntel'
-        $amd = 'AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD'
-        $hybrid6 = (@(1) * 6) + (@(0) * 8)
-        $hybrid8 = (@(2) * 8) + (@(1) * 16)
         $previousCores = $env:LARP_CORES
-        $previousCpu = $env:PROCESSOR_IDENTIFIER
         $statements = @(
             '^\$coresFromShell =', '^Get-ChildItem env:LARP_\*', '^if \(\$opt\[''cpu_cores''\] -ne ''fast''\)',
-            '^\$environmentOverrides =', '^if \(\$ToolEnv\)', '^Set-EnvIni \(Join-Path \$here',
-            '^if \(-not \$onLinux -and \$opt\[''cpu_cores''\]'
+            '^\$environmentOverrides =', '^if \(\$ToolEnv\)', '^Set-EnvIni \(Join-Path \$here'
         ) | ForEach-Object { Get-TestStatement $launch $_ }
         try {
             foreach ($case in @(
-                @{ Cpu = $intel; Classes = $hybrid6; Option = 'cpu_cores = fast'; Expected = 'free' },
-                @{ Cpu = $intel; Classes = $hybrid8; Expected = 'free' },
-                @{ Cpu = $intel; Classes = $hybrid8; Option = 'cpu_cores ='; Expected = 'free' },
-                @{ Cpu = $intel; Classes = $hybrid8; Option = 'cpu_cores = default'; Expected = 'free' },
-                @{ Cpu = $intel; Classes = $hybrid8; Option = 'cpu_cores = spread' },
-                @{ Cpu = $intel; Classes = (@(1) * 8); Option = 'cpu_cores = fast' },
-                @{ Cpu = $amd; Classes = $hybrid8; Option = 'cpu_cores = fast' },
-                @{ Cpu = $intel; Classes = @(); Option = 'cpu_cores = fast' },
-                @{ Cpu = $intel; Classes = $hybrid8; OnLinux = $true },
-                @{ Cpu = $intel; Classes = $hybrid8; Option = 'cpu_cores = title'; Shell = 'free'; Expected = 'title' },
-                @{ Cpu = $intel; Classes = $hybrid8; Option = 'cpu_cores = free'; Expected = 'free' },
-                @{ Cpu = $intel; Classes = $hybrid8; Shell = 'title'; Expected = 'title' },
-                @{ Cpu = $intel; Classes = $hybrid8; Shell = 'title'; Tool = 'LARP_CORES=fast'; Expected = 'fast' },
-                @{ Cpu = $intel; Classes = $hybrid8; Shell = 'title'; Tool = 'LARP_CORES=' },
-                @{ Cpu = $intel; Classes = $hybrid8; Tool = 'LARP_CORES=fast'; Ini = $(if ([IO.Path]::DirectorySeparatorChar -eq '\') { 'larp_cores = title' } else { 'LARP_CORES = title' }); Expected = 'title' },
-                @{ Cpu = $intel; Classes = $hybrid8; Ini = 'larp_cores = title'; Expected = $(if ([IO.Path]::DirectorySeparatorChar -eq '\') { 'title' } else { $null }); ExpectOverride = $true },
-                @{ Cpu = $intel; Classes = $hybrid8; Shell = 'title'; Ini = 'LARP_CORES =' }
+                @{ Option = 'cpu_cores = fast' },
+                @{ Option = '' },
+                @{ Option = 'cpu_cores =' },
+                @{ Option = 'cpu_cores = default' },
+                @{ Option = 'cpu_cores = no-lpe'; Expected = 'no-lpe' },
+                @{ Option = 'cpu_cores = free'; Expected = 'free' },
+                @{ Option = 'cpu_cores = title'; Shell = 'free'; Expected = 'title' },
+                @{ Shell = 'title'; Expected = 'title' },
+                @{ Shell = 'no-lpe'; Expected = 'no-lpe' },
+                @{ Shell = 'title'; Tool = 'LARP_CORES=fast'; Expected = 'fast' },
+                @{ Shell = 'title'; Tool = 'LARP_CORES=' },
+                @{ Tool = 'LARP_CORES=fast'; Ini = $(if ([IO.Path]::DirectorySeparatorChar -eq '\') { 'larp_cores = title' } else { 'LARP_CORES = title' }); Expected = 'title' },
+                @{ Ini = 'larp_cores = title'; Expected = $(if ([IO.Path]::DirectorySeparatorChar -eq '\') { 'title' } else { $null }); ExpectOverride = $true },
+                @{ Shell = 'title'; Ini = 'LARP_CORES =' }
             )) {
                 [IO.File]::WriteAllText($optsIni, [string]$case.Option)
                 [IO.File]::WriteAllText($ToolEnv, [string]$case.Tool)
                 [IO.File]::WriteAllText($envIni, [string]$case.Ini)
                 $options = Read-TestOptions $optsIni
                 $opt = $options.Values
-                $cpuCoresSetting = $options.CpuCoresSetting
-                $onLinux = [bool]$case.OnLinux
-                $env:PROCESSOR_IDENTIFIER = $case.Cpu
-                [Environment]::SetEnvironmentVariable('LARP_CORES', $case.Shell)
                 [Environment]::SetEnvironmentVariable('larp_cores', $null)
+                [Environment]::SetEnvironmentVariable('LARP_CORES', $case.Shell)
                 foreach ($statement in $statements) { . $statement }
                 Assert-Equal $case.Expected $env:LARP_CORES
                 if ($case.ExpectOverride) { Assert-Equal $true ($environmentOverrides.Contains('LARP_CORES')) }
             }
         } finally {
-            [Environment]::SetEnvironmentVariable('LARP_CORES', $previousCores)
             [Environment]::SetEnvironmentVariable('larp_cores', $null)
-            [Environment]::SetEnvironmentVariable('PROCESSOR_IDENTIFIER', $previousCpu)
+            [Environment]::SetEnvironmentVariable('LARP_CORES', $previousCores)
         }
     }
 
@@ -2030,13 +2217,9 @@ try {
                 . $runtime
                 Assert-Equal $null $env:LARP_DLSS_RR_SCALE
                 $seededMode = Get-GameSettingValue (Read-GameSettingsFile $gameIniPath) 'rr_mode'
-                if ($upscaler -eq 'dlss-rr' -and $mode -in '', 'default') {
-                    Assert-Equal 'balanced' $seededMode
-                } else {
-                    if ($mode) { Assert-Equal $mode $seededMode }
-                    else { Assert-Equal $true ([string]::IsNullOrEmpty($seededMode)) }
-                    Assert-Equal ($iniLines -join '|') ([IO.File]::ReadAllLines($gameIniPath) -join '|')
-                }
+                if ($mode) { Assert-Equal $mode $seededMode }
+                else { Assert-Equal $true ([string]::IsNullOrEmpty($seededMode)) }
+                Assert-Equal ($iniLines -join '|') ([IO.File]::ReadAllLines($gameIniPath) -join '|')
             }
         }
 
@@ -2072,7 +2255,7 @@ try {
             . $envRead
             . $runtime
             Assert-Equal 'native' $env:LARP_DLSS_RR_SCALE
-            Assert-Equal 'balanced' (Get-GameSettingValue (Read-GameSettingsFile $gameIniPath) 'rr_mode')
+            Assert-Equal 'default' (Get-GameSettingValue (Read-GameSettingsFile $gameIniPath) 'rr_mode')
 
             [IO.File]::WriteAllText((Join-Path $here 'env.ini'), 'LARP_DLSS_RR_SCALE = quality')
             . $envRead
@@ -2088,23 +2271,87 @@ try {
         }
     }
 
-    Test-Case 'rr_rt_blend = auto defaults to filtered denoiser (does not export LARP_RR_RT_BLEND=0)' {
-        $rrBlock = Get-TestStatement $launch 'if \(\$curUpscaler -eq ''dlss-rr''\)'
-        $curUpscaler = 'dlss-rr'
-        foreach ($val in @('auto', 'off')) {
-            [Environment]::SetEnvironmentVariable('LARP_RR_RT_BLEND', $null)
-            [Environment]::SetEnvironmentVariable('LARP_RR_HIT_DISTANCE', $null)
-            $opt = @{ rr_rt_blend = $val }
-            . $rrBlock
-            Assert-Equal '1' $env:LARP_RR_HIT_DISTANCE
-            Assert-Equal $null $env:LARP_RR_RT_BLEND
+    function Get-RrBlendStartup {
+        $statements = @($launch.EndBlock.Statements)
+        $first = @(0..($statements.Count - 1) | Where-Object { $statements[$_].Extent.Text -cmatch '^\$curUpscaler = ''''' })
+        if ($first.Count -ne 1) { throw "Expected one `$curUpscaler start, found $($first.Count)" }
+        $last = $first[0]
+        while (-not $statements[$last].Extent.Text.Contains('LARP_RR_RT_BLEND')) { $last++ }
+        $text = $launch.Extent.Text.Substring($statements[$first[0]].Extent.StartOffset, $statements[$last].Extent.EndOffset - $statements[$first[0]].Extent.StartOffset)
+        [pscustomobject]@{ Text = $text; Block = [scriptblock]::Create($text) }
+    }
+
+    Test-Case 'rr_rt_blend: auto leaves LARP_RR_RT_BLEND unset, every explicit choice exports under an RR or SR startup upscaler' {
+        $rrStartup = (Get-RrBlendStartup).Block
+        $gameIniPath = Join-Path $temp 'rr-rt-blend-settings.ini'
+        $startup = {
+            param([string]$Upscaler, [string]$Blend)
+            [IO.File]::WriteAllLines($gameIniPath, @("upscaler = $Upscaler"))
+            $opt = @{ rr_rt_blend = $Blend }
+            . $rrStartup
         }
-        foreach ($val in @('0', '0.5')) {
-            [Environment]::SetEnvironmentVariable('LARP_RR_RT_BLEND', $null)
-            $opt = @{ rr_rt_blend = $val }
-            . $rrBlock
-            Assert-Equal $val $env:LARP_RR_RT_BLEND
+        try {
+            foreach ($upscaler in 'dlss-rr', 'dlss') {
+                $hit = if ($upscaler -eq 'dlss-rr') { '1' } else { $null }
+                foreach ($blend in 'auto', 'off', '0', '0.5') {
+                    foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
+                    & $startup $upscaler $blend
+                    Assert-Equal $hit $env:LARP_RR_HIT_DISTANCE
+                    Assert-Equal $(if ($blend -eq 'auto') { $null } else { $blend }) $env:LARP_RR_RT_BLEND
+                }
+            }
+            $env:LARP_RR_RT_BLEND = 'raw'
+            & $startup 'dlss' 'off'
+            Assert-Equal 'raw' $env:LARP_RR_RT_BLEND
+        } finally {
+            foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
         }
+    }
+
+    Test-Case 'rr_rt_blend: env.ini overrides the exported choice and can take it away' {
+        $rrStartup = Get-RrBlendStartup
+        $envRead = Get-TestStatement $launch '^Set-EnvIni \(Join-Path \$here'
+        Assert-Equal $true ($launch.Extent.Text.IndexOf($rrStartup.Text) -lt $launch.Extent.Text.IndexOf('Set-EnvIni (Join-Path'))
+        $here = Join-Path $temp 'rr-rt-blend-env'
+        $null = New-Item -ItemType Directory -Path $here
+        $envIni = Join-Path $here 'env.ini'
+        $gameIniPath = Join-Path $here 'settings.ini'
+        [IO.File]::WriteAllLines($gameIniPath, @('upscaler = dlss'))
+        $environmentOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        try {
+            foreach ($case in @(@('off', 'LARP_RR_RT_BLEND = 0.5', '0.5'), @('auto', 'LARP_RR_RT_BLEND = off', 'off'), @('off', 'LARP_RR_RT_BLEND =', $null))) {
+                foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
+                $opt = @{ rr_rt_blend = $case[0] }
+                . $rrStartup.Block
+                Assert-Equal $(if ($case[0] -eq 'auto') { $null } else { $case[0] }) $env:LARP_RR_RT_BLEND
+                [IO.File]::WriteAllText($envIni, $case[1])
+                . $envRead
+                Assert-Equal $case[2] $env:LARP_RR_RT_BLEND
+                Assert-Equal $true $environmentOverrides.Contains('LARP_RR_RT_BLEND')
+            }
+        } finally {
+            foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
+        }
+    }
+
+    Test-Case 'rr_rt_blend: every bundled preset adopts auto, and a saved Off survives a restored automatic profile' {
+        foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
+            . (Get-TestFunction $launch $name)
+        }
+        foreach ($presetName in 'Default', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)') {
+            $preset = Read-PresetSnapshot (Resolve-PresetFile $Bin $LauncherRoot $presetName)
+            Assert-Equal $true ($preset.Lines -ccontains 'launcher.rr_rt_blend = auto')
+            Assert-Equal $false ($preset.Lines -ccontains 'launcher.rr_rt_blend = off')
+        }
+        foreach ($define in $script:schema) { . $define }
+        $optsIni = Join-Path $temp 'rr-rt-blend-options.ini'
+        [IO.File]::WriteAllText($optsIni, 'rr_rt_blend = off')
+        $options = Read-TestOptions $optsIni
+        $null = Apply-LaunchProfileOptions 'Series S' $Bin $LauncherRoot $false 'persisted-auto' $options.Values $spec $options.Explicit $false
+        Assert-Equal 'off' $options.Values['rr_rt_blend']
+        $rrChoice = Get-TestStatement $launcher "^Add-Choice 'rr_rt_blend'"
+        Assert-Equal $true ($rrChoice.ToString().Contains("'Auto (strip temporal reflection blur under RR)', 'auto'"))
+        Assert-Equal $true ($rrChoice.ToString().Contains("'Off (keep game denoiser)', 'off'"))
     }
 
     Test-Case 'Shader cache: the shared cache-v06 folder under LOCALAPPDATA, else this install''s cache-v06; a preset LARP_CACHE_DIR is kept' {
@@ -4037,6 +4284,79 @@ try {
         }
     }
 
+    Test-Case 'opt-in flicker and RR denoiser A/B overrides pass the inherited filter and stay unset by default' {
+        $filter = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
+        $kept = [ordered]@{
+            LARP_RR_DENOISER = 'stock'
+            LARP_DLSS_JITTER_32 = '1'
+            LARP_SECONDARY_MIP_BIAS = '-0.5'
+            LARP_ALLOW_TREE_TESSELLATION = '1'
+        }
+        $runtimeDefaults = @{}
+        Get-ChildItem env:LARP_* | Where-Object Name -NotIn (@($kept.Keys) + 'LARP_ZZ_FILTER_PROBE') | ForEach-Object { $runtimeDefaults[$_.Name] = $true }
+        try {
+            foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $kept[$name]) }
+            $env:LARP_ZZ_FILTER_PROBE = '1'
+            . $filter
+            foreach ($name in $kept.Keys) { Assert-Equal $kept[$name] ([Environment]::GetEnvironmentVariable($name)) }
+            Assert-Equal $null $env:LARP_ZZ_FILTER_PROBE
+
+            foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+            . $filter
+            foreach ($name in $kept.Keys) { Assert-Equal $null ([Environment]::GetEnvironmentVariable($name)) }
+        } finally {
+            foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+            [Environment]::SetEnvironmentVariable('LARP_ZZ_FILTER_PROBE', $null)
+        }
+    }
+
+    Test-Case 'perf A/B overrides for the bind plan, frame ring, DSP, Opus cache and copy paths pass the inherited filter and stay unset by default' {
+        $filter = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
+        $kept = [ordered]@{
+            LARP_BIND_PLAN = '0'
+            LARP_FRAME_RING_PAGES = '8'
+            LARP_FRAME_RING_PAGE_KB = '256'
+            LARP_DSP_SILENCE_SKIP = '1'
+            LARP_DSP_FAST = '1'
+            LARP_OPUS_CACHE = '1'
+            LARP_OPUS_CACHE_MB = '64'
+            LARP_SAFECOPY_VEX128 = '1'
+            LARP_STAGED_MEMO = '0'
+            LARP_DESC_BATCH_32 = '0'
+            LARP_CONST_RAW_SRV_CACHE = '0'
+            LARP_PLACED_WORDS_FAST = '0'
+            LARP_DSTORAGE_ZLIB_PERSIST = '1'
+            LARP_ASYNC_PRELUDE_SPLIT = '0'
+            LARP_DSTORAGE_ZLIB_CAP_MB = '512'
+            LARP_KEEP_MIN_FREE_MB = '4096'
+            LARP_RT_NVAPI_NATIVE = '0'
+            LARP_RT_NVAPI_ELIDE_COPIES = '0'
+            LARP_RR_RT_BLEND = '0.5'
+            LARP_SYSDEP_WAIT_MODE = 'futex'
+            LARP_SPLIT_CARD = '0'
+            LARP_COPY_SLAB = '0'
+            LARP_COPY_SLAB_REUSE = '0'
+            LARP_COPY_SLAB_BINS = '0'
+            LARP_COPY_SLAB_BUDGET = '0'
+            LARP_BIND_SPARE_TRIM = '0'
+            LARP_NATIVE_SETTINGS = '0'
+        }
+        try {
+            foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $kept[$name]) }
+            $env:LARP_ZZ_FILTER_PROBE = '1'
+            . $filter
+            foreach ($name in $kept.Keys) { Assert-Equal $kept[$name] ([Environment]::GetEnvironmentVariable($name)) }
+            Assert-Equal $null $env:LARP_ZZ_FILTER_PROBE
+
+            foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+            . $filter
+            foreach ($name in $kept.Keys) { Assert-Equal $null ([Environment]::GetEnvironmentVariable($name)) }
+        } finally {
+            foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+            [Environment]::SetEnvironmentVariable('LARP_ZZ_FILTER_PROBE', $null)
+        }
+    }
+
     Test-Case 'LARP_CORES passes the inherited filter and stays unset by default' {
         $filter = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
         $runtimeDefaults = @{}
@@ -4879,6 +5199,86 @@ try {
         $tokens = $null; $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile($launcherPath, [ref]$tokens, [ref]$errors)
         Assert-Equal 0 $errors.Count
+    }
+
+    Test-Case 'Resolve-ProcessorTopology and Resolve-SubrenderWorkers size hybrid CPUs by P-cores while preserving AMD uniform CPUs' {
+        . (Get-TestFunction $launch 'Resolve-ProcessorTopology')
+        . (Get-TestFunction $launch 'Resolve-SubrenderWorkers')
+
+        function New-CoreDescriptors([int]$PCores, [int]$PSmt, [int]$ECores) {
+            $isHybrid = ($ECores -gt 0)
+            $pClass = if ($isHybrid) { 1L } else { 0L }
+            $list = [System.Collections.Generic.List[long]]::new()
+            for ($i = 0; $i -lt $PCores; $i++) { $list.Add(($pClass -shl 32) -bor [long]$PSmt) }
+            for ($i = 0; $i -lt $ECores; $i++) { $list.Add(1L) }
+            return $list.ToArray()
+        }
+
+        foreach ($cpu in @(
+            @{ Model = 'i5-12600K';         PCores = 6; PSmt = 2; ECores = 4;  LPs = 16; Hybrid = $true;  Workers = '5' },
+            @{ Model = 'i5-14600KF';        PCores = 6; PSmt = 2; ECores = 8;  LPs = 20; Hybrid = $true;  Workers = '5' },
+            @{ Model = 'Core Ultra 9 185H'; PCores = 6; PSmt = 2; ECores = 10; LPs = 22; Hybrid = $true;  Workers = '5' },
+            @{ Model = 'Core Ultra 9 285H'; PCores = 6; PSmt = 1; ECores = 10; LPs = 16; Hybrid = $true;  Workers = '5' },
+            @{ Model = 'Core Ultra 9 285K'; PCores = 8; PSmt = 1; ECores = 16; LPs = 24; Hybrid = $true;  Workers = '6' },
+            @{ Model = 'i9-14900K';         PCores = 8; PSmt = 2; ECores = 16; LPs = 32; Hybrid = $true;  Workers = '8' },
+            @{ Model = 'Ryzen 7 9800X3D';   PCores = 8; PSmt = 2; ECores = 0;  LPs = 16; Hybrid = $false; Workers = '8' },
+            @{ Model = 'Ryzen 5 5600X';     PCores = 6; PSmt = 2; ECores = 0;  LPs = 12; Hybrid = $false; Workers = '5' }
+        )) {
+            $topo = Resolve-ProcessorTopology (New-CoreDescriptors $cpu.PCores $cpu.PSmt $cpu.ECores)
+            Assert-Equal $cpu.Hybrid $topo.IsHybrid
+            Assert-Equal $cpu.PCores $topo.PCores
+            Assert-Equal ($cpu.PCores * $cpu.PSmt) $topo.PLps
+            Assert-Equal "$($cpu.Model) $($cpu.Workers)" "$($cpu.Model) $(Resolve-SubrenderWorkers $cpu.LPs 'on' $topo.PCores $topo.PLps $topo.IsHybrid)"
+            Assert-Equal '8' (Resolve-SubrenderWorkers $cpu.LPs 'off' $topo.PCores $topo.PLps $topo.IsHybrid)
+        }
+    }
+
+    Test-Case 'launch.ps1 defers LARP_TTAS_SPIN_CAP default to the engine and preserves shell overrides' {
+        $content = $launch.Extent.Text
+        Assert-Equal $false ($content -match '(?m)^\$env:LARP_TTAS_SPIN_CAP\s*=')
+        $prev = [Environment]::GetEnvironmentVariable('LARP_TTAS_SPIN_CAP')
+        try {
+            $env:LARP_TTAS_SPIN_CAP = '768'
+            . (Get-TestStatement $launch '^\$runtimeDefaults =')
+            $reset = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
+            function Get-ChildItem { Get-Item env:LARP_TTAS_SPIN_CAP }
+            . $reset
+            Assert-Equal '768' $env:LARP_TTAS_SPIN_CAP
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_TTAS_SPIN_CAP', $prev)
+        }
+    }
+
+    Test-Case 'diag LARP_GPU_TIMING treats 0/off/false/no as off like host.rs' {
+        . (Get-TestFunction $launch 'Test-GpuTimingEnabled')
+        $stmt = Get-TestStatement $launch '^if \(\$Build -eq ''diag'' -and \(Test-GpuTimingEnabled'
+        foreach ($off in @($null, '', '  	', '0', 'off', 'OFF', 'false', 'FALSE', 'no', 'No', ' 0 ')) {
+            Assert-Equal $false (Test-GpuTimingEnabled $off)
+        }
+        foreach ($on in @('1', 'on', 'true', 'yes', '2', 'top', '00', 'offline')) {
+            Assert-Equal $true (Test-GpuTimingEnabled $on)
+        }
+        $prevTiming = $env:LARP_GPU_TIMING
+        $prevBatch = $env:LARP_EXEC_BATCH
+        $prevHelp = $env:LARP_EXEC_HELP
+        try {
+            $Build = 'diag'
+            $env:LARP_GPU_TIMING = '0'
+            $env:LARP_EXEC_BATCH = '1'
+            $env:LARP_EXEC_HELP = '1'
+            . $stmt
+            Assert-Equal '1' $env:LARP_EXEC_BATCH
+            Assert-Equal '1' $env:LARP_EXEC_HELP
+
+            $env:LARP_GPU_TIMING = '1'
+            . $stmt
+            Assert-Equal $true ([string]::IsNullOrEmpty($env:LARP_EXEC_BATCH))
+            Assert-Equal $true ([string]::IsNullOrEmpty($env:LARP_EXEC_HELP))
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_GPU_TIMING', $prevTiming)
+            [Environment]::SetEnvironmentVariable('LARP_EXEC_BATCH', $prevBatch)
+            [Environment]::SetEnvironmentVariable('LARP_EXEC_HELP', $prevHelp)
+        }
     }
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }

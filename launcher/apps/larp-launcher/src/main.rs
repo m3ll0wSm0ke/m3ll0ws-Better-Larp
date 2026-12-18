@@ -13,6 +13,105 @@ impl std::fmt::Display for GameStart {
         f.write_str("Failed to launch the game process")
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Gui,
+    HardwareJson,
+    Play {
+        hardware: Option<String>,
+        profile: Option<String>,
+        force_v3: bool,
+    },
+    SelfTest,
+    SteamTest(String),
+    ReportTest(String),
+    Report,
+    AddSteam {
+        steam: String,
+        account: String,
+    },
+    GuiSmoke(String),
+    Inventory,
+}
+
+fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
+    if args.is_empty() {
+        return Ok(CliAction::Gui);
+    }
+    match args {
+        ["--hardware-json"] => return Ok(CliAction::HardwareJson),
+        ["--self-test", "--fixture", "v0.6.0", "--no-spawn"] | ["--self-test"] => {
+            return Ok(CliAction::SelfTest);
+        }
+        ["--steam-test", dir] => return Ok(CliAction::SteamTest((*dir).into())),
+        ["--report-test", dir] => return Ok(CliAction::ReportTest((*dir).into())),
+        ["--report"] => return Ok(CliAction::Report),
+        ["--add-steam", steam, account] => {
+            return Ok(CliAction::AddSteam {
+                steam: (*steam).into(),
+                account: (*account).into(),
+            });
+        }
+        ["--gui-smoke", dir] => return Ok(CliAction::GuiSmoke((*dir).into())),
+        ["--inventory"] => return Ok(CliAction::Inventory),
+        _ => {}
+    }
+
+    // Flexible --play parser supporting:
+    //   --play
+    //   --play --profile "PS5 Pro"
+    //   --profile "Series S" --play --force-v3
+    //   --play --hardware <json> [--force-v3]
+    let mut play = false;
+    let mut hardware = None;
+    let mut profile = None;
+    let mut force_v3 = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--play" => {
+                play = true;
+                i += 1;
+            }
+            "--force-v3" => {
+                force_v3 = true;
+                i += 1;
+            }
+            "--hardware" => {
+                let val = args
+                    .get(i + 1)
+                    .context("expected JSON value after --hardware")?;
+                hardware = Some((*val).to_string());
+                i += 2;
+            }
+            "--profile" => {
+                let val = args
+                    .get(i + 1)
+                    .context("expected profile name after --profile")?;
+                profile = Some((*val).to_string());
+                i += 2;
+            }
+            other => {
+                bail!(
+                    "unexpected argument '{other}'; expected --play [--profile NAME] [--force-v3], --inventory, --report, --add-steam ROOT ACCOUNT, --self-test, --steam-test DIR, or --report-test DIR"
+                );
+            }
+        }
+    }
+    if play || force_v3 || profile.is_some() {
+        ensure!(play, "--profile / --force-v3 requires --play");
+        return Ok(CliAction::Play {
+            hardware,
+            profile,
+            force_v3,
+        });
+    }
+    bail!(
+        "expected --play [--profile NAME] [--force-v3], --inventory, --report, --add-steam ROOT ACCOUNT, --self-test, --steam-test DIR, or --report-test DIR"
+    )
+}
+
 fn self_test() -> Result<()> {
     larp_launcher::frontier::matrix()?;
     let l = legacy::load()?;
@@ -62,7 +161,7 @@ fn self_test() -> Result<()> {
     let args = launch::args(&dir.join(&l.plan.title), "series-x", &Map::new())?;
     ensure!(args[0] == "run" && args[2] == "--execute");
     println!(
-        "PASS v0.6.0 pins=2 fork=read-only rules={} undo=ok cap144=14468us migration=ok decline=20 matrix=24 spawn=0",
+        "PASS v0.7.0 semver=unlocked rules={} undo=ok cap144=14468us migration=ok decline=20 matrix=24 spawn=0",
         l.rules.rules.len()
     );
     Ok(())
@@ -85,7 +184,7 @@ fn report_test(root: &Path) -> Result<()> {
         root,
         canaries: &["PRIVACY_CANARY"],
     })?;
-    let url = report::issue_url("v0.6.0", 0x887a0006)?;
+    let url = report::issue_url("v0.7.0", 0x887a0006)?;
     ensure!(url.len() <= 1800);
     println!(
         "PASS report file={} bytes={} privacy=ok url_bytes={}",
@@ -98,24 +197,43 @@ fn report_test(root: &Path) -> Result<()> {
 fn run() -> Result<()> {
     let exe = env::current_exe()?;
     let root = exe.parent().context("launcher path")?;
-    let args: Vec<_> = env::args().skip(1).collect();
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
-        ["--hardware-json"] => {
+    let owned: Vec<_> = env::args().skip(1).collect();
+    let refs: Vec<_> = owned.iter().map(String::as_str).collect();
+    #[cfg(windows)]
+    if let ["--finish-update", pid] = refs.as_slice() {
+        let result = larp_launcher::updater::finish_after_exit(root, pid.parse()?);
+        if let Err(err) = &result {
+            launch::log_failure(root, &format!("Update failed: {err:#}"))?;
+        }
+        return result;
+    }
+    if larp_launcher::updater::resume_update(root)? {
+        return Ok(());
+    }
+    match parse_cli_args(&refs)? {
+        CliAction::HardwareJson => {
             println!("{}", serde_json::to_string(&discover::hardware())?);
             Ok(())
         }
-        ["--play", "--hardware", facts] => std::process::exit(launch::play(root, Some(facts))?),
-        ["--play"] => std::process::exit(launch::play(root, None)?),
-        ["--self-test", "--fixture", "v0.6.0", "--no-spawn"] | ["--self-test"] => self_test(),
-        ["--steam-test", dir] => {
+        CliAction::Play {
+            hardware,
+            profile,
+            force_v3,
+        } => std::process::exit(launch::play_with_options(
+            root,
+            hardware.as_deref(),
+            profile.as_deref(),
+            force_v3,
+        )?),
+        CliAction::SelfTest => self_test(),
+        CliAction::SteamTest(dir) => {
             let id = steam_shortcut::fixture(&std::path::absolute(dir)?)?;
             println!("PASS steam appid={id} options=--play entries=1 slots=5 idempotent=ok");
             Ok(())
         }
-        ["--report-test", dir] => report_test(&std::path::absolute(dir)?),
-        ["--report"] => {
-            let runtime = report::runtime_canaries(root);
+        CliAction::ReportTest(dir) => report_test(&std::path::absolute(dir)?),
+        CliAction::Report => {
+            let runtime = report::runtime_canaries(root, &discover::steam_roots());
             let p = report::build(report::ReportPlan {
                 include_save: false,
                 version: "",
@@ -125,20 +243,16 @@ fn run() -> Result<()> {
             println!("{}", p.display());
             Ok(())
         }
-        ["--add-steam", steam, account] => {
-            let launcher = root.join("larp-launcher.exe");
+        CliAction::AddSteam { steam, account } => {
+            let launcher = larp_launcher::current_launcher_exe(root);
             ensure!(
                 launcher.is_file(),
                 "place the Windows launcher beside this tool"
             );
-            let mut art = vec![root.join("artwork")];
-            if let Some(game) = discover::game(root, &discover::steam_roots()) {
-                let dir = game.parent().unwrap();
-                art.extend([dir.join("artwork"), dir.join("Artwork")])
-            }
-            if let Ok(base) = larp_launcher::state_dir() {
-                art.push(base.join("art"))
-            }
+            let game_dir = discover::game(root, &discover::steam_roots(), &discover::xbox_roots())
+                .and_then(|g| g.parent().map(Path::to_path_buf));
+            let state_art = larp_launcher::state_dir().ok().map(|b| b.join("art"));
+            let art = larp_launcher::art::search_dirs(root, game_dir.as_deref(), state_art.as_deref());
             let steam = std::path::absolute(steam)?;
             let id = steam_shortcut::apply(steam_shortcut::Install {
                 steam: &steam,
@@ -150,22 +264,27 @@ fn run() -> Result<()> {
             println!("Added {id}");
             Ok(())
         }
-        ["--gui-smoke", dir] => gui::smoke::run(root, &std::path::absolute(dir)?),
-        #[cfg(windows)]
-        [] => window::run(root),
-        #[cfg(not(windows))]
-        [] => self_test(),
-        ["--inventory"] => {
+        CliAction::GuiSmoke(dir) => gui::smoke::run(root, &std::path::absolute(dir)?),
+        CliAction::Gui => {
+            #[cfg(windows)]
+            {
+                window::run(root)
+            }
+            #[cfg(not(windows))]
+            {
+                self_test()
+            }
+        }
+        CliAction::Inventory => {
             match discover::discover(root) {
-                discover::Inventory::Verified(r) => println!("Verified {}", r.version),
+                discover::Inventory::Verified(r) => {
+                    println!("Verified {} ({})", r.version, r.cpu_variant)
+                }
                 discover::Inventory::ReadOnly(reason) => println!("Read only: {reason}"),
             };
             println!("{}", serde_json::to_string(&discover::hardware())?);
             Ok(())
         }
-        _ => bail!(
-            "expected --play, --inventory, --report, --add-steam ROOT ACCOUNT, --self-test, --steam-test DIR, or --report-test DIR"
-        ),
     }
 }
 fn main() -> ExitCode {
@@ -179,7 +298,7 @@ fn main() -> ExitCode {
                         "Could not start the game.\n\n{e:#}\n\nSee logs/play.log.err for details."
                     )
                 } else {
-                    format!("Could not open Compatibility Launcher.\n\n{e:#}")
+                    format!("Could not open LMB Launcher.\n\n{e:#}")
                 };
                 if let Ok(path) = env::current_exe()
                     && let Some(root) = path.parent()
@@ -187,20 +306,57 @@ fn main() -> ExitCode {
                     let _ = launch::log_failure(root, &message);
                 }
                 #[cfg(windows)]
-                unsafe {
+                if env::var_os("LMB_LAUNCHER_PARENT").is_none() {
                     use windows::{
                         Win32::UI::WindowsAndMessaging::*,
                         core::{HSTRING, w},
                     };
-                    let _ = MessageBoxW(
-                        None,
-                        &HSTRING::from(message),
-                        w!("Compatibility Launcher"),
-                        MB_OK | MB_ICONERROR,
-                    );
+                    unsafe {
+                        let _ = MessageBoxW(
+                            None,
+                            &HSTRING::from(message),
+                            w!("LMB Launcher"),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
                 }
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_play_profile_and_force_v3() -> Result<()> {
+        assert_eq!(
+            parse_cli_args(&["--play", "--profile", "PS5 Pro"])?,
+            CliAction::Play {
+                hardware: None,
+                profile: Some("PS5 Pro".into()),
+                force_v3: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&["--profile", "Series S", "--play", "--force-v3"])?,
+            CliAction::Play {
+                hardware: None,
+                profile: Some("Series S".into()),
+                force_v3: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&["--play", "--hardware", "{}", "--force-v3"])?,
+            CliAction::Play {
+                hardware: Some("{}".into()),
+                profile: None,
+                force_v3: true,
+            }
+        );
+        assert!(parse_cli_args(&["--profile", "PS5 Pro"]).is_err());
+        Ok(())
     }
 }

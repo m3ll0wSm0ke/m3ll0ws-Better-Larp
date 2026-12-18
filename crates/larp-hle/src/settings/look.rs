@@ -251,7 +251,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if menu::opt_lock(s, o).is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::OverlayStyle => Some((2, usize::from(super::overlay_style_classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
@@ -271,7 +271,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
+            if s.opts[o].env.is_some() || menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -321,7 +321,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         if act & CONFIRM != 0 {
             for item in &list {
                 if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
+                    && menu::opt_lock(s, o).is_none()
                 {
                     menu::change(s, o, None);
                 }
@@ -459,7 +459,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| super::menu::opt_lock(s, o).is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
@@ -624,15 +624,13 @@ fn view(s: &State) -> View {
                 },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
-                    pending_any |= pending;
                     Line::Row {
                         label: t("controls.keyboard_driving.label").to_owned(),
                         value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
                         values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
                         control: Control::Switch(on),
                         dim: false,
-                        pending,
+                        pending: false,
                     }
                 }
                 Item::Text => Line::Row {
@@ -705,11 +703,11 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    match menu::opt_lock(s, o) {
+                        Some(_) => Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
+                            value: opt.env.as_ref().map_or_else(|| opt.display_text(opt.wanted), |(v, _)| v.clone()),
+                            values: Vec::new(),
                             control: Control::Choice,
                             dim: true,
                             pending: false,
@@ -726,7 +724,10 @@ fn view(s: &State) -> View {
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            let mut value = opt.env.as_ref().map_or_else(|| with_size(s, opt, opt.wanted, opt.display_text(opt.wanted)), |(v, _)| v.clone());
+                            if opt.is_clamped() {
+                                value.push_str(" (clamped)");
+                            }
                             Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }

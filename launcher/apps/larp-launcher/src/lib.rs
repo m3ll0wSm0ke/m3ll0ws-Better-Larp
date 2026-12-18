@@ -283,8 +283,30 @@ pub fn lock(dir: &Path, name: &str) -> Result<fs::File> {
 pub mod art;
 pub mod discover;
 pub mod launch;
+pub mod migrate;
 pub mod nv_heap;
+pub mod preflight;
 pub mod report;
+pub mod saves;
+pub mod updater;
 pub mod steam_shortcut;
 
 mod nvidia;
+
+/// Return the active launcher executable path under `root`, supporting renamed binaries
+/// (e.g. `Play GTA VI.exe`) while falling back to `root/larp-launcher.exe` when running
+/// from a test harness outside `root`.
+pub fn current_launcher_exe(root: &Path) -> PathBuf {
+    if let Ok(cur) = std::env::current_exe()
+        && cur.is_file()
+        && cur
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && let (Ok(canon_root), Ok(canon_cur)) = (root.canonicalize(), cur.canonicalize())
+        && canon_cur.parent() == Some(canon_root.as_path())
+    {
+        return root.join(cur.file_name().unwrap());
+    }
+    root.join("larp-launcher.exe")
+}

@@ -1,10 +1,10 @@
 use super::*;
-use larp_settings::store::Ini;
+use larp_settings::{lmb_config::LmbConfig, store::Ini};
 use serde::{Deserialize, Serialize};
 const MAX_RECORDS: usize = 3;
 
 fn allowed(path: &str) -> bool {
-    matches!(path, "options.ini" | "env.ini")
+    matches!(path, "lmb.toml" | "options.ini" | "env.ini")
         || path
             .strip_prefix("data/")
             .and_then(|tail| tail.strip_suffix("/settings.ini"))
@@ -30,12 +30,45 @@ struct Journal {
     id: String,
     records: Vec<Record>,
     written: usize,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    summary: Option<String>,
 }
 pub struct Edit {
     record: Record,
     before: Vec<u8>,
     after: Vec<u8>,
 }
+
+/// Human-readable snapshot entry for the Restore History UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub timestamp_utc: Option<i64>,
+    pub display_time: String,
+    pub summary: String,
+    pub pinned: bool,
+}
+
+fn format_timestamp_utc(unix_secs: i64) -> String {
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(unix_secs) else {
+        return "Unknown time".into();
+    };
+    let Ok(fmt) =
+        time::format_description::parse_borrowed::<2>("[year]-[month]-[day] [hour]:[minute]:[second] UTC")
+    else {
+        return unix_secs.to_string();
+    };
+    dt.format(&fmt).unwrap_or_else(|_| unix_secs.to_string())
+}
+
+fn timestamp_from_id(id: &str) -> Option<i64> {
+    let nanos = id.split('-').next_back()?.parse::<u128>().ok()?;
+    let secs = (nanos / 1_000_000_000) as i64;
+    (secs > 1_500_000_000).then_some(secs)
+}
+
 fn snapshot(path: &Path) -> Result<(Option<Stamp>, Vec<u8>)> {
     clean(path)?;
     if !path.try_exists()? {
@@ -59,12 +92,71 @@ fn snapshot(path: &Path) -> Result<(Option<Stamp>, Vec<u8>)> {
         b,
     ))
 }
+
+fn validate_payload(path: &str, bytes: &[u8]) -> Result<()> {
+    if path == "lmb.toml" {
+        if !bytes.is_empty() {
+            let text = std::str::from_utf8(bytes).context("lmb.toml must be valid UTF-8")?;
+            LmbConfig::parse(text)?;
+        }
+    } else {
+        Ini::decode(bytes)?;
+    }
+    Ok(())
+}
+
+/// Load `lmb.toml` from `root`. Returns `LmbConfig::default()` if absent.
+pub fn load_lmb(root: &Path) -> Result<LmbConfig> {
+    let path = inside(root, Path::new("lmb.toml"))?;
+    if !path.try_exists()? {
+        return Ok(LmbConfig::default());
+    }
+    let bytes = read(&path, LIMIT)?;
+    let text = std::str::from_utf8(&bytes).context("lmb.toml is not valid UTF-8")?;
+    LmbConfig::parse(text)
+}
+
+/// Prepare an atomic journaled edit for `lmb.toml`.
+pub fn preview_lmb(root: &Path, cfg: &LmbConfig) -> Result<Option<Edit>> {
+    let path = "lmb.toml";
+    let (old, before) = snapshot(&inside(root, Path::new(path))?)?;
+    let serialized = cfg.serialize();
+    // Round-trip sanity check before writing.
+    LmbConfig::parse(&serialized)?;
+    let after = serialized.into_bytes();
+    ensure!(after.len() as u64 <= LIMIT);
+    Ok((before != after).then(|| Edit {
+        record: Record {
+            path: path.into(),
+            old,
+            new: digest(&after),
+            remove: false,
+        },
+        before,
+        after,
+    }))
+}
+
+/// Atomically save `lmb.toml` through the crash-safe journal with a human-readable summary.
+pub fn save_lmb(root: &Path, cfg: &LmbConfig, summary: &str) -> Result<Option<String>> {
+    let summary = if summary.trim().is_empty() {
+        let prev = load_lmb(root).unwrap_or_default();
+        cfg.diff_summary(&prev)
+    } else {
+        summary.trim().to_string()
+    };
+    let Some(edit) = preview_lmb(root, cfg)? else {
+        return Ok(None);
+    };
+    save_with_summary(root, &[edit], Some(summary))
+}
+
 pub fn preview(
     root: &Path,
     path: &str,
     change: impl FnOnce(&mut Ini) -> Result<()>,
 ) -> Result<Option<Edit>> {
-    ensure!(allowed(path));
+    ensure!(allowed(path) && path != "lmb.toml");
     let (old, before) = snapshot(&inside(root, Path::new(path))?)?;
     let mut i = Ini::decode(&before)?;
     change(&mut i)?;
@@ -149,16 +241,30 @@ pub fn apply(root: &Path, edits: &[Edit]) -> Result<()> {
     save(root, edits).map(|_| ())
 }
 pub fn save(root: &Path, edits: &[Edit]) -> Result<Option<String>> {
+    save_with_summary(root, edits, None)
+}
+pub fn save_with_summary(
+    root: &Path,
+    edits: &[Edit],
+    summary: Option<String>,
+) -> Result<Option<String>> {
     let _lock = lock(root, ".launcher-start.lock")?;
     crate::launch::ensure_idle(root)?;
     recover_locked(root)?;
-    save_locked(root, edits)
+    save_locked_with_summary(root, edits, summary)
 }
 pub(crate) fn save_locked(root: &Path, edits: &[Edit]) -> Result<Option<String>> {
+    save_locked_with_summary(root, edits, None)
+}
+pub(crate) fn save_locked_with_summary(
+    root: &Path,
+    edits: &[Edit],
+    summary: Option<String>,
+) -> Result<Option<String>> {
     if edits.is_empty() {
         return Ok(None);
     }
-    let result = commit(root, edits, usize::MAX);
+    let result = commit_with_summary(root, edits, usize::MAX, summary);
     if result.is_err() {
         recover_locked(root)?
     }
@@ -225,6 +331,41 @@ pub fn snapshots(root: &Path) -> Result<Vec<String>> {
     });
     Ok(ids)
 }
+
+/// List snapshots with human-readable timestamps and change summaries (replacing raw nonce IDs).
+pub fn list_snapshots(root: &Path) -> Result<Vec<SnapshotInfo>> {
+    let mut out = Vec::new();
+    for id in snapshots(root)? {
+        let dir = inside(root, &Path::new("settings-backup").join(&id))?;
+        let applied = dir.join("applied.json");
+        let Ok(j) = read(&applied, LIMIT).and_then(|bytes| parse::<Journal>(&bytes)) else {
+            continue;
+        };
+        let ts = j.created_at.or_else(|| timestamp_from_id(&id));
+        let display_time = ts
+            .map(format_timestamp_utc)
+            .unwrap_or_else(|| "Earlier snapshot".into());
+        let summary = j.summary.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+            let names: Vec<&str> = j.records.iter().map(|r| r.path.as_str()).collect();
+            if names.is_empty() {
+                "Settings snapshot".into()
+            } else {
+                format!("Updated {}", names.join(", "))
+            }
+        });
+        let pinned = dir.join("pinned").try_exists().unwrap_or(false)
+            || dir.join(".pinned").try_exists().unwrap_or(false);
+        out.push(SnapshotInfo {
+            id,
+            timestamp_utc: ts,
+            display_time,
+            summary,
+            pinned,
+        });
+    }
+    Ok(out)
+}
+
 pub fn restore(root: &Path, id: &str, undo: bool) -> Result<Option<String>> {
     ensure!(valid_id(id));
     let dir = inside(root, &Path::new("settings-backup").join(id))?;
@@ -243,7 +384,7 @@ pub fn restore(root: &Path, id: &str, undo: bool) -> Result<Option<String>> {
         let after = read(&dir.join(format!("{n}.bak")), LIMIT)?;
         let new = digest(&after);
         ensure!(e.old.as_ref().map_or(after.is_empty(), |s| s.hash == new));
-        Ini::decode(&after)?;
+        validate_payload(&e.path, &after)?;
         if before != after || old.is_some() != e.old.is_some() {
             edits.push(Edit {
                 record: Record {
@@ -257,13 +398,26 @@ pub fn restore(root: &Path, id: &str, undo: bool) -> Result<Option<String>> {
             });
         }
     }
-    save(root, &edits)
+    save_with_summary(root, &edits, Some(format!("Restored snapshot {id}")))
 }
+
+#[cfg(test)]
 fn commit(root: &Path, edits: &[Edit], interrupt_at: usize) -> Result<String> {
+    commit_with_summary(root, edits, interrupt_at, None)
+}
+
+fn commit_with_summary(
+    root: &Path,
+    edits: &[Edit],
+    interrupt_at: usize,
+    summary: Option<String>,
+) -> Result<String> {
     let mut j = Journal {
         id: nonce(),
         records: edits.iter().map(|e| e.record.clone()).collect(),
         written: 0,
+        created_at: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
+        summary,
     };
     let dir = inside(root, &Path::new("settings-backup").join(&j.id))?;
     clean(&dir)?;
@@ -290,7 +444,13 @@ fn commit(root: &Path, edits: &[Edit], interrupt_at: usize) -> Result<String> {
         }
         ensure!(n != interrupt_at, "interrupt");
         if !e.record.remove {
-            ensure!(Ini::decode(&read(&p, LIMIT)?)?.encode() == e.after);
+            let written = read(&p, LIMIT)?;
+            if e.record.path == "lmb.toml" {
+                validate_payload(&e.record.path, &written)?;
+                ensure!(written == e.after);
+            } else {
+                ensure!(Ini::decode(&written)?.encode() == e.after);
+            }
         }
         j.written += 1;
         atomic(&journal(root), &canonical(&j)?)?
@@ -330,6 +490,28 @@ mod tests {
         assert!(apply(root, &[edit]).is_err());
         assert_eq!(fs::read(root.join("options.ini")).unwrap(), b"external")
     }
+    #[test]
+    fn lmb_atomic_save_and_human_readable_snapshots() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let mut cfg = LmbConfig::default();
+        cfg.meta.profile = "ps5-pro".into();
+        cfg.display.hdr = true;
+        let id1 = save_lmb(root, &cfg, "Applied PS5 Pro")?.unwrap();
+        assert_eq!(load_lmb(root)?, cfg);
+
+        cfg.display.resolution = "3840x2160".into();
+        let _id2 = save_lmb(root, &cfg, "")?.unwrap();
+        let list = list_snapshots(root)?;
+        assert_eq!(list.len(), 2);
+        assert!(list[0].display_time.contains("UTC"));
+        assert!(list[0].summary.contains("resolution -> 3840x2160"));
+        assert_eq!(list[1].summary, "Applied PS5 Pro");
+
+        restore(root, &id1, false)?;
+        assert!(!root.join("lmb.toml").exists());
+        Ok(())
+    }
 }
 
 #[test]
@@ -342,6 +524,8 @@ fn bounded_history_preserves_pins() -> Result<()> {
             id: format!("1-{i}"),
             records: vec![],
             written: 0,
+            created_at: None,
+            summary: None,
         };
         fs::write(dir.join("applied.json"), canonical(&j)?)?;
         if i == 1 {

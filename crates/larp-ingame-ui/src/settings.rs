@@ -21,17 +21,39 @@ pub enum Tab {
     Upscaling,
     Display,
     Controls,
+    Visuals,
+    Achievements,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Quick, Tab::Upscaling, Tab::Display, Tab::Controls];
+    pub const ALL: [Tab; 6] = [
+        Tab::Quick,
+        Tab::Upscaling,
+        Tab::Display,
+        Tab::Controls,
+        Tab::Visuals,
+        Tab::Achievements,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Quick => "Quick",
-            Tab::Upscaling => "Upscaling & FG",
+            Tab::Upscaling => "Graphics & Upscaling",
             Tab::Display => "Display & HDR",
-            Tab::Controls => "Controls & HUD",
+            Tab::Controls => "Controls & Audio",
+            Tab::Visuals => "Visuals & Post-FX",
+            Tab::Achievements => "Achievements",
+        }
+    }
+
+    pub(crate) fn short_label(self) -> &'static str {
+        match self {
+            Tab::Quick => "Quick",
+            Tab::Upscaling => "Graphics",
+            Tab::Display => "Display",
+            Tab::Controls => "Controls",
+            Tab::Visuals => "Visuals",
+            Tab::Achievements => "Achievements",
         }
     }
 
@@ -69,9 +91,29 @@ pub enum SettingId {
     BootHint,
     MenuStyle,
     PadChord,
+    FrameWarp,
+    DlssNr,
+    HdrPaperWhite,
+    KbmEnabled,
+    KeyboardDriving,
+    HeatHaze,
+    DepthOfField,
+    Vignette,
+    Resolution,
+    Vsync,
+    RtGiUltra,
+    ControlPreset,
+    FirstPerson,
+    TouchpadMap,
+    PadFirstPerson,
+    WindowMode,
+    HdrBrightness,
+    SharpenMode,
+    DsTriggers,
+    DsHaptics,
 }
 
-pub const SETTING_COUNT: usize = 21;
+pub const SETTING_COUNT: usize = 41;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -96,16 +138,42 @@ impl SettingId {
         SettingId::BootHint,
         SettingId::MenuStyle,
         SettingId::PadChord,
+        SettingId::FrameWarp,
+        SettingId::DlssNr,
+        SettingId::HdrPaperWhite,
+        SettingId::KbmEnabled,
+        SettingId::KeyboardDriving,
+        SettingId::HeatHaze,
+        SettingId::DepthOfField,
+        SettingId::Vignette,
+        SettingId::Resolution,
+        SettingId::Vsync,
+        SettingId::RtGiUltra,
+        SettingId::ControlPreset,
+        SettingId::FirstPerson,
+        SettingId::TouchpadMap,
+        SettingId::PadFirstPerson,
+        SettingId::WindowMode,
+        SettingId::HdrBrightness,
+        SettingId::SharpenMode,
+        SettingId::DsTriggers,
+        SettingId::DsHaptics,
     ];
 
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         self as usize
     }
 
-    pub fn spec(self) -> &'static SettingSpec {
+    pub const fn spec(self) -> &'static SettingSpec {
         &CATALOG[self.index()]
     }
+
+    pub fn listed(self) -> bool {
+        !UNLISTED.contains(&self)
+    }
 }
+
+pub const UNLISTED: [SettingId; 1] = [SettingId::DlssNr];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -132,6 +200,7 @@ pub mod value {
     pub const OFF: u8 = 0;
     pub const ON: u8 = 1;
     pub const UPSCALER_DLSS: u8 = 0;
+    pub const UPSCALER_DLSS_RR: u8 = 4;
     pub const FG_OFF: u8 = 0;
     pub const FG_2X: u8 = 1;
     pub const FG_3X: u8 = 2;
@@ -145,6 +214,7 @@ pub mod value {
     pub const FPS_30: u8 = 1;
     pub const FPS_60: u8 = 2;
     pub const FPS_120: u8 = 3;
+    pub const FPS_240: u8 = 4;
     pub const HUD_OFF: u8 = 0;
     pub const HUD_COMPACT: u8 = 1;
     pub const HUD_EXPANDED: u8 = 2;
@@ -152,8 +222,19 @@ pub mod value {
     pub const PROMPTS_XBOX: u8 = 1;
     pub const PROMPTS_PLAYSTATION: u8 = 2;
     pub const PROMPTS_KEYBOARD: u8 = 3;
+    pub const PROMPTS_STEAM: u8 = 4;
     pub const STYLE_QUICK: u8 = 0;
     pub const STYLE_CLASSIC: u8 = 1;
+    pub const STYLE_FULL: u8 = 1;
+    pub const WINDOW_BORDERLESS: u8 = 0;
+    pub const WINDOW_FULLSCREEN: u8 = 1;
+    pub const WINDOW_WINDOWED: u8 = 2;
+    pub const SHARPEN_NIS: u8 = 0;
+    pub const SHARPEN_CAS: u8 = 1;
+    pub const PAD_FIRST_PERSON_OFF: u8 = 0;
+    pub const PAD_FIRST_PERSON_STICKS: u8 = 1;
+    pub const PAD_FIRST_PERSON_GRIP: u8 = 2;
+    pub const HDR_BRIGHTNESS_NEUTRAL: u8 = 10;
 }
 
 const OFF_ON: &[&str] = &["Off", "On"];
@@ -168,7 +249,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Reset,
         control: Control::Choice,
-        options: &["DLSS", "FSR", "XeSS", "Off"],
+        options: &["DLSS", "FSR", "XeSS", "Off", "DLSS RR"],
         default: 0,
         blurb: [
             "Draws fewer pixels, then rebuilds a sharp full-size image.",
@@ -198,11 +279,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: true,
         when: When::Reset,
         control: Control::Choice,
-        options: &["Preset J", "Preset K"],
-        default: 1,
+        options: &["Auto", "Preset J", "Preset K", "Preset L", "Preset M"],
+        default: 0,
         blurb: [
             "Picks which NVIDIA image model cleans up the picture.",
-            "Most players can leave this alone.",
+            "Auto chooses a preset based on the DLSS quality mode.",
         ],
     },
     SettingSpec {
@@ -252,16 +333,16 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::StreamlineFg,
-        label: "Streamline Frame Gen",
+        label: "Frame Gen Backend",
         home: Tab::Upscaling,
         quick: false,
         advanced: false,
         when: When::Start,
-        control: Control::Toggle,
-        options: OFF_ON,
+        control: Control::Choice,
+        options: &["Auto", "NVIDIA Streamline"],
         default: 0,
         blurb: [
-            "Sends DLSS frame generation through NVIDIA Streamline.",
+            "Chooses which backend runs frame generation.",
             "Takes effect the next time the game starts.",
         ],
     },
@@ -303,7 +384,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Unlimited", "30 FPS", "60 FPS", "120 FPS"],
+        options: &["Unlimited", "30 FPS", "60 FPS", "120 FPS", "240 FPS"],
         default: 0,
         blurb: [
             "Caps how many frames the game draws each second.",
@@ -316,10 +397,10 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         home: Tab::Display,
         quick: false,
         advanced: false,
-        when: When::Reset,
+        when: When::Start,
         control: Control::Toggle,
         options: OFF_ON,
-        default: 1,
+        default: 0,
         blurb: [
             "Brighter highlights and richer colour on an HDR screen.",
             "Turn it on only if your display supports HDR.",
@@ -333,8 +414,22 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Slider,
-        options: &["400 nits", "600 nits", "800 nits", "1000 nits", "1400 nits"],
-        default: 3,
+        options: &[
+            "400 nits", "500 nits", "600 nits", "700 nits", "800 nits", "900 nits", "1000 nits", "1100 nits",
+            "1200 nits", "1300 nits", "1400 nits", "1500 nits", "1600 nits", "1700 nits", "1800 nits", "1900 nits",
+            "2000 nits", "2100 nits", "2200 nits", "2300 nits", "2400 nits", "2500 nits", "2600 nits", "2700 nits",
+            "2800 nits", "2900 nits", "3000 nits", "3100 nits", "3200 nits", "3300 nits", "3400 nits", "3500 nits",
+            "3600 nits", "3700 nits", "3800 nits", "3900 nits", "4000 nits", "4100 nits", "4200 nits", "4300 nits",
+            "4400 nits", "4500 nits", "4600 nits", "4700 nits", "4800 nits", "4900 nits", "5000 nits", "5100 nits",
+            "5200 nits", "5300 nits", "5400 nits", "5500 nits", "5600 nits", "5700 nits", "5800 nits", "5900 nits",
+            "6000 nits", "6100 nits", "6200 nits", "6300 nits", "6400 nits", "6500 nits", "6600 nits", "6700 nits",
+            "6800 nits", "6900 nits", "7000 nits", "7100 nits", "7200 nits", "7300 nits", "7400 nits", "7500 nits",
+            "7600 nits", "7700 nits", "7800 nits", "7900 nits", "8000 nits", "8100 nits", "8200 nits", "8300 nits",
+            "8400 nits", "8500 nits", "8600 nits", "8700 nits", "8800 nits", "8900 nits", "9000 nits", "9100 nits",
+            "9200 nits", "9300 nits", "9400 nits", "9500 nits", "9600 nits", "9700 nits", "9800 nits", "9900 nits",
+            "10000 nits",
+        ],
+        default: 6,
         blurb: [
             "Tells the game how bright your screen can get.",
             "Match your display so highlights neither clip nor look dull.",
@@ -367,33 +462,33 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: [
             "Lower detail frees video memory and steadies the frame rate.",
-            "Use it when the VRAM bar fills; Full looks sharpest.",
+            "Full keeps the highest texture detail.",
         ],
     },
     SettingSpec {
         id: SettingId::MotionBlur,
         label: "Motion Blur",
-        home: Tab::Display,
+        home: Tab::Visuals,
         quick: true,
         advanced: false,
         when: When::Reset,
-        control: Control::Toggle,
-        options: OFF_ON,
-        default: 1,
+        control: Control::Choice,
+        options: &["Off", "25%", "50%", "75%", "100%", "150%", "200%"],
+        default: 4,
         blurb: [
-            "Smears fast movement the way a camera would.",
-            "Turn it off for a crisper picture in motion.",
+            "Controls how much fast movement blurs.",
+            "100% is the game's standard strength.",
         ],
     },
     SettingSpec {
         id: SettingId::PerfHud,
-        label: "Perf HUD",
+        label: "Performance Overlay",
         home: Tab::Controls,
         quick: true,
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Off", "Compact", "Expanded"],
+        options: &["Off", "Compact", "Detailed"],
         default: value::HUD_COMPACT,
         blurb: [
             "Shows frame rate and frame time on screen while you play.",
@@ -408,7 +503,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Auto", "Xbox", "PlayStation", "Keyboard"],
+        options: &["Auto", "Xbox", "PlayStation", "Keyboard", "Steam"],
         default: 0,
         blurb: [
             "Chooses which button icons the game shows.",
@@ -453,11 +548,11 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Quick side panel", "Classic full menu"],
+        options: &["Quick Panel", "Full Menu"],
         default: 0,
         blurb: [
             "Picks which menu F10 and the controller chord open.",
-            "Classic opens the full settings menu.",
+            "Full Menu opens every game and layer setting.",
         ],
     },
     SettingSpec {
@@ -469,18 +564,311 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         when: When::Now,
         control: Control::Toggle,
         options: OFF_ON,
-        default: 0,
+        default: 1,
         blurb: [
             "Off: Start and Select act instantly; F10 opens this menu.",
             "On: Start+Select also opens it, with a short wait on each press.",
         ],
     },
+    SettingSpec {
+        id: SettingId::FrameWarp,
+        label: "Reflex 2 Frame Warp (Exp.)",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: true,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Experimental: warps the view with late input before display.",
+            "Uses native presenter (no Streamline/XeSS FG). Restart needed.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::DlssNr,
+        label: "DLSS 5 Neural Rendering (Exp.)",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: true,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Experimental: relights upscaled frames with NVIDIA DLSS 5.",
+            "Needs DLSS or RR and a supported driver; falls back if absent.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::HdrPaperWhite,
+        label: "HDR Paper White",
+        home: Tab::Display,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &[
+            "80 nits", "100 nits", "120 nits", "150 nits", "180 nits", "200 nits",
+            "220 nits", "250 nits", "300 nits", "350 nits", "400 nits", "450 nits", "500 nits",
+        ],
+        default: 5,
+        blurb: [
+            "Controls midtone and non-peak brightness in HDR.",
+            "200 nits is reference; adjust live to match room lighting.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::KbmEnabled,
+        label: "Mouse & Keyboard",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: [
+            "Enables PC mouse and keyboard input alongside controllers.",
+            "Changes apply live without restarting the game.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::KeyboardDriving,
+        label: "Keyboard Driving",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Uses W/S for gas/brake and Space for handbrake while driving.",
+            "Changes apply live without restarting the game.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::HeatHaze,
+        label: "Heat haze",
+        home: Tab::Visuals,
+        quick: false,
+        advanced: false,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Enables the heat distortion effect.", "Applies to heat shimmer around vehicles and scenery."],
+    },
+    SettingSpec {
+        id: SettingId::DepthOfField,
+        label: "Depth of field",
+        home: Tab::Visuals,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Enables scene depth-of-field blur.", "May change focus effects in cutscenes and gameplay."],
+    },
+    SettingSpec {
+        id: SettingId::Vignette,
+        label: "Vignette",
+        home: Tab::Visuals,
+        quick: false,
+        advanced: false,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Enables screen-edge darkening.", "Turn it off to brighten the corners."],
+    },
+    SettingSpec {
+        id: SettingId::Resolution,
+        label: "Resolution",
+        home: Tab::Display,
+        quick: false,
+        advanced: false,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["Match monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1440", "2560x1080", "1920x1080", "1664x936", "1280x720"],
+        default: 0,
+        blurb: ["Sets the title display size at startup.", "Match monitor uses the launcher display size."],
+    },
+    SettingSpec {
+        id: SettingId::Vsync,
+        label: "VSync",
+        home: Tab::Display,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: ["Synchronizes presentation to display refresh.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::RtGiUltra,
+        label: "RT GI Ultra",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: false,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: ["Enables the higher ray-traced GI preset.", "Takes effect the next time you launch."],
+    },
+    SettingSpec {
+        id: SettingId::ControlPreset,
+        label: "Keyboard & Mouse Preset",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Stock", "Vodka", "Classic"],
+        default: 0,
+        blurb: ["Selects the keyboard and mouse layout.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::FirstPerson,
+        label: "First-person view",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: ["Switches the title camera. F7 also toggles it.", "Applies on foot and while driving."],
+    },
+    SettingSpec {
+        id: SettingId::TouchpadMap,
+        label: "DualSense map gestures",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Swipe to pan and pinch to zoom on the map.", "Touchpad clicks keep their normal controls."],
+    },
+    SettingSpec {
+        id: SettingId::PadFirstPerson,
+        label: "First-Person Shortcut",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Off", "L3 + R3", "Steam Right Grip"],
+        default: value::PAD_FIRST_PERSON_STICKS,
+        blurb: ["Switches between first and third person on a controller.", "Changes apply straight away."],
+    },
+    SettingSpec {
+        id: SettingId::WindowMode,
+        label: "Window Mode",
+        home: Tab::Display,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Borderless", "Fullscreen", "Windowed"],
+        default: value::WINDOW_BORDERLESS,
+        blurb: ["Chooses how the game window fills the screen.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::HdrBrightness,
+        label: "HDR Brightness",
+        home: Tab::Display,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &[
+            "0.50", "0.55", "0.60", "0.65", "0.70", "0.75", "0.80", "0.85", "0.90", "0.95", "1.00",
+            "1.05", "1.10", "1.15", "1.20", "1.25", "1.30", "1.35", "1.40", "1.45", "1.50", "1.55",
+            "1.60", "1.65", "1.70", "1.75", "1.80", "1.85", "1.90", "1.95", "2.00",
+        ],
+        default: value::HDR_BRIGHTNESS_NEUTRAL,
+        blurb: [
+            "Scales HDR brightness below the peak.",
+            "Changes apply straight away.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::SharpenMode,
+        label: "Sharpening Mode",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["NVIDIA NIS", "FidelityFX CAS"],
+        default: value::SHARPEN_NIS,
+        blurb: ["Chooses the filter that sharpens the upscaled image.", "Changes apply straight away."],
+    },
+    SettingSpec {
+        id: SettingId::DsTriggers,
+        label: "DualSense Adaptive Triggers",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Adds trigger resistance and effects on a DualSense.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::DsHaptics,
+        label: "DualSense Haptics",
+        home: Tab::Controls,
+        quick: false,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Plays game audio through the DualSense haptic motors.", "Changes apply immediately."],
+    },
 ];
+
+/// Returns `Some(reason)` when a row does not apply to the currently active upscaler
+/// (e.g. normal DLSS-only controls under DLSS RR, or `RrMode` when DLSS RR is off).
+fn rr_active(settings: &Settings) -> bool {
+    let upscaler = settings.known(SettingId::Upscaler);
+    upscaler == Some(value::UPSCALER_DLSS_RR)
+        || (upscaler == Some(value::UPSCALER_DLSS)
+            && settings.known(SettingId::RayReconstruction) == Some(value::ON))
+}
+
+pub fn rr_controls(settings: &Settings, id: SettingId) -> bool {
+    rr_active(settings) && match id {
+        SettingId::DlssPreset => true,
+        SettingId::UpscaleQuality => settings.known(SettingId::RrMode).is_some_and(|m| m != 0),
+        _ => false,
+    }
+}
+
+pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'static str> {
+    let upscaler = settings.known(SettingId::Upscaler);
+    match id {
+        SettingId::RrMode if !rr_active(settings) => Some("Needs DLSS RR"),
+        SettingId::DlssPreset if rr_controls(settings, id)
+            || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),
+        SettingId::UpscaleQuality if rr_controls(settings, id) => Some("Using RR Mode"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
     values: [u8; SETTING_COUNT],
-    unknown: u32,
+    unknown: u64,
 }
 
 impl Default for Settings {
@@ -573,7 +961,7 @@ impl Rows {
                 Tab::Quick => s.quick,
                 t => s.home == t,
             };
-            if on_tab && (advanced || !s.advanced) {
+            if on_tab && (advanced || !s.advanced) && s.id.listed() {
                 ids[len] = s.id;
                 len += 1;
             }
@@ -613,9 +1001,13 @@ mod tests {
     #[test]
     fn every_tab_has_rows_and_quick_holds_ten() {
         for tab in Tab::ALL {
+            if tab == Tab::Achievements {
+                continue;
+            }
             for advanced in [false, true] {
                 let rows = Rows::for_tab(tab, advanced);
-                assert!(!rows.is_empty() && rows.len() <= 10, "{tab:?} {advanced}");
+                assert!(!rows.is_empty(), "{tab:?} {advanced}");
+                assert!(rows.len() <= MAX_ROWS, "{tab:?} {advanced}");
             }
         }
         assert_eq!(Rows::for_tab(Tab::Quick, false).len(), 10);
@@ -655,7 +1047,7 @@ mod tests {
         assert_eq!(SettingId::TextureDetail.spec().options, &["Full", "1 level down", "2 levels down"]);
         assert_eq!(SettingId::TextureDetail.spec().when, When::Now);
         assert_eq!(SettingId::MotionBlur.spec().when, When::Reset);
-        assert_eq!(SettingId::MotionBlur.spec().control, Control::Toggle);
+        assert_eq!(SettingId::MotionBlur.spec().control, Control::Choice);
         assert_eq!(SettingId::RrMode.spec().options.len(), 6);
         assert_eq!(SettingId::RrMode.spec().home, Tab::Upscaling);
         assert_eq!(SettingId::Refresh.spec().when, When::Now);
@@ -700,7 +1092,7 @@ mod tests {
         assert_eq!(s.label(SettingId::Refresh), CUSTOM);
         assert_eq!(s.known(SettingId::Refresh), None);
         assert_eq!(s.stepped(SettingId::Refresh, 1, false), 0);
-        assert_eq!(s.stepped(SettingId::Refresh, -1, false), value::FPS_120);
+        assert_eq!(s.stepped(SettingId::Refresh, -1, false), value::FPS_240);
         let mut edited = s;
         assert!(edited.set(SettingId::Refresh, s.get(SettingId::Refresh)));
         assert_eq!(edited.known(SettingId::Refresh), Some(value::FPS_UNLIMITED));
@@ -713,9 +1105,31 @@ mod tests {
         let s = Settings::defaults();
         assert_eq!(s.label(SettingId::FrameGen), "Off");
         assert_eq!(s.label(SettingId::UpscaleQuality), "Performance");
-        assert_eq!(s.label(SettingId::MenuStyle), "Quick side panel");
+        assert_eq!(s.label(SettingId::MenuStyle), "Quick Panel");
         assert_eq!(SettingId::Upscaler.spec().options[3], "Off");
-        assert_eq!(s.get(SettingId::PadChord), value::OFF, "Start and Select pass straight through");
+        assert_eq!(s.get(SettingId::PadChord), value::ON, "Start and Select open the quick panel");
+        assert_eq!(s.label(SettingId::PadFirstPerson), "L3 + R3");
+        assert_eq!(s.label(SettingId::WindowMode), "Borderless");
+        assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
+        assert_eq!(s.label(SettingId::SharpenMode), "NVIDIA NIS");
+        assert_eq!((s.get(SettingId::DsTriggers), s.get(SettingId::DsHaptics)), (value::ON, value::ON));
+    }
+
+    #[test]
+    fn pc_port_rows_are_honest_about_when_they_apply() {
+        for (id, when) in [
+            (SettingId::WindowMode, When::Now),
+            (SettingId::HdrBrightness, When::Now),
+            (SettingId::SharpenMode, When::Now),
+            (SettingId::PadFirstPerson, When::Now),
+            (SettingId::DsTriggers, When::Now),
+            (SettingId::DsHaptics, When::Now),
+        ] {
+            assert_eq!(id.spec().when, when, "{id:?}");
+        }
+        let brightness = SettingId::HdrBrightness.spec();
+        assert_eq!(brightness.control, Control::Slider);
+        assert_eq!((brightness.options.len(), brightness.options[0], brightness.options[30]), (31, "0.50", "2.00"));
     }
 
     #[test]
@@ -735,5 +1149,30 @@ mod tests {
         assert_eq!(When::Start.badge(), "Restart needed");
         assert_eq!(SettingId::StreamlineFg.spec().when, When::Start);
         assert_eq!(SettingId::RtQuality.spec().when, When::Start);
+        assert_eq!(SettingId::FrameWarp.spec().when, When::Start);
+        assert_eq!(SettingId::DlssNr.spec().when, When::Start);
+        assert!(Rows::for_tab(Tab::Upscaling, true).as_slice().contains(&SettingId::FrameWarp));
+        assert!(!Rows::for_tab(Tab::Upscaling, false).as_slice().contains(&SettingId::FrameWarp));
+    }
+
+    #[test]
+    fn dlss5_neural_rendering_is_listed_on_no_tab_in_either_view() {
+        assert_eq!(UNLISTED, [SettingId::DlssNr]);
+        for tab in Tab::ALL {
+            for advanced in [false, true] {
+                let expected: Vec<SettingId> = CATALOG
+                    .iter()
+                    .filter(|s| match tab {
+                        Tab::Quick => s.quick,
+                        t => s.home == t,
+                    })
+                    .filter(|s| advanced || !s.advanced)
+                    .map(|s| s.id)
+                    .filter(|&id| id != SettingId::DlssNr)
+                    .collect();
+                assert_eq!(Rows::for_tab(tab, advanced).as_slice(), expected.as_slice(), "{tab:?} {advanced}");
+            }
+        }
+        assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq([SettingId::DlssNr]));
     }
 }

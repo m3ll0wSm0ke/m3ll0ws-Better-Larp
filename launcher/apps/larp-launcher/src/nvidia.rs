@@ -1,41 +1,144 @@
 use super::*;
-pub fn check(root: &Path, game: &Map<String>, env: &Map<String>) -> Result<()> {
-    let gen_name = env
-        .get("LARP_FRAME_GENERATOR")
-        .or_else(|| game.get("frame_generator"));
-    if env
-        .get("LARP_FG_BACKEND")
-        .is_some_and(|s| s == "streamline")
-        || gen_name.is_some_and(|s| s.eq_ignore_ascii_case("skodar"))
-    {
+use larp_settings::lmb_config::LmbConfig;
+
+fn find_in_dirs(root: &Path, dirs: &[&str], leaf: &str) -> Result<Option<PathBuf>> {
+    for dir in dirs {
+        let p = inside(root, &Path::new(dir).join(leaf))?;
+        if p.try_exists()? {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+fn fg_active(fg: &str) -> bool {
+    matches!(
+        fg.trim().to_ascii_lowercase().as_str(),
+        "2x" | "3x" | "4x" | "5x" | "6x"
+    )
+}
+
+/// Gate NVIDIA Authenticode verification strictly to when NVIDIA DLSS / DLSS-RR / Streamline FG
+/// is actually enabled. Searches BOTH `bin/dlss` and `bin/streamline` for `nvngx_dlss.dll` /
+/// `nvngx_dlssg.dll` (supporting 66.5 MB deduplication), and searches `bin/dlssnr/<build>`,
+/// `bin/dlssnr`, and `bin/dlss` for `nvngx_dlssnr.dll`.
+pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Result<()> {
+    let is_nvidia = hw.vendor_name() == "nvidia" || hw.vendor.is_none();
+    if !is_nvidia {
+        return Ok(());
+    }
+    let up = cfg.graphics.upscaler.to_ascii_lowercase();
+    let gen_name = cfg.graphics.frame_generator.to_ascii_lowercase();
+    let fg_on = fg_active(&cfg.graphics.frame_generation);
+    let warp_on = cfg.graphics.frame_warp.eq_ignore_ascii_case("on");
+    let streamline_enabled = fg_on
+        && !warp_on
+        && gen_name == "dlss"
+        && cfg.graphics.streamline != "off";
+
+    if streamline_enabled {
         for leaf in [
             "sl.interposer.dll",
             "sl.common.dll",
             "sl.dlss_g.dll",
             "sl.pcl.dll",
             "sl.reflex.dll",
-            "nvngx_dlssg.dll",
         ] {
             let path = inside(root, &Path::new("bin/streamline").join(leaf))?;
-            verify(&path, leaf.starts_with("nvngx")).with_context(|| format!("invalid {leaf}"))?;
+            verify(&path, false).with_context(|| format!("invalid {leaf}"))?;
         }
+        // nvngx_dlssg.dll may reside in bin/streamline OR deduplicated in bin/dlss
+        let dlssg = find_in_dirs(root, &["bin/streamline", "bin/dlss"], "nvngx_dlssg.dll")?
+            .context("Missing nvngx_dlssg.dll in bin/streamline or bin/dlss")?;
+        verify(&dlssg, true).context("invalid nvngx_dlssg.dll")?;
+    }
+
+    if up.starts_with("dlss") {
+        let dlss = find_in_dirs(root, &["bin/dlss", "bin/streamline"], "nvngx_dlss.dll")?
+            .context("Missing nvngx_dlss.dll in bin/dlss or bin/streamline")?;
+        verify(&dlss, true).context("invalid nvngx_dlss.dll")?;
+    }
+    if up == "dlss-rr" {
+        let dlssd = find_in_dirs(root, &["bin/dlss", "bin/streamline"], "nvngx_dlssd.dll")?
+            .context("Missing nvngx_dlssd.dll in bin/dlss or bin/streamline")?;
+        verify(&dlssd, true).context("invalid nvngx_dlssd.dll")?;
+    }
+    if cfg.graphics.dlss_nr {
+        let build = match cfg.graphics.dlss_nr_build.as_str() {
+            "fp8" => "fp8",
+            "fp16" => "fp16",
+            _ if hw.arch_name() == "blackwell" => "fp8",
+            _ => "fp16",
+        };
+        let sub = format!("bin/dlssnr/{build}");
+        if let Some(nr) = find_in_dirs(root, &[&sub, "bin/dlssnr", "bin/dlss"], "nvngx_dlssnr.dll")?
+        {
+            verify(&nr, true).context("invalid nvngx_dlssnr.dll")?;
+        }
+    }
+    Ok(())
+}
+
+/// Legacy v0.6 verification path, now gated on NVIDIA FG / DLSS actually being enabled
+/// and supporting deduplicated `bin/dlss` + `bin/streamline` lookups.
+pub fn check(
+    root: &Path,
+    game: &Map<String>,
+    env: &Map<String>,
+    hw: &discover::Hardware,
+) -> Result<()> {
+    let is_nvidia = hw.vendor_name() == "nvidia" || hw.vendor.is_none();
+    if !is_nvidia {
+        return Ok(());
+    }
+    let gen_name = env
+        .get("LARP_FRAME_GENERATOR")
+        .or_else(|| game.get("frame_generator"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let fg_val = env
+        .get("LARP_FRAME_GENERATION")
+        .or_else(|| game.get("frame_generation"))
+        .map(String::as_str)
+        .unwrap_or("off");
+    let streamline_needed = fg_active(fg_val)
+        && env
+            .get("LARP_FG_BACKEND")
+            .is_some_and(|s| s == "streamline")
+        && gen_name != "skodar";
+    if streamline_needed {
+        for leaf in [
+            "sl.interposer.dll",
+            "sl.common.dll",
+            "sl.dlss_g.dll",
+            "sl.pcl.dll",
+            "sl.reflex.dll",
+        ] {
+            let path = inside(root, &Path::new("bin/streamline").join(leaf))?;
+            verify(&path, false).with_context(|| format!("invalid {leaf}"))?;
+        }
+        let dlssg = find_in_dirs(root, &["bin/streamline", "bin/dlss"], "nvngx_dlssg.dll")?
+            .context("Missing nvngx_dlssg.dll")?;
+        verify(&dlssg, true).context("invalid nvngx_dlssg.dll")?;
     }
     let up = env
         .get("LARP_UPSCALER")
         .or_else(|| game.get("upscaler"))
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_default();
-    for leaf in ["nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll"] {
-        let p = inside(root, &Path::new("bin/dlss").join(leaf))?;
-        if p.try_exists()?
-            || leaf == "nvngx_dlss.dll" && up.starts_with("dlss")
-            || leaf == "nvngx_dlssd.dll" && up == "dlss-rr"
-        {
-            verify(&p, true).with_context(|| format!("invalid {leaf}"))?;
-        }
+    if up.starts_with("dlss") {
+        let dlss = find_in_dirs(root, &["bin/dlss", "bin/streamline"], "nvngx_dlss.dll")?
+            .context("Missing nvngx_dlss.dll")?;
+        verify(&dlss, true).context("invalid nvngx_dlss.dll")?;
+    }
+    if up == "dlss-rr" {
+        let dlssd = find_in_dirs(root, &["bin/dlss", "bin/streamline"], "nvngx_dlssd.dll")?
+            .context("Missing nvngx_dlssd.dll")?;
+        verify(&dlssd, true).context("invalid nvngx_dlssd.dll")?;
     }
     Ok(())
 }
+
 fn verify(p: &Path, nvidia: bool) -> Result<()> {
     use std::io::{Seek, SeekFrom};
     let mut f = fs::File::open(p)?;
@@ -122,26 +225,55 @@ fn signer(p: &Path) -> Result<()> {
         result
     }
 }
-#[test]
-fn unsigned() {
-    let d = tempfile::tempdir().unwrap();
-    let f = d.path().join("nvngx_dlssg.dll");
-    assert!(verify(&f, true).is_err());
-    fs::write(&f, b"MZinvalid").unwrap();
-    assert!(verify(&f, true).is_err())
-}
 
-#[test]
-fn pins_executables_only() {
-    let l = larp_settings::legacy::load().unwrap();
-    assert_eq!(l.index.files.len(), 2);
-    assert!(l.index.files.keys().all(|p| p.ends_with(".exe")));
-}
-#[cfg(windows)]
-#[test]
-fn different_publisher() {
-    let os = std::env::var_os("SystemRoot").unwrap();
-    let dll = PathBuf::from(os).join("System32/kernel32.dll");
-    verify(&dll, false).unwrap();
-    assert!(signer(&dll).is_err())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsigned() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("nvngx_dlssg.dll");
+        assert!(verify(&f, true).is_err());
+        fs::write(&f, b"MZinvalid").unwrap();
+        assert!(verify(&f, true).is_err())
+    }
+
+    #[test]
+    fn pins_executables_only() {
+        let l = larp_settings::legacy::load().unwrap();
+        assert_eq!(l.index.files.len(), 2);
+        assert!(l.index.files.keys().all(|p| p.ends_with(".exe")));
+    }
+
+    #[test]
+    fn skips_streamline_check_on_amd_or_when_fg_off() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut cfg = LmbConfig::default();
+        cfg.graphics.upscaler = "fsr".into();
+        cfg.graphics.frame_generation = "off".into();
+        // No bin/streamline or bin/dlss at all -> succeeds!
+        let amd = discover::Hardware {
+            vendor: Some(0x1002),
+            gpu: Some("AMD Radeon RX 7900 XTX".into()),
+            ..Default::default()
+        };
+        check_v07(d.path(), &cfg, &amd)?;
+        let nv = discover::Hardware {
+            vendor: Some(0x10de),
+            gpu: Some("NVIDIA GeForce RTX 4090".into()),
+            ..Default::default()
+        };
+        check_v07(d.path(), &cfg, &nv)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn different_publisher() {
+        let os = std::env::var_os("SystemRoot").unwrap();
+        let dll = PathBuf::from(os).join("System32/kernel32.dll");
+        verify(&dll, false).unwrap();
+        assert!(signer(&dll).is_err())
+    }
 }

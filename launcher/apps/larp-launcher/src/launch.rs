@@ -2,9 +2,32 @@ use super::*;
 use discover::Release;
 use larp_settings::{
     Value, legacy,
+    lmb_config::LmbConfig,
     resolve::{Layers, resolve},
     store::Ini,
 };
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrewarmProgress {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub done: u32,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub pid: u32,
+}
+
+/// Read the engine's atomic `--progress-file` (`logs/prewarm-progress.json`) for the Launching view.
+pub fn read_prewarm_progress(root: &Path) -> Option<PrewarmProgress> {
+    let path = inside(root, Path::new("logs/prewarm-progress.json")).ok()?;
+    let bytes = read(&path, 65536).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn same_installation(root: &Path, image: Option<&Path>) -> Result<bool> {
     let Some(path) = image.and_then(|p| p.canonicalize().ok()) else {
         eprintln!("warning: running game image could not be identified");
@@ -46,8 +69,11 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
             n.as_str(),
             "larp.exe" | "larp-znver5.exe" | "larp-alderlake.exe" | "larp"
         ) {
-            // The read-only profile query uses the same executable as the game.
-            if p.cmd().get(1).is_some_and(|arg| arg == "nv-profile") {
+            // The read-only profile/cpu-variant queries use the same executable as the game.
+            if p.cmd()
+                .get(1)
+                .is_some_and(|arg| arg == "nv-profile" || arg == "cpu-variant")
+            {
                 continue;
             }
             ensure!(
@@ -59,6 +85,38 @@ pub fn ensure_idle(root: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Build v0.7.0 engine CLI arguments with `--config <root>\lmb.toml` and
+/// `--progress-file <root>\logs\prewarm-progress.json`.
+pub fn args_v07(root: &Path, title: &Path, cfg: &LmbConfig) -> Result<Vec<String>> {
+    let console = cfg.effective_console();
+    ensure!(title.is_absolute() && matches!(console, "series-s" | "series-x"));
+    let config_path = root.join("lmb.toml");
+    let progress_path = root.join("logs").join("prewarm-progress.json");
+    let mut args = vec![
+        "run".into(),
+        title.to_str().context("title")?.into(),
+        "--execute".into(),
+        "--console".into(),
+        console.into(),
+        "--config".into(),
+        config_path.to_str().context("config path")?.into(),
+        "--progress-file".into(),
+        progress_path.to_str().context("progress path")?.into(),
+    ];
+    if cfg.graphics.stream_budget > 0 {
+        args.extend([
+            "--stream-budget".into(),
+            cfg.graphics.stream_budget.to_string(),
+        ]);
+    }
+    if cfg.graphics.card_budget > 0 {
+        args.extend(["--card-budget".into(), cfg.graphics.card_budget.to_string()]);
+    }
+    args.push("--".into());
+    Ok(args)
+}
+
 pub fn args(title: &Path, console: &str, opt: &Map<String>) -> Result<Vec<String>> {
     ensure!(title.is_absolute() && matches!(console, "series-s" | "series-x"));
     let mut args = vec![
@@ -273,6 +331,7 @@ pub struct LaunchPlan {
     title_id: String,
     base: PathBuf,
     r: Release,
+    use_v07: bool,
     argv: Vec<String>,
     vars: Map<String>,
     env: Map<String>,
@@ -285,30 +344,144 @@ pub struct LaunchPlan {
     _mutex: std::os::windows::io::OwnedHandle,
 }
 
-pub fn preflight(root: &Path, hw: &discover::Hardware) -> Result<LaunchPlan> {
-    prepare(root, || Ok(hw.clone()))
+#[test]
+fn play_uses_verified_engine_capabilities_and_migrates_under_its_launch_lock() -> Result<()> {
+    for version in ["v0.7.0-ux-preview", "v0.6.3"] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("bin"))?;
+        fs::create_dir_all(root.join("data/1234ABCD"))?;
+        fs::write(
+            root.join("bin/version.json"),
+            format!(r#"{{"version":"{version}"}}"#),
+        )?;
+        fs::write(root.join("bin/larp.exe"), b"engine")?;
+        fs::write(root.join("title.exe"), b"title")?;
+        fs::write(root.join("options.ini"), "ds_speaker = off\n")?;
+        let settings = root.join("data/1234ABCD/settings.ini");
+        fs::write(&settings, "[picture]\nhdr_vignette = 0.50\n")?;
+        let v07 = version.contains("0.7");
+        if !v07 {
+            fs::write(root.join("lmb.toml"), "[meta]\nsetup_done = true\n")?;
+        }
+        let plan = prepare(root, (!v07).then_some("PS5 Pro"), true, || {
+            Ok(discover::Hardware {
+                vendor: Some(0x1002),
+                ..Default::default()
+            })
+        })?;
+        for flag in ["--config", "--progress-file"] {
+            assert_eq!(plan.argv.iter().any(|arg| arg == flag), v07);
+        }
+        drop(plan);
+        assert_eq!(settings.exists(), !v07);
+        assert_eq!(root.join("options.ini").exists(), !v07);
+        if v07 {
+            let mut cfg = store::load_lmb(root)?;
+            assert!(!cfg.controls.ds_speaker && cfg.graphics.vignette);
+            cfg.ui.reduce_motion = true;
+            store::save_lmb(root, &cfg, "Reduce motion")?;
+            assert_eq!(store::load_lmb(root)?.graphics.game["hdr_vignette"], "0.50");
+        }
+    }
+    Ok(())
 }
+
+pub fn preflight(root: &Path, hw: &discover::Hardware) -> Result<LaunchPlan> {
+    prepare(root, None, false, || Ok(hw.clone()))
+}
+
 fn prepare(
     root: &Path,
+    profile: Option<&str>,
+    force_v3: bool,
     hardware: impl FnOnce() -> Result<discover::Hardware>,
 ) -> Result<LaunchPlan> {
     let base = resolved_root(root)?;
     let root = base.as_path();
     inside(root, Path::new("logs"))?;
-    let title =
-        discover::game(root, &discover::steam_roots()).context("Select target executable")?;
     #[cfg(windows)]
     let _mutex = win::mutex()?;
-    // Never attempt journal recovery on an unrecognized installation.
-    let mut r = discover::verify_for_launch(root)?;
+    let mut r = discover::verify_for_launch_with_options(root, force_v3)?;
     let _lock =
         lock(root, ".launcher-start.lock").context("Another launch or save is in progress")?;
     ensure_idle(root)?;
     if root.join("settings-backup/pending.json").try_exists()? {
         store::recover_for_play(root)?;
-        // Recovery can change env.ini and hence the selected CPU variant.
-        r = discover::verify_for_launch(root)?;
+        r = discover::verify_for_launch_with_options(root, force_v3)?;
     }
+
+    let title = discover::game(root, &discover::steam_roots(), &discover::xbox_roots())
+        .context("Select target executable")?;
+    let title_id = discover::title_id(root, Some(&title));
+
+    if r.is_v07 {
+        // Ensure lmb.toml exists (migrating from legacy v0.6 once if needed)
+        let (mut cfg, mut mig) = migrate::migrate_if_needed_locked(root, &_lock)?;
+        if let Some(notice) = migrate::check_and_quarantine_shader_replace(root, &r.version)? {
+            mig.warnings.push(format!(
+                "Quarantined stale shader-replace to {}: {}",
+                notice.quarantined_to.display(),
+                notice.reason
+            ));
+        }
+        if frontier::reconcile_cache_epoch(
+            root,
+            &mut cfg,
+            frontier::ReleaseShaders::of(&r),
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .as_deref(),
+        )
+        .changed
+            && let Some(edit) = store::preview_lmb(root, &cfg)?
+        {
+            store::save_locked(root, &[edit])?;
+        }
+        if let Some(p) = profile {
+            cfg.apply_profile(p)?;
+            // Save updated lmb.toml without re-acquiring .launcher-start.lock (we already hold it)
+            if let Some(edit) = store::preview_lmb(root, &cfg)? {
+                store::save_locked(root, &[edit])?;
+            }
+        } else if !root.join("lmb.toml").is_file() {
+            if let Some(edit) = store::preview_lmb(root, &cfg)? {
+                store::save_locked(root, &[edit])?;
+            }
+        }
+
+        let hw = hardware()?;
+        let runtime_exes = preflight::runtime_exe_paths(root);
+        let _ = preflight::ensure_gpu_preference(&runtime_exes);
+        let _ = preflight::ensure_game_bar_registration(&runtime_exes);
+        let _ = preflight::run_health_checks(root, &cfg, &hw, None);
+
+        let host = frontier::Host::probe(root, cfg.effective_console() == "series-s", hw.clone());
+        let (vars, mut warnings) = frontier::v07_env(root, &cfg, &host)?;
+        warnings.extend(mig.warnings);
+        crate::nvidia::check_v07(root, &cfg, &hw)?;
+
+        let argv = args_v07(root, &title, &cfg)?;
+        let screen = hw.selected_resolution(&cfg.display.monitor);
+        return Ok(LaunchPlan {
+            title_id,
+            base,
+            r,
+            use_v07: true,
+            argv,
+            vars,
+            env: cfg.overrides.clone(),
+            game: cfg.graphics.game.clone(),
+            screen,
+            warnings,
+            memory: None,
+            _lock,
+            #[cfg(windows)]
+            _mutex,
+        });
+    }
+
+    // Legacy v0.6.x compatibility path
     let opt = options(root).context("Cannot read options.ini")?;
     let console = if opt.get("_console").is_some_and(|v| v == "s")
         || opt.get("console").is_some_and(|s| s == "series-s")
@@ -327,7 +500,6 @@ fn prepare(
         args(&title, console, &opt)?
     };
     let env = frontier::env_file(root).context("Cannot read env.ini")?;
-    let title_id = discover::title_id(root, None);
     let settings = inside(root, Path::new(&discover::settings_rel(&title_id)))?;
     let game = if settings.try_exists()? {
         Ini::decode(&read(&settings, 4 << 20)?)
@@ -341,7 +513,8 @@ fn prepare(
     } else {
         Default::default()
     };
-    let (mut vars, warnings, memory) = if r.legacy {
+    let monitor_sel = opt.get("monitor").map(String::as_str).unwrap_or("primary");
+    let (mut vars, mut warnings, memory) = if r.legacy {
         let l = legacy::load_for(&r.version)?;
         let (preview, _) = frontier::preview(root, &l, &opt, &game, &env, &hw)?;
         ensure!(
@@ -351,7 +524,7 @@ fn prepare(
         );
         let host = frontier::Host::probe(root, console == "series-s", hw.clone());
         let (vars, warnings) = frontier::scoped_env(root, &l, &opt, &game, &env, &host)?;
-        crate::nvidia::check(root, &game, &vars)?;
+        crate::nvidia::check(root, &game, &vars, &hw)?;
         let low_ram = frontier::validated(&l, &opt)?
             .get("low_memory")
             .is_some_and(|v| v == "on");
@@ -361,22 +534,32 @@ fn prepare(
         let (vars, warnings) = signed_env(root, &r, &opt, &game, &env)?;
         (vars, warnings, None)
     };
+    if profile.is_some() {
+        warnings.push("Profiles require v0.7. Using the installed v0.6 INI settings.".into());
+    }
     if r.legacy {
-        if opt.get("launcher_monitor").is_some_and(|v| v == "on")
-            && !env.contains_key("LARP_MONITOR")
+        if !env.contains_key("LARP_MONITOR")
             && let Some(m) = opt
                 .get("monitor")
-                .filter(|m| m.len() == 1 && matches!(m.as_bytes()[0], b'1'..=b'9'))
+                .map(|m| m.trim())
+                .filter(|m| {
+                    !m.is_empty()
+                        && !m.eq_ignore_ascii_case("primary")
+                        && !m.eq_ignore_ascii_case("default")
+                })
         {
-            vars.insert("LARP_MONITOR".into(), m.clone());
+            vars.insert("LARP_MONITOR".into(), m.to_string());
         }
         if !env.contains_key("LARP_FRAME_RATE") {
             if opt.get("launcher_pacing").is_some_and(|v| v == "auto") {
                 let hz = hw
-                    .refresh
+                    .selected_refresh(monitor_sel)
                     .context("Refresh unavailable. Pick a fixed cap.")?;
                 let cap = vrr_rate(hz, &game).context("Invalid display rate")?;
                 vars.insert("LARP_FRAME_RATE".into(), cap.to_string());
+                // Never export competing LARP_FRAME_PACING + LARP_FRAME_RATE together
+                vars.remove("LARP_FRAME_PACING");
+                vars.remove("LARP_FRAME_PACING_FPS");
             } else if opt.contains_key("launcher_pacing")
                 && let Some(rate) = game.get("frame_rate").filter(|s| {
                     frontier::custom_rate(s)
@@ -384,18 +567,22 @@ fn prepare(
                 })
             {
                 vars.insert("LARP_FRAME_RATE".into(), rate.clone());
+                vars.remove("LARP_FRAME_PACING");
+                vars.remove("LARP_FRAME_PACING_FPS");
             }
         }
     }
+    let screen = hw.selected_resolution(monitor_sel);
     Ok(LaunchPlan {
         title_id,
         base,
         r,
+        use_v07: false,
         argv,
         vars,
         env,
         game,
-        screen: hw.resolution,
+        screen,
         warnings,
         memory,
         _lock,
@@ -605,7 +792,16 @@ fn v06_plain_launch_rate_preserves_customizations() -> Result<()> {
 }
 
 pub fn play(root: &Path, facts: Option<&str>) -> Result<i32> {
-    let plan = prepare(root, || {
+    play_with_options(root, facts, None, false)
+}
+
+pub fn play_with_options(
+    root: &Path,
+    facts: Option<&str>,
+    profile: Option<&str>,
+    force_v3: bool,
+) -> Result<i32> {
+    let plan = prepare(root, profile, force_v3, || {
         play_hardware(facts, || {
             #[cfg(windows)]
             return isolated_hardware(
@@ -621,6 +817,7 @@ pub fn play(root: &Path, facts: Option<&str>) -> Result<i32> {
         title_id,
         base,
         r,
+        use_v07,
         argv,
         vars,
         env,
@@ -633,10 +830,15 @@ pub fn play(root: &Path, facts: Option<&str>) -> Result<i32> {
         _mutex,
     } = plan;
     let root = base.as_path();
-    if r.legacy {
+    if !use_v07 && r.legacy {
         seed_settings(root, &title_id, &r.version, &game, &vars, screen.as_deref())?;
     }
     let files = logs(root)?;
+    // Remove stale progress JSON before launch so Launching UI starts clean
+    let progress_file = root.join("logs/prewarm-progress.json");
+    if progress_file.is_file() {
+        let _ = fs::remove_file(&progress_file);
+    }
     let rate = env
         .get("LARP_FRAME_RATE")
         .or_else(|| game.get("frame_rate"));
@@ -646,7 +848,17 @@ pub fn play(root: &Path, facts: Option<&str>) -> Result<i32> {
                 .get("frame_rate")
                 .is_ok_and(|s| !s.domain.accepts(&Value::String((*v).clone())))
     });
-    let mut session = serde_json::json!({"warnings":warnings,"custom_frame_rate":custom,"cpu_variant":if r.exe.ends_with("larp-znver5.exe"){"znver5"}else{"x86-64-v3"},"launch_id":nonce(),"image":r.exe.file_name().unwrap().to_string_lossy(),"build":r.version,"sha256":r.hash,"start":time::OffsetDateTime::now_utc().unix_timestamp(),"pending":true});
+    let mut session = serde_json::json!({
+        "warnings": warnings,
+        "custom_frame_rate": custom,
+        "cpu_variant": r.cpu_variant,
+        "launch_id": nonce(),
+        "image": r.exe.file_name().unwrap().to_string_lossy(),
+        "build": r.version,
+        "sha256": r.hash,
+        "start": time::OffsetDateTime::now_utc().unix_timestamp(),
+        "pending": true
+    });
     atomic(&root.join("logs/session.json"), &canonical(&session)?)?;
     if let Some(memory) = &memory {
         launcher_log(root, memory);
@@ -831,7 +1043,6 @@ mod win {
         line.push(0);
         let input = fs::File::open("NUL")?;
         let handles = [&input, &files.0, &files.1].map(|f| HANDLE(f.as_raw_handle()));
-        // Backing buffers, attribute list and file handles stay alive across CreateProcessW.
         unsafe {
             for h in handles {
                 SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)?
@@ -909,7 +1120,9 @@ mod tests {
                     match (s.key.as_str(), v.as_str()) {
                         ("streamline", "on") => assert_eq!(w, "streamline"),
                         ("streamline", "off") => assert!(w.is_empty()),
-                        (_, "on" | "off") if s.codec == "one_zero" => assert!(w == "1" || w == "0"),
+                        (_, "on" | "off") if s.codec == "one_zero" => {
+                            assert!(w == "1" || w == "0")
+                        }
                         _ => assert_eq!(w, v),
                     }
                 }
@@ -917,7 +1130,7 @@ mod tests {
         }
     }
     #[test]
-    fn argv() {
+    fn argv_and_v07_args() {
         let root = std::env::current_dir().unwrap();
         let a = args(
             &root.join("My Title.exe"),
@@ -935,7 +1148,18 @@ mod tests {
                 "123",
                 "--"
             ]
-        )
+        );
+        let mut cfg = LmbConfig::default();
+        cfg.meta.console = "series-x".into();
+        cfg.graphics.card_budget = 512;
+        let v07 = args_v07(&root, &root.join("Title.exe"), &cfg).unwrap();
+        assert_eq!(v07[0], "run");
+        assert_eq!(v07[2], "--execute");
+        assert_eq!(v07[5], "--config");
+        assert!(v07[6].ends_with("lmb.toml"));
+        assert_eq!(v07[7], "--progress-file");
+        assert!(v07[8].ends_with("prewarm-progress.json"));
+        assert_eq!(&v07[9..], ["--card-budget", "512", "--"]);
     }
     #[test]
     fn parked_child() {
@@ -1008,10 +1232,10 @@ fn deny_write() {
 #[test]
 fn v06_rr_launch_seed_and_override_precedence() -> Result<()> {
     for (mode, expected) in [
-        ("default", "balanced"),
-        ("", "balanced"),
-        ("quality", "quality"),
-        ("performance", "performance"),
+        ("default", Some("default")),
+        ("", None),
+        ("quality", Some("quality")),
+        ("performance", Some("performance")),
     ] {
         let d = tempfile::tempdir()?;
         let root = d.path();
@@ -1032,7 +1256,7 @@ fn v06_rr_launch_seed_and_override_precedence() -> Result<()> {
         )?;
         seed_settings(root, "1234ABCD", legacy::V06, &game, &Map::new(), None)?;
         let saved = Ini::decode(&fs::read(path)?)?.all_values();
-        assert_eq!(saved["rr_mode"], expected);
+        assert_eq!(saved.get("rr_mode").map(String::as_str), expected);
         assert_eq!(saved["frame_rate"], "60");
         let l = legacy::load()?;
         let key = "LARP_DLSS_RR_SCALE";
@@ -1085,7 +1309,7 @@ fn f10_seeds_under_settings_lock_and_preserves_explicit_modes() -> Result<()> {
     seed_settings(root, "1234ABCD", tag, &game, &vars, Some("1920x1080"))?;
     let saved = read_game()?;
     assert_eq!(saved["resolution"], "1920x1080");
-    assert_eq!(saved["rr_mode"], "balanced");
+    assert_eq!(saved["rr_mode"], "default");
     assert_eq!(saved["frame_rate"], "60");
     seed_settings(root, "1234ABCD", tag, &saved, &vars, Some("2560x1440"))?;
     assert_eq!(read_game()?, saved);

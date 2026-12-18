@@ -245,7 +245,7 @@
         "setting.decal_quality.label": "Decal quality",
         "setting.decoration_resolution_shift.about": "Resolution of decoration textures, as a power-of-two shift down.",
         "setting.decoration_resolution_shift.label": "Decoration texture shift",
-        "setting.deepsurface_quality.about": "Quality of deep surfaces (snow, mud, sand that deforms).",
+        "setting.deepsurface_quality.about": "Quality of deep surfaces (snow, mud, sand that deforms). The High End PC preset uses High because Ultra can flicker on sand and mud.",
         "setting.deepsurface_quality.label": "Deep surface quality",
         "setting.desired_fps.about": "A frame rate the title keeps beside the cap; no reader of it was found.",
         "setting.desired_fps.label": "Desired frame rate",

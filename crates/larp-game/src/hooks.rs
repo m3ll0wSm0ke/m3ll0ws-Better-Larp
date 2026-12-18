@@ -1331,6 +1331,7 @@ pub struct Hooks {
     pub pool_full: Option<PoolFull>,
     pub veh_free_list: Option<VehFreeList>,
     pub spin_fixes: Option<SpinFixes>,
+    pub frame_ring: Option<FrameRing>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1368,6 +1369,36 @@ pub struct SpinFixes {
     pub frameheap_buffers: usize,
     pub frameheap_buffer_stride: usize,
     pub frameheap_state: usize,
+}
+
+/// Opt-in boot-time override for the transient frame ring
+/// (`LARP_FRAME_RING_PAGES` and `LARP_FRAME_RING_PAGE_KB`, default OFF).
+///
+/// Before calling `FUN_142478440` (`rdev_graphics_init_q`), the title copies
+/// its `0x1e8`-byte graphics init block into `DAT_14a9437b8` with stock
+/// transient page size `0x20000` (128 KiB) at `0xA94_3910` and stock page
+/// count `0xD8` (216) at `0xA94_3914` (`27 MiB` total). Inside
+/// `FUN_142478440`, `0x247_846A` propagates `page_size` to `DAT_14a9439a0`,
+/// `FUN_145c5ff00` rounds `page_size` to 64 KiB and allocates the transient
+/// slab, `FUN_14247ac20` (`transient_pool_init`) initializes `0x75DF1B8..D0`
+/// using a 32-bit `page_size * page_count` multiply, and `FUN_14161cef0`
+/// creates `page_count` direct and `page_count` compute command allocators.
+///
+/// The per-context quota word (`*(u32**)(ctx + 0x12198)` in `0x49b0`,
+/// `0x31b90`, `0x4deb640`, `0x55cc030`, `0x57300`, `0x94460`, `0x2483f40`)
+/// packs `quota` (bits 0..7), `used` (bits 8..15), and `borrowed`
+/// (bits 16..23) into 8-bit fields, imposing a hard ceiling of `255` pages.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRing {
+    /// `FUN_142478440() -> u64` (`rdev_graphics_init_q`).
+    pub graphics_init: Function,
+    /// Anchor inside `FUN_142478440` (`0x247_8465`: `call 0x145caba60; mov eax, [page_size]`).
+    pub anchor_rva: usize,
+    pub anchor_bytes: &'static [u8],
+    /// `DAT_14a943910` (u32 transient page size in bytes; stock `0x20000`, fallback `0x40000`).
+    pub page_size: usize,
+    /// `DAT_14a943914` (u32 transient page count; stock `0xD8` = 216, fallback `0x20` = 32).
+    pub page_count: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2329,6 +2360,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         frameheap_buffer_stride: 0x18,
         frameheap_state: 0x77A_E340,
     }),
+    frame_ring: Some(FrameRing {
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx (0x2478440).
+        graphics_init: Function {
+            rva: 0x247_8440,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // 0x2478465: call 0x145caba60; mov eax, dword ptr [rip + 0x84cb4a0] (0xA943910).
+        anchor_rva: 0x247_8465,
+        anchor_bytes: &[0xE8, 0xF6, 0x35, 0x83, 0x03, 0x8B, 0x05, 0xA0, 0xB4, 0x4C, 0x08],
+        page_size: 0xA94_3910,
+        page_count: 0xA94_3914,
+    }),
 }];
 
 /// Cutscene letterbox bar removal (`apps/larp` `letterbox.rs`, ported from
@@ -2628,5 +2672,24 @@ mod tests {
         assert_eq!(lb.patch.old.len(), 4);
         assert!(lb.before.0 + lb.before.1.len() <= lb.patch.rva);
         assert_eq!(lb.patch.rva + lb.patch.old.len(), lb.after.0);
+    }
+
+    #[test]
+    fn frame_ring_entry_matches_graphics_init_and_page_size_load() {
+        let fr = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.frame_ring)
+            .expect("1.0.2.1 frame_ring entry");
+        assert_eq!(fr.graphics_init.rva, 0x247_8440);
+        assert!(fr.graphics_init.entry.len() >= 5);
+        assert!(fr.graphics_init.rip_relative.is_empty());
+        assert_eq!(fr.anchor_rva, 0x247_8465);
+        assert_eq!(fr.anchor_bytes.len(), 11);
+        assert_eq!(fr.anchor_bytes[0], 0xE8, "call rel32");
+        assert_eq!(&fr.anchor_bytes[5..7], &[0x8B, 0x05], "mov eax, [rip + rel32]");
+        let disp = i32::from_le_bytes(fr.anchor_bytes[7..11].try_into().unwrap()) as i64;
+        let target = fr.anchor_rva as i64 + fr.anchor_bytes.len() as i64 + disp;
+        assert_eq!(target as usize, fr.page_size);
+        assert_eq!(fr.page_size, 0xA94_3910);
+        assert_eq!(fr.page_count, fr.page_size + 4);
     }
 }

@@ -492,7 +492,17 @@ pub fn before_exit(callback: extern "C" fn()) {
     let _ = BEFORE_EXIT.set(callback);
 }
 
+static EXIT_SUMMARY: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a summary logged when the title exits, before the logs are flushed.
+pub fn log_at_exit(summary: fn()) {
+    let _ = EXIT_SUMMARY.set(summary);
+}
+
 pub(crate) fn report_exit() {
+    if let Some(summary) = EXIT_SUMMARY.get() {
+        summary();
+    }
     if let Some(callback) = BEFORE_EXIT.get() {
         callback();
     }
@@ -501,6 +511,12 @@ pub(crate) fn report_exit() {
 fn end() {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
+    // Flush any pending debounced native-settings reset edit before flushing lmb.toml.
+    crate::native_settings::flush_staged_reset();
+    // Flush any coalesced settings writes before terminating.
+    if let Err(error) = crate::settings::lmb_config::flush_lmb_writes_sync() {
+        tracing::warn!(%error, "lifecycle: final lmb.toml flush failed");
+    }
     // Drain async frame-meter reports before saving caches or flushing logs.
     larp_gpu::finish_meter_reports();
     // Restore Windows HDR state if hdrauto enabled it for this run.
@@ -709,5 +725,24 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod exit_summary_tests {
+    use super::*;
+
+    static SUMMARIES: AtomicUsize = AtomicUsize::new(0);
+
+    fn summary() {
+        SUMMARIES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_registered_summary_is_logged_on_every_exit_report() {
+        log_at_exit(summary);
+        let before = SUMMARIES.load(Ordering::SeqCst);
+        report_exit();
+        assert_eq!(SUMMARIES.load(Ordering::SeqCst), before + 1);
     }
 }

@@ -1514,18 +1514,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    if let Some(data) = inflate_cache::serve(request) {
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                out[..data.len()].copy_from_slice(&data);
-                Ok(data.len())
-            })
-        })?;
-        return Ok(Served::Decoded);
-    }
+    let miss = match inflate_cache::lookup(request) {
+        inflate_cache::Lookup::Hit(data) => {
+            write_cached(request, into, &data)?;
+            return Ok(Served::Decoded);
+        }
+        inflate_cache::Lookup::Miss(miss) => Some(miss),
+        inflate_cache::Lookup::Direct => None,
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
@@ -1544,7 +1541,19 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 Ok(n)
             })
         })?;
+        if let Some(miss) = miss {
+            miss.promote(&bytes[..n]);
+        }
         return Ok(Served::Stored);
+    }
+    if let Some(data) = miss.and_then(|miss| miss.decode(request)) {
+        write_cached(request, into, &data)?;
+        if let Some(wanted) = wanted
+            && let Some(kept) = stats::timed(Phase::Store, || wanted.keep(&data))
+        {
+            wanted.put(kept);
+        }
+        return Ok(Served::Decoded);
     }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
@@ -1567,6 +1576,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         "dstorage: request done"
     );
     Ok(Served::Decoded)
+}
+
+fn write_cached(request: &Request, into: Option<&Destination>, data: &[u8]) -> Result<(), HRESULT> {
+    stats::timed(Phase::Write, || {
+        into_destination(request, into, request.destination_size as usize, |out| {
+            out[..data.len()].copy_from_slice(data);
+            Ok(data.len())
+        })
+    })
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1760,7 +1778,20 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     }
 }
 
+fn inflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Option<Result<usize, HRESULT>> {
+    (inflate_mode() == 1).then(|| {
+        let _zone = larp_tracy::zone!("dstorage: inflate");
+        stats::timed(Phase::Inflate, || with_libdeflate(|d| d.zlib_uninit(source, out)))
+    })
+}
+
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    with_libdeflate(|d| d.zlib(source, out))
+}
+
+fn with_libdeflate(
+    run: impl FnOnce(&mut larp_deflate::Decompressor) -> Result<usize, larp_deflate::Error>,
+) -> Result<usize, HRESULT> {
     thread_local! {
         static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
     }
@@ -1772,7 +1803,7 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             tracing::debug!("dstorage: libdeflate: no decompressor");
             return Err(INVALID_DATA);
         };
-        d.zlib(source, out).map_err(|e| {
+        run(d).map_err(|e| {
             tracing::debug!(result = e.0, "dstorage: zlib stream (libdeflate)");
             INVALID_DATA
         })

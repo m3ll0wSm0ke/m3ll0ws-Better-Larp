@@ -1,6 +1,181 @@
 use super::*;
-use larp_settings::{Catalog, Conflicts, Manifest, Preset, legacy};
+use larp_settings::{
+    Catalog, Conflicts, Manifest, Preset,
+    legacy::{self, EngineCompat},
+};
 use sha2::{Digest, Sha256};
+
+/// Sony vendor ID and DualSense / PSVR2 Sense product IDs (GitHub #140).
+pub const SONY_VID: u16 = 0x054C;
+pub const DUALSENSE_PID: u16 = 0x0CE6;
+pub const DUALSENSE_EDGE_PID: u16 = 0x0DF2;
+pub const PSVR2_SENSE_PIDS: [u16; 2] = [0x0E45, 0x0E46];
+
+/// Returns true only for real DualSense / DualSense Edge controllers, explicitly
+/// filtering out PSVR2 Sense controllers (`0x0E45`, `0x0E46`) to avoid Bluetooth false positives.
+pub fn is_dualsense_hid(vid: u16, pid: u16) -> bool {
+    if vid != SONY_VID || PSVR2_SENSE_PIDS.contains(&pid) {
+        return false;
+    }
+    matches!(pid, DUALSENSE_PID | DUALSENSE_EDGE_PID)
+}
+
+/// Parse `(vid, pid)` from a Windows USB or Bluetooth HID device path, e.g.
+/// `\\?\HID#VID_054C&PID_0CE6...` or `\\?\HID#{...}_VID&0002054C_PID&0CE6...`.
+pub fn parse_hid_vid_pid(device_path: &str) -> Option<(u16, u16)> {
+    let upper = device_path.to_ascii_uppercase();
+    let extract_hex = |prefixes: &[&str]| -> Option<u16> {
+        for prefix in prefixes {
+            if let Some(pos) = upper.find(prefix) {
+                let tail = &upper[pos + prefix.len()..];
+                let hex: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if hex.len() >= 4 {
+                    let last4 = &hex[hex.len() - 4..];
+                    if let Ok(v) = u16::from_str_radix(last4, 16) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let vid = extract_hex(&["VID_", "VID&"])?;
+    let pid = extract_hex(&["PID_", "PID&"])?;
+    Some((vid, pid))
+}
+
+/// Returns true only when `device_path` belongs to a real DualSense / DualSense Edge HID device,
+/// filtering out PSVR2 Sense Bluetooth controllers (`0x0E45` / `0x0E46`, GitHub #140).
+pub fn is_dualsense_hid_path(device_path: &str) -> bool {
+    parse_hid_vid_pid(device_path).is_some_and(|(vid, pid)| is_dualsense_hid(vid, pid))
+}
+
+#[cfg(windows)]
+fn query_dualsense_connected() -> bool {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawInputDeviceList {
+        device: *mut core::ffi::c_void,
+        ty: u32,
+    }
+    const RIM_TYPEHID: u32 = 2;
+    const RIDI_DEVICENAME: u32 = 0x2000_0007;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetRawInputDeviceList(
+            devices: *mut RawInputDeviceList,
+            num_devices: *mut u32,
+            cb_size: u32,
+        ) -> u32;
+        fn GetRawInputDeviceInfoW(
+            device: *mut core::ffi::c_void,
+            command: u32,
+            data: *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> u32;
+    }
+
+    unsafe {
+        let entry_size = core::mem::size_of::<RawInputDeviceList>() as u32;
+        let mut count: u32 = 0;
+        if GetRawInputDeviceList(core::ptr::null_mut(), &mut count, entry_size) == u32::MAX
+            || count == 0
+        {
+            return false;
+        }
+        let mut list = vec![RawInputDeviceList::default(); count as usize];
+        let written = GetRawInputDeviceList(list.as_mut_ptr(), &mut count, entry_size);
+        if written == u32::MAX {
+            return false;
+        }
+        for dev in list.into_iter().take(written as usize) {
+            if dev.ty != RIM_TYPEHID {
+                continue;
+            }
+            let mut chars: u32 = 0;
+            if GetRawInputDeviceInfoW(
+                dev.device,
+                RIDI_DEVICENAME,
+                core::ptr::null_mut(),
+                &mut chars,
+            ) == u32::MAX
+                || chars == 0
+                || chars > 4096
+            {
+                continue;
+            }
+            let mut buf = vec![0u16; chars as usize];
+            let got = GetRawInputDeviceInfoW(
+                dev.device,
+                RIDI_DEVICENAME,
+                buf.as_mut_ptr().cast(),
+                &mut chars,
+            );
+            if got == u32::MAX {
+                continue;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path = String::from_utf16_lossy(&buf[..end]);
+            if is_dualsense_hid_path(&path) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+fn query_dualsense_connected() -> bool {
+    false
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VersionManifest {
+    pub version: String,
+    #[serde(default)]
+    pub min_launcher: Option<String>,
+    #[serde(default)]
+    pub config_schema: Option<u32>,
+    #[serde(default)]
+    pub release_api: Option<String>,
+    #[serde(default)]
+    pub fallback_release_api: Option<String>,
+    #[serde(default)]
+    pub cache_epoch: Option<String>,
+    #[serde(default)]
+    pub shader_hash: Option<String>,
+}
+
+pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
+    let raw =
+        read(&root.join("bin/version.json"), 8192).context("Cannot read bin/version.json")?;
+    let v: serde_json::Value = parse(&raw)?;
+    let version = v["version"]
+        .as_str()
+        .context("missing version")?
+        .to_string();
+    Ok(VersionManifest {
+        version,
+        min_launcher: v.get("min_launcher").and_then(|x| x.as_str()).map(Into::into),
+        config_schema: v
+            .get("config_schema")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u32::try_from(n).ok()),
+        release_api: v.get("release_api").and_then(|x| x.as_str()).map(Into::into),
+        fallback_release_api: v
+            .get("fallback_release_api")
+            .and_then(|x| x.as_str())
+            .map(Into::into),
+        cache_epoch: v.get("cache_epoch").and_then(|x| x.as_str()).map(Into::into),
+        shader_hash: v.get("shader_hash").and_then(|x| x.as_str()).map(Into::into),
+    })
+}
+
 fn is_runtime_exe(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("larp")
@@ -63,6 +238,7 @@ pub fn resolve_executable(path: &Path) -> Option<PathBuf> {
     }
     (found.len() == 1).then(|| found.pop().unwrap())
 }
+
 pub fn steam_roots() -> Vec<PathBuf> {
     let mut roots = vec![];
     #[cfg(windows)]
@@ -99,15 +275,54 @@ pub fn steam_roots() -> Vec<PathBuf> {
     roots.retain(|p| p.is_dir());
     roots
 }
+
+pub fn xbox_roots() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        ('C'..='G')
+            .map(|drive| PathBuf::from(format!("{drive}:\\XboxGames")))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn parse_steam_library_folders(steam_root: &Path) -> Vec<PathBuf> {
+    let mut libs = vec![steam_root.to_path_buf()];
+    let vdf = steam_root.join("steamapps/libraryfolders.vdf");
+    if let Ok(bytes) = read(&vdf, 1 << 20)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        static PATH_RE: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)"path"\s+"([^"]+)""#).unwrap());
+        for cap in PATH_RE.captures_iter(text) {
+            let p = PathBuf::from(cap[1].replace("\\\\", "\\"));
+            if p.is_dir() && !libs.contains(&p) {
+                libs.push(p);
+            }
+        }
+    }
+    libs
+}
+
 fn hints(root: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![];
+    // 1. lmb.toml [meta] game_dir takes top priority
+    if let Ok(cfg) = store::load_lmb(root)
+        && !cfg.meta.game_dir.trim().is_empty()
+    {
+        let p = PathBuf::from(cfg.meta.game_dir.trim());
+        if p.is_absolute() {
+            candidates.push(p);
+        }
+    }
+    // 2. Legacy game-dir.txt in root or parent
     for base in [root, root.parent().unwrap_or(root)] {
         if let Ok(b) = read(&base.join("game-dir.txt"), 65536)
             && let Some(line) = b.split(|b| matches!(b, 10 | 13)).next()
             && let Ok(t) = std::str::from_utf8(line)
         {
             let p = PathBuf::from(t.trim_start_matches('\u{feff}').trim().trim_matches('"'));
-            if p.is_absolute() {
+            if p.is_absolute() && !candidates.contains(&p) {
                 candidates.push(p)
             }
         }
@@ -115,11 +330,115 @@ fn hints(root: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-pub fn game(root: &Path, _steam: &[PathBuf]) -> Option<PathBuf> {
+fn scan_xbox_games_root(base: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let content = p.join("Content");
+        let dir = if content.is_dir() { content } else { p };
+        if dir.join("MicrosoftGame.config").is_file()
+            && manifest_executable(&dir).is_some()
+            && !out.contains(&dir)
+        {
+            out.push(dir);
+        }
+    }
+}
+
+fn push_valid_title_dir(dir: PathBuf, found: &mut Vec<PathBuf>) {
+    if dir.is_dir()
+        && dir.join("MicrosoftGame.config").is_file()
+        && manifest_executable(&dir).is_some()
+        && !found.contains(&dir)
+    {
+        found.push(dir);
+    }
+}
+
+/// Auto-discover GDK title directories containing `MicrosoftGame.config` across:
+/// 1. Configured `lmb.toml` `meta.game_dir` and `game-dir.txt`
+/// 2. `root` and sibling folders under `root.parent()`
+/// 3. `XboxGames\*\Content` on common drives (`C:`..`G:` on Windows) + `root/XboxGames`
+/// 4. Steam library `steamapps/common/*` folders
+pub fn auto_discover_titles(root: &Path, steam: &[PathBuf], xbox: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+
+    for h in hints(root) {
+        let dir = if h.is_file() {
+            h.parent().unwrap_or(&h).to_path_buf()
+        } else {
+            h
+        };
+        push_valid_title_dir(dir, &mut found);
+    }
+    push_valid_title_dir(root.to_path_buf(), &mut found);
+
+    // Sibling folders next to launcher root
+    if let Some(parent) = root.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == root || !p.is_dir() {
+                continue;
+            }
+            if p.join("MicrosoftGame.config").is_file() {
+                push_valid_title_dir(p, &mut found);
+            } else if p.join("Content/MicrosoftGame.config").is_file() {
+                push_valid_title_dir(p.join("Content"), &mut found);
+            } else if p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("XboxGames"))
+            {
+                scan_xbox_games_root(&p, &mut found);
+            }
+        }
+    }
+
+    for base in xbox {
+        scan_xbox_games_root(base, &mut found);
+    }
+
+    // Steam libraries
+    for sroot in steam {
+        for lib in parse_steam_library_folders(sroot) {
+            let common = lib.join("steamapps/common");
+            if let Ok(entries) = fs::read_dir(common) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        if p.join("MicrosoftGame.config").is_file() {
+                            push_valid_title_dir(p, &mut found);
+                        } else if p.join("Content/MicrosoftGame.config").is_file() {
+                            push_valid_title_dir(p.join("Content"), &mut found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
+pub fn game(root: &Path, steam: &[PathBuf], xbox: &[PathBuf]) -> Option<PathBuf> {
     let mut candidates = hints(root);
     candidates.push(root.into());
-    candidates.into_iter().find_map(|p| resolve_executable(&p))
+    if let Some(found) = candidates.into_iter().find_map(|p| resolve_executable(&p)) {
+        return Some(found);
+    }
+    auto_discover_titles(root, steam, xbox)
+        .into_iter()
+        .find_map(|dir| resolve_executable(&dir))
 }
+
+pub(crate) const UNSET_TITLE_ID: &str = "00000000";
 
 pub(crate) fn valid_title_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -154,7 +473,7 @@ pub fn title_id(root: &Path, game_dir: Option<&Path>) -> String {
         })
         .min()
         .map(|id| id.to_ascii_uppercase())
-        .unwrap_or_else(|| "00000000".into())
+        .unwrap_or_else(|| UNSET_TITLE_ID.into())
 }
 
 pub fn settings_rel(title_id: &str) -> String {
@@ -184,6 +503,36 @@ pub fn sha(p: &Path) -> Result<String> {
     std::io::copy(&mut f, &mut h)?;
     Ok(format!("{:x}", h.finalize()))
 }
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// 1-based display index (`"1"`, `"2"`, ...).
+    pub index: u32,
+    /// OS device identifier (e.g. `\\.\DISPLAY1`).
+    pub device: String,
+    /// Human-readable display label (e.g. `Generic PnP Monitor` or `DISPLAY1`).
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+    pub primary: bool,
+    pub hdr_capable: bool,
+}
+
+impl MonitorInfo {
+    pub fn resolution_string(&self) -> String {
+        format!("{}x{}", self.width, self.height)
+    }
+
+    pub fn display_label(&self) -> String {
+        let hdr = if self.hdr_capable { " HDR" } else { "" };
+        format!(
+            "{}: {} ({}x{} @ {}Hz{})",
+            self.index, self.name, self.width, self.height, self.refresh, hdr
+        )
+    }
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone)]
 pub struct Hardware {
     #[serde(default)]
@@ -194,22 +543,311 @@ pub struct Hardware {
     pub monitor: Option<String>,
     pub refresh: Option<u32>,
     pub resolution: Option<String>,
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default)]
+    pub gpu_arch: Option<String>,
+    #[serde(default)]
+    pub pagefile_mib: Option<u64>,
+    #[serde(default)]
+    pub hags_enabled: Option<bool>,
+    #[serde(default)]
+    pub developer_mode: Option<bool>,
+    #[serde(default)]
+    pub dualsense_connected: bool,
 }
+
+impl Hardware {
+    /// Resolve the selected monitor from `lmb.toml` `[display] monitor` (`"primary"`, `"1"`..`"9"`,
+    /// or `"\\.\DISPLAYx"`), falling back to primary or first available monitor.
+    pub fn selected_monitor(&self, selector: &str) -> Option<&MonitorInfo> {
+        let s = selector.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("primary") || s.eq_ignore_ascii_case("default") {
+            return self
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| self.monitors.first());
+        }
+        if let Ok(idx) = s.parse::<u32>()
+            && let Some(m) = self.monitors.iter().find(|m| m.index == idx)
+        {
+            return Some(m);
+        }
+        self.monitors
+            .iter()
+            .find(|m| m.device.eq_ignore_ascii_case(s))
+            .or_else(|| self.monitors.iter().find(|m| m.primary))
+            .or_else(|| self.monitors.first())
+    }
+
+    pub fn selected_resolution(&self, selector: &str) -> Option<String> {
+        self.selected_monitor(selector)
+            .map(MonitorInfo::resolution_string)
+            .or_else(|| self.resolution.clone())
+    }
+
+    pub fn selected_refresh(&self, selector: &str) -> Option<u32> {
+        self.selected_monitor(selector)
+            .map(|m| m.refresh)
+            .or(self.refresh)
+    }
+
+    pub fn selected_hdr_capable(&self, selector: &str) -> bool {
+        self.selected_monitor(selector)
+            .is_some_and(|m| m.hdr_capable)
+    }
+
+    pub fn vendor_name(&self) -> &'static str {
+        gpu_vendor_name(self.vendor, self.gpu.as_deref())
+    }
+
+    pub fn arch_name(&self) -> &'static str {
+        if let Some(a) = self.gpu_arch.as_deref() {
+            match a {
+                "blackwell" => return "blackwell",
+                "ada" => return "ada",
+                "ampere" => return "ampere",
+                "turing" => return "turing",
+                "rdna4" => return "rdna4",
+                "rdna3" => return "rdna3",
+                "rdna2" => return "rdna2",
+                "arc" => return "arc",
+                _ => {}
+            }
+        }
+        detect_gpu_arch(self.vendor, self.gpu.as_deref()).unwrap_or("unknown")
+    }
+}
+
+pub fn gpu_vendor_name(vendor: Option<u32>, gpu_name: Option<&str>) -> &'static str {
+    match vendor {
+        Some(0x10de) => return "nvidia",
+        Some(0x1002) => return "amd",
+        Some(0x8086) => return "intel",
+        _ => {}
+    }
+    let name = gpu_name.unwrap_or_default().to_ascii_lowercase();
+    if name.contains("nvidia") || name.contains("geforce") || name.contains("rtx") {
+        "nvidia"
+    } else if name.contains("amd") || name.contains("radeon") {
+        "amd"
+    } else if name.contains("intel") || name.contains("arc") {
+        "intel"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn detect_gpu_arch(vendor: Option<u32>, gpu_name: Option<&str>) -> Option<&'static str> {
+    let name = gpu_name?.to_ascii_lowercase();
+    let v = gpu_vendor_name(vendor, Some(&name));
+    if v == "nvidia" {
+        if name.contains("rtx 50")
+            || name.contains("rtx50")
+            || name.contains("blackwell")
+            || name.contains("rtx pro 6000")
+            || name.contains("rtx pro 5000")
+            || name.contains("rtx pro 4500")
+            || name.contains("rtx pro 4000")
+        {
+            return Some("blackwell");
+        }
+        if name.contains("rtx 40") || name.contains("rtx40") || name.contains("ada") {
+            return Some("ada");
+        }
+        if name.contains("rtx 30") || name.contains("rtx30") || name.contains("ampere") {
+            return Some("ampere");
+        }
+        if name.contains("rtx 20")
+            || name.contains("rtx20")
+            || name.contains("gtx 16")
+            || name.contains("turing")
+        {
+            return Some("turing");
+        }
+    } else if v == "amd" {
+        if name.contains("rx 90") || name.contains("rdna 4") {
+            return Some("rdna4");
+        }
+        if name.contains("rx 7") || name.contains("rdna 3") {
+            return Some("rdna3");
+        }
+        if name.contains("rx 6") || name.contains("rdna 2") {
+            return Some("rdna2");
+        }
+    } else if v == "intel" && name.contains("arc") {
+        return Some("arc");
+    }
+    None
+}
+
+/// Convert a Windows WDDM driver version string (e.g., `"32.0.15.7242"` or `"32.0.16.2101"`)
+/// into the user-facing NVIDIA driver version (`"572.42"` or `"621.01"`).
+pub fn parse_wddm_nvidia_driver(raw: &str) -> Option<String> {
+    let parts: Vec<u32> = raw
+        .trim()
+        .split('.')
+        .map(|p| p.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.len() == 4 {
+        let major = (parts[2] % 10) * 100 + (parts[3] / 100);
+        let minor = parts[3] % 100;
+        if major >= 300 {
+            return Some(format!("{major}.{minor:02}"));
+        }
+    } else if parts.len() == 2 && parts[0] >= 300 {
+        return Some(format!("{}.{:02}", parts[0], parts[1]));
+    }
+    None
+}
+
+/// Parse a dotted driver version like `"621.01"` or `"572.42"` (or raw WDDM `"32.0.15.7242"`)
+/// into `(major, minor)` for threshold comparisons.
+pub fn parse_driver_version(s: &str) -> Option<(u32, u32)> {
+    let normalized = parse_wddm_nvidia_driver(s).unwrap_or_else(|| s.trim().to_string());
+    let (maj, min) = normalized.split_once('.')?;
+    let major = maj.parse::<u32>().ok()?;
+    let minor = min
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse::<u32>()
+        .ok()?;
+    Some((major, minor))
+}
+
 fn memory_mib() -> u64 {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     sys.total_memory() >> 20
 }
+
+fn pagefile_mib() -> Option<u64> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::SystemInformation::*;
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut status).is_ok() {
+            return Some(status.ullTotalPageFile >> 20);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        Some((sys.total_memory().saturating_add(sys.total_swap())) >> 20)
+    }
+}
+
+#[cfg(windows)]
+fn query_nvidia_driver_version() -> Option<String> {
+    use windows::{Win32::System::Registry::*, core::HSTRING};
+    const CLASS_KEY: &str =
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let read_sz = |subkey: &str, name: &str| -> Option<String> {
+        let mut buf = [0u16; 512];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                &HSTRING::from(subkey),
+                &HSTRING::from(name),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+            .is_ok()
+        };
+        ok.then(|| {
+            String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)])
+        })
+    };
+    for idx in 0..16 {
+        let sub = format!("{CLASS_KEY}\\{idx:04}");
+        let provider = read_sz(&sub, "ProviderName").unwrap_or_default();
+        let match_id = read_sz(&sub, "MatchingDeviceId").unwrap_or_default();
+        if provider.to_ascii_lowercase().contains("nvidia")
+            || match_id.to_ascii_lowercase().contains("ven_10de")
+        {
+            if let Some(raw) = read_sz(&sub, "DriverVersion") {
+                return parse_wddm_nvidia_driver(&raw).or(Some(raw));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_hags_enabled() -> Option<bool> {
+    use windows::{Win32::System::Registry::*, core::w};
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"),
+            w!("HwSchMode"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    ok.then_some(val == 2)
+}
+
+#[cfg(windows)]
+fn query_developer_mode() -> Option<bool> {
+    use windows::{Win32::System::Registry::*, core::w};
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
+            w!("AllowDevelopmentWithoutDevLicense"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    ok.then_some(val == 1)
+}
+
 #[cfg(windows)]
 pub fn hardware() -> Hardware {
-    use windows::Win32::Graphics::{Dxgi::*, Gdi::*};
+    use windows::{
+        Win32::{
+            Foundation::{LPARAM, RECT},
+            Graphics::{Dxgi::*, Dxgi::Common::*, Gdi::*},
+        },
+        core::{BOOL, Interface, PCWSTR},
+    };
     fn name(w: &[u16]) -> String {
         String::from_utf16_lossy(&w[..w.iter().position(|x| *x == 0).unwrap_or(w.len())])
     }
     let mut hw = Hardware {
         ram_mib: memory_mib(),
+        pagefile_mib: pagefile_mib(),
+        hags_enabled: query_hags_enabled(),
+        developer_mode: query_developer_mode(),
+        dualsense_connected: query_dualsense_connected(),
         ..Default::default()
     };
+
+    // Map device name (e.g. \\.\DISPLAY1) -> HDR capability from DXGI Output6
+    let mut hdr_by_device: Map<bool> = Map::new();
     unsafe {
         if let Ok(f) = CreateDXGIFactory1::<IDXGIFactory6>() {
             if let Ok(a) = f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
@@ -218,9 +856,12 @@ pub fn hardware() -> Hardware {
             ) && let Ok(d) = a.GetDesc1()
                 && d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
             {
-                hw.gpu = Some(name(&d.Description));
+                let gpu_name = name(&d.Description);
                 hw.vendor = Some(d.VendorId);
-                hw.dedicated_mib = Some(d.DedicatedVideoMemory >> 20)
+                hw.dedicated_mib = Some(d.DedicatedVideoMemory >> 20);
+                hw.gpu_arch =
+                    detect_gpu_arch(Some(d.VendorId), Some(&gpu_name)).map(Into::into);
+                hw.gpu = Some(gpu_name);
             }
             for i in 0..16 {
                 let Ok(a) = f.EnumAdapters1(i) else { break };
@@ -228,38 +869,136 @@ pub fn hardware() -> Hardware {
                     let Ok(o) = a.EnumOutputs(j) else { break };
                     if let Ok(d) = o.GetDesc()
                         && d.AttachedToDesktop.as_bool()
-                        && d.DesktopCoordinates.left == 0
-                        && d.DesktopCoordinates.top == 0
                     {
-                        hw.monitor = Some(name(&d.DeviceName));
-                        let mut mode = DEVMODEW {
-                            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                            ..Default::default()
-                        };
-                        if EnumDisplaySettingsW(
-                            windows::core::PCWSTR(d.DeviceName.as_ptr()),
-                            ENUM_CURRENT_SETTINGS,
-                            &mut mode,
-                        )
-                        .as_bool()
-                            && mode.dmDisplayFrequency > 1
-                        {
-                            hw.resolution =
-                                Some(format!("{}x{}", mode.dmPelsWidth, mode.dmPelsHeight));
-                            hw.refresh = Some(mode.dmDisplayFrequency)
-                        }
-                        return hw;
+                        let dev = name(&d.DeviceName).to_ascii_uppercase();
+                        let hdr = o
+                            .cast::<IDXGIOutput6>()
+                            .ok()
+                            .and_then(|o6| o6.GetDesc1().ok())
+                            .is_some_and(|d1| {
+                                d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                            });
+                        hdr_by_device.insert(dev, hdr);
                     }
                 }
             }
         }
     }
+    if hw.vendor == Some(0x10de) {
+        hw.driver_version = query_nvidia_driver_version();
+    }
+
+    // Enumerate ALL monitors via EnumDisplayMonitors + EnumDisplaySettingsW
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<(String, String, bool, u32, u32, u32)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() } {
+            let dev_len = info
+                .szDevice
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(info.szDevice.len());
+            let device = String::from_utf16_lossy(&info.szDevice[..dev_len]);
+            let primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u32 as u16,
+                ..Default::default()
+            };
+            if unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR(info.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut mode,
+                )
+                .as_bool()
+            } && mode.dmPelsWidth > 0
+                && mode.dmPelsHeight > 0
+            {
+                let mut disp = DISPLAY_DEVICEW {
+                    cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                let friendly = if unsafe {
+                    EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), 0, &mut disp, 0).as_bool()
+                } {
+                    let len = disp
+                        .DeviceString
+                        .iter()
+                        .position(|c| *c == 0)
+                        .unwrap_or(disp.DeviceString.len());
+                    let s = String::from_utf16_lossy(&disp.DeviceString[..len]);
+                    if s.trim().is_empty() {
+                        device.clone()
+                    } else {
+                        s
+                    }
+                } else {
+                    device.clone()
+                };
+                list.push((
+                    device,
+                    friendly,
+                    primary,
+                    mode.dmPelsWidth,
+                    mode.dmPelsHeight,
+                    mode.dmDisplayFrequency.max(1),
+                ));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut raw_monitors: Vec<(String, String, bool, u32, u32, u32)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM((&mut raw_monitors as *mut Vec<_>) as isize),
+        );
+    }
+    // Sort primary first, then by device name for deterministic 1..N indexing.
+    raw_monitors.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for (idx, (device, friendly, primary, width, height, refresh)) in
+        raw_monitors.into_iter().enumerate()
+    {
+        let hdr_capable = hdr_by_device
+            .get(&device.to_ascii_uppercase())
+            .copied()
+            .unwrap_or(false);
+        let mon = MonitorInfo {
+            index: (idx + 1) as u32,
+            device: device.clone(),
+            name: friendly,
+            width,
+            height,
+            refresh,
+            primary,
+            hdr_capable,
+        };
+        if primary || hw.monitor.is_none() {
+            hw.monitor = Some(device);
+            hw.resolution = Some(mon.resolution_string());
+            if refresh > 1 {
+                hw.refresh = Some(refresh);
+            }
+        }
+        hw.monitors.push(mon);
+    }
     hw
 }
+
 #[cfg(not(windows))]
 pub fn hardware() -> Hardware {
     let mut h = Hardware {
         ram_mib: memory_mib(),
+        pagefile_mib: pagefile_mib(),
         ..Default::default()
     };
     for i in 0..16 {
@@ -274,7 +1013,8 @@ pub fn hardware() -> Hardware {
                 h.dedicated_mib = mib;
                 h.gpu = fs::read_to_string(d.join("product_name"))
                     .ok()
-                    .map(|s| s.trim().to_owned())
+                    .map(|s| s.trim().to_owned());
+                h.gpu_arch = detect_gpu_arch(h.vendor, h.gpu.as_deref()).map(Into::into);
             }
         }
     }
@@ -288,6 +1028,7 @@ pub fn hardware() -> Hardware {
     }
     h
 }
+
 #[derive(Debug, PartialEq)]
 struct MetadataStamp {
     id: (u64, u64),
@@ -364,6 +1105,9 @@ pub struct Release {
     pub paths: Map<String>,
     pub console: String,
     pub legacy: bool,
+    pub is_v07: bool,
+    pub cpu_variant: String,
+    pub version_info: Option<VersionManifest>,
 }
 pub enum Inventory {
     Verified(Box<Release>),
@@ -375,48 +1119,209 @@ pub fn discover(root: &Path) -> Inventory {
         Err(e) => Inventory::ReadOnly(format!("{e:#}")),
     }
 }
-fn zen() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let cpu = std::arch::x86_64::__cpuid(1);
-        (cpu.eax >> 8) & 15 == 15
-            && (cpu.eax >> 20) & 255 == 11
-            && std::is_x86_feature_detected!("avx512f")
+
+/// Resolve the CPU binary leaf (`larp-znver5.exe`, `larp-alderlake.exe`, or `larp.exe`)
+/// and variant name (`"znver5"`, `"alderlake"`, `"x86-64-v3"`).
+pub fn resolve_cpu_variant_choice(
+    override_val: Option<&str>,
+    probed: Option<&str>,
+    has_znver5: bool,
+    has_alderlake: bool,
+    force_v3: bool,
+) -> (&'static str, &'static str) {
+    if force_v3 {
+        return ("larp.exe", "x86-64-v3");
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
+    let choice = override_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| probed.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("x86-64-v3")
+        .to_ascii_lowercase();
+    match choice.as_str() {
+        "znver5" if has_znver5 => ("larp-znver5.exe", "znver5"),
+        "alderlake" if has_alderlake => ("larp-alderlake.exe", "alderlake"),
+        _ => ("larp.exe", "x86-64-v3"),
     }
 }
+
+/// Probe `bin/larp.exe cpu-variant` (bounded timeout) to pick among `znver5`, `alderlake`, `x86-64-v3`.
+/// Safely returns `None` on non-Windows or if the probe fails/times out (falling back to `larp.exe`).
+pub fn probe_cpu_variant_from_binary(root: &Path) -> Option<String> {
+    let tool = root.join("bin/larp.exe");
+    if !tool.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new(&tool);
+        cmd.current_dir(root)
+            .arg("cpu-variant")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            return None;
+        };
+        let Ok(status) = crate::nv_heap::bounded(&mut child, std::time::Duration::from_secs(5))
+        else {
+            return None;
+        };
+        if !status.success() {
+            return None;
+        }
+        let mut text = String::new();
+        if let Some(out) = child.stdout.take() {
+            let _ = out.take(1024).read_to_string(&mut text);
+        }
+        parse_cpu_variant_output(&text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, tool);
+        None
+    }
+}
+
+pub fn parse_cpu_variant_output(output: &str) -> Option<String> {
+    let token = output
+        .lines()
+        .find_map(|l| {
+            let t = l.trim().to_ascii_lowercase();
+            (!t.is_empty()).then_some(t)
+        })?;
+    match token.as_str() {
+        "znver5" | "alderlake" | "x86-64-v3" => Some(token),
+        _ => None,
+    }
+}
+
+fn cpu_variant_override(root: &Path) -> Option<String> {
+    if let Ok(cfg) = store::load_lmb(root)
+        && let Some(v) = cfg
+            .overrides
+            .get("LARP_CPU_VARIANT")
+            .filter(|s| !s.trim().is_empty())
+    {
+        return Some(v.trim().to_string());
+    }
+    if let Ok(env) = frontier::env_file(root)
+        && let Some(v) = env.get("LARP_CPU_VARIANT").filter(|s| !s.trim().is_empty())
+    {
+        return Some(v.trim().to_string());
+    }
+    std::env::var("LARP_CPU_VARIANT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Pure CPUID check matching `cpu_guard.rs`: requires `AuthenticAMD`, Family >= 0x1A (Zen 5+),
+/// and full AVX-512 feature + OS ZMM state support so Intel CPUs can never match `zen()`.
+pub fn is_amd_zen5_signature(vendor: &[u8; 12], leaf1_eax: u32, avx512_supported: bool) -> bool {
+    if vendor != b"AuthenticAMD" || !avx512_supported {
+        return false;
+    }
+    let base = (leaf1_eax >> 8) & 0xF;
+    let family = if base == 0xF {
+        base + ((leaf1_eax >> 20) & 0xFF)
+    } else {
+        base
+    };
+    family >= 0x1A
+}
+
+/// Host CPUID Zen 5 check guarded by `AuthenticAMD` (matches `apps/larp/src/cpu_guard.rs`).
+#[cfg(target_arch = "x86_64")]
+pub fn zen() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    let leaf0 = __cpuid(0);
+    let mut vendor = [0u8; 12];
+    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+    if &vendor != b"AuthenticAMD" || leaf0.eax < 7 {
+        return false;
+    }
+    let leaf1 = __cpuid(1);
+    let osxsave = (leaf1.ecx & (1 << 27)) != 0;
+    if !osxsave {
+        return false;
+    }
+    // SAFETY: OSXSAVE (CPUID.1:ECX[27]) is set above.
+    let xcr0 = unsafe { _xgetbv(0) };
+    let zmm_os = (xcr0 & 0xE6) == 0xE6;
+    let leaf7 = __cpuid_count(7, 0);
+    // AVX512F (16), AVX512DQ (17), AVX512BW (30), AVX512VL (31)
+    let avx512_hw = (leaf7.ebx & ((1 << 16) | (1 << 17) | (1 << 30) | (1 << 31)))
+        == ((1 << 16) | (1 << 17) | (1 << 30) | (1 << 31));
+    is_amd_zen5_signature(&vendor, leaf1.eax, zmm_os && avx512_hw)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn zen() -> bool {
+    false
+}
+
+pub fn select_cpu_binary(root: &Path, force_v3: bool) -> (PathBuf, &'static str, &'static str) {
+    let has_znver5 = root.join("bin/larp-znver5.exe").is_file();
+    let has_alderlake = root.join("bin/larp-alderlake.exe").is_file();
+    let ovr = cpu_variant_override(root);
+    let probed = if force_v3 || ovr.is_some() || (!has_znver5 && !has_alderlake) {
+        None
+    } else {
+        probe_cpu_variant_from_binary(root).or_else(|| (has_znver5 && zen()).then(|| "znver5".into()))
+    };
+    let (leaf, variant) = resolve_cpu_variant_choice(
+        ovr.as_deref(),
+        probed.as_deref(),
+        has_znver5,
+        has_alderlake,
+        force_v3,
+    );
+    (root.join("bin").join(leaf), leaf, variant)
+}
+
+#[cfg(test)]
 fn prefer_zen(ini: &Map<String>, process: Option<String>, detected: bool) -> bool {
-    match ini
-        .get("LARP_CPU_VARIANT")
-        .cloned()
-        .or(process)
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
+    let ovr = ini.get("LARP_CPU_VARIANT").cloned().or(process);
+    let probed = if detected { Some("znver5") } else { None };
+    resolve_cpu_variant_choice(ovr.as_deref(), probed, true, false, false).1 == "znver5"
+}
+
+fn open_read_guard(path: &Path) -> Result<(fs::File, String)> {
+    clean(path)?;
+    ensure!(path.is_file(), "Missing {}", path.display());
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
     {
-        "x86-64-v3" | "alderlake" => false,
-        "znver5" => true,
-        _ => detected,
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1);
     }
+    let mut f = options.open(path)?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)?;
+    Ok((f, format!("{:x}", h.finalize())))
 }
-fn optimized(root: &Path) -> Result<bool> {
-    Ok(prefer_zen(
-        &frontier::env_file(root).context("Cannot read env.ini")?,
-        std::env::var("LARP_CPU_VARIANT").ok(),
-        zen(),
-    ))
-}
+
 pub fn verify(root: &Path) -> Result<Release> {
-    let mut r = verify_for_launch(root)?;
+    verify_with_options(root, false)
+}
+
+pub fn verify_with_options(root: &Path, force_v3: bool) -> Result<Release> {
+    let mut r = verify_for_launch_with_options(root, force_v3)?;
     r.image.take();
     r.profile_image.take();
     Ok(r)
 }
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn verify_for_launch(root: &Path) -> Result<Release> {
+    verify_for_launch_with_options(root, false)
+}
+
+pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Result<Release> {
     let base = resolved_root(root)?;
     let root = base.as_path();
     inside(root, Path::new("bin"))?;
@@ -431,63 +1336,54 @@ pub(crate) fn verify_for_launch(root: &Path) -> Result<Release> {
         }
         return verify_signed(root, &pin);
     }
-    let v: serde_json::Value = parse(
-        &read(&root.join("bin/version.json"), 4096).context("Cannot read bin/version.json")?,
-    )?;
-    let version = v["version"].as_str().context("missing version")?;
-    let l = legacy::load_for(version)?;
-    let optimized = optimized(root)? && root.join("bin/larp-znver5.exe").is_file();
-    let leaf = if optimized {
-        "larp-znver5.exe"
-    } else {
-        "larp.exe"
+    let version_info = read_version_manifest(root)?;
+    let compat = legacy::check_engine_version(&version_info.version);
+    let is_v07 = match compat {
+        EngineCompat::V07(_) => true,
+        EngineCompat::V06Legacy(_) => false,
+        EngineCompat::Unsupported(_) => bail!("{}", legacy::REQUIREMENT),
     };
-    let exe = root.join("bin").join(leaf);
+    let l = legacy::load_for(&version_info.version)?;
+    let (exe, leaf, variant) = select_cpu_binary(root, force_v3);
     let stamp = InstallStamp::capture(
         root,
-        &l.index.files,
+        &Map::new(),
         &[
             "launcher-manifest.json",
             "bin/version.json",
+            "bin/larp.exe",
             "bin/larp-znver5.exe",
+            "bin/larp-alderlake.exe",
+            "lmb.toml",
             "env.ini",
         ],
     )?;
-    let hash = l.index.files[&format!("bin/{leaf}")].clone();
-    let image = Some(pinned(&exe, &hash).with_context(|| format!("Cannot verify bin/{leaf}"))?);
-    ensure!(
-        legacy::identify(version, leaf, &hash).is_some(),
-        "unrecognized executable"
-    );
-    let mut profile_image = None;
-    for (path, expected) in &l.index.files {
-        if root.join(path) == exe
-            || path.starts_with("bin/streamline/")
-            || path.ends_with("-znver5.exe")
-        {
-            continue;
-        }
-        if path == "bin/larp.exe" {
-            profile_image = Some(pinned(&root.join(path), expected)?);
-        } else {
-            ensure!(&sha(&root.join(path))? == expected, "changed {path}")
-        }
-    }
+    let (image_file, hash) =
+        open_read_guard(&exe).with_context(|| format!("Cannot verify bin/{leaf}"))?;
+    let profile_image = if leaf != "larp.exe" && root.join("bin/larp.exe").is_file() {
+        Some(open_read_guard(&root.join("bin/larp.exe"))?.0)
+    } else {
+        None
+    };
     ensure!(stamp.unchanged()?, "Build changed during verification");
     Ok(Release {
         stamp,
-        image,
+        image: Some(image_file),
         profile_image,
         exe,
         hash,
-        version: version.into(),
+        version: version_info.version.clone(),
         catalog: l.catalog,
         rules: l.rules,
         paths: l.plan.paths,
         console: "series-x".into(),
         legacy: true,
+        is_v07,
+        cpu_variant: variant.into(),
+        version_info: Some(version_info),
     })
 }
+
 pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
     let m = Manifest::signed(
         &read(&root.join("launcher-manifest.json"), 4 << 20)?,
@@ -495,21 +1391,24 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         pin,
         &["run-v1"],
     )?;
-    ensure!(
-        legacy::canonical(&m.release) == legacy::V06,
-        legacy::REQUIREMENT
-    );
+    let is_v07 = match legacy::check_engine_version(&m.release) {
+        EngineCompat::V07(_) => true,
+        EngineCompat::V06Legacy(_) => false,
+        EngineCompat::Unsupported(_) => bail!("{}", legacy::REQUIREMENT),
+    };
     let stamp = InstallStamp::capture(
         root,
         &m.files,
         &[
             "launcher-manifest.json",
             "launcher-manifest.json.sig",
+            "lmb.toml",
             "env.ini",
         ],
     )?;
-    let variant = if optimized(root)? && m.binaries.contains_key("znver5") {
-        "znver5"
+    let (_, _, detected_variant) = select_cpu_binary(root, false);
+    let variant = if m.binaries.contains_key(detected_variant) {
+        detected_variant
     } else {
         "x86-64-v3"
     };
@@ -550,8 +1449,12 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         paths,
         console: m.launch.console,
         legacy: false,
+        is_v07,
+        cpu_variant: variant.into(),
+        version_info: None,
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,7 +1508,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(&exe, b"x").unwrap();
         fs::write(r.join("game-dir.txt"), exe.to_string_lossy().as_bytes()).unwrap();
-        assert_eq!(game(r, &[]), Some(exe.clone()));
+        assert_eq!(game(r, &[], &[]), Some(exe.clone()));
 
         fs::write(dir.join("LarpHelper.exe"), []).unwrap();
         assert_eq!(resolve_executable(&dir), Some(exe.clone()));
@@ -617,10 +1520,70 @@ mod tests {
         )
         .unwrap();
         fs::write(r.join("game-dir.txt"), dir.to_string_lossy().as_bytes()).unwrap();
-        assert_eq!(game(r, &[]), Some(exe));
+        assert_eq!(game(r, &[], &[]), Some(exe));
     }
+
     #[test]
-    fn old_runtime_is_rejected_before_binary_selection() -> Result<()> {
+    fn auto_discovers_sibling_xbox_and_steam_gdk_titles() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let launcher_root = d.path().join("lmb-v070");
+        let xbox_content = d.path().join("XboxGames/MyGame/Content");
+        fs::create_dir_all(&launcher_root)?;
+        fs::create_dir_all(&xbox_content)?;
+        let exe = xbox_content.join("MyGame.exe");
+        fs::write(&exe, b"pe")?;
+        fs::write(
+            xbox_content.join("MicrosoftGame.config"),
+            r#"<Game><TitleId>AABBCCDD</TitleId><ExecutableList><Executable Name="MyGame.exe"/></ExecutableList></Game>"#,
+        )?;
+        let discovered = auto_discover_titles(&launcher_root, &[], &[]);
+        assert_eq!(discovered, vec![xbox_content.clone()]);
+        assert_eq!(game(&launcher_root, &[], &[]), Some(exe));
+        Ok(())
+    }
+
+    #[test]
+    fn discovers_titles_under_supplied_xbox_roots_only() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let launcher_root = d.path().join("install/lmb-v070");
+        fs::create_dir_all(&launcher_root)?;
+        let title = |base: &str| -> Result<PathBuf> {
+            let content = d.path().join(base).join("XboxGames/Title/Content");
+            fs::create_dir_all(&content)?;
+            fs::write(content.join("Title.exe"), b"pe")?;
+            fs::write(
+                content.join("MicrosoftGame.config"),
+                r#"<Game><ExecutableList><Executable Name="Title.exe"/></ExecutableList></Game>"#,
+            )?;
+            Ok(content)
+        };
+        let listed = title("drive-d")?;
+        title("drive-e")?;
+        let xbox = [
+            d.path().join("drive-d/XboxGames"),
+            d.path().join("drive-missing/XboxGames"),
+        ];
+        assert_eq!(auto_discover_titles(&launcher_root, &[], &[]), Vec::<PathBuf>::new());
+        assert_eq!(game(&launcher_root, &[], &[]), None);
+        assert_eq!(auto_discover_titles(&launcher_root, &[], &xbox), vec![listed.clone()]);
+        assert_eq!(game(&launcher_root, &[], &xbox), Some(listed.join("Title.exe")));
+        Ok(())
+    }
+
+    #[test]
+    fn xbox_roots_cover_common_windows_drives_only() {
+        let roots = xbox_roots();
+        if cfg!(windows) {
+            assert_eq!(roots.len(), 5);
+            assert_eq!(roots[0], PathBuf::from(r"C:\XboxGames"));
+            assert_eq!(roots[4], PathBuf::from(r"G:\XboxGames"));
+        } else {
+            assert!(roots.is_empty());
+        }
+    }
+
+    #[test]
+    fn v07_unlocked_without_sha_pins_and_old_v05_rejected() -> Result<()> {
         let d = tempfile::tempdir()?;
         fs::create_dir(d.path().join("bin"))?;
         fs::write(
@@ -630,12 +1593,115 @@ mod tests {
         let Inventory::ReadOnly(reason) = discover(d.path()) else {
             panic!("unsupported runtime accepted")
         };
-        assert!(
-            reason.contains("requires a v0.6.0 runtime install"),
-            "{reason}"
-        );
+        assert!(reason.contains("v0.7"), "{reason}");
+
+        // Any v0.7.* rebuilt binary is accepted without hardcoded SHA-256 pin!
+        fs::write(
+            d.path().join("bin/version.json"),
+            br#"{"version":"v0.7.0","config_schema":1}"#,
+        )?;
+        fs::write(d.path().join("bin/larp.exe"), b"rebuilt-v070-binary")?;
+        let Inventory::Verified(rel) = discover(d.path()) else {
+            panic!("v0.7.0 runtime should verify cleanly");
+        };
+        assert!(rel.is_v07);
+        assert_eq!(rel.version, "v0.7.0");
+        assert_eq!(rel.cpu_variant, "x86-64-v3");
         Ok(())
     }
+
+    #[test]
+    fn version_manifest_reads_optional_cache_epoch_and_shader_hash() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        fs::create_dir(d.path().join("bin"))?;
+        fs::write(
+            d.path().join("bin/version.json"),
+            br#"{"version":"v0.7.0","config_schema":1}"#,
+        )?;
+        let plain = read_version_manifest(d.path())?;
+        assert_eq!((plain.cache_epoch, plain.shader_hash), (None, None));
+        fs::write(
+            d.path().join("bin/version.json"),
+            br#"{"version":"v0.7.0","cache_epoch":"v070-a","shader_hash":"370024dc"}"#,
+        )?;
+        fs::write(d.path().join("bin/larp.exe"), b"rebuilt-v070-binary")?;
+        let Inventory::Verified(rel) = discover(d.path()) else {
+            panic!("v0.7.0 runtime should verify cleanly");
+        };
+        let shaders = frontier::ReleaseShaders::of(&rel);
+        assert_eq!(shaders.epoch(), "v070-a");
+        assert_eq!(shaders.shader_hash, Some("370024dc"));
+        assert_eq!(shaders.version, "v0.7.0");
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_variant_supports_alderlake_znver5_and_force_v3() {
+        assert_eq!(
+            resolve_cpu_variant_choice(None, Some("alderlake"), true, true, false),
+            ("larp-alderlake.exe", "alderlake")
+        );
+        assert_eq!(
+            resolve_cpu_variant_choice(None, Some("znver5"), true, true, false),
+            ("larp-znver5.exe", "znver5")
+        );
+        // Force v3 overrides probed znver5/alderlake (e.g. after 0xC000001D crash)
+        assert_eq!(
+            resolve_cpu_variant_choice(Some("znver5"), Some("znver5"), true, true, true),
+            ("larp.exe", "x86-64-v3")
+        );
+        // Missing optimized binary falls back safely to larp.exe
+        assert_eq!(
+            resolve_cpu_variant_choice(None, Some("alderlake"), false, false, false),
+            ("larp.exe", "x86-64-v3")
+        );
+    }
+
+    #[test]
+    fn driver_version_and_dualsense_psvr2_filter() {
+        assert_eq!(
+            parse_wddm_nvidia_driver("32.0.15.7242").as_deref(),
+            Some("572.42")
+        );
+        assert_eq!(
+            parse_wddm_nvidia_driver("32.0.16.2101").as_deref(),
+            Some("621.01")
+        );
+        assert_eq!(parse_driver_version("621.01"), Some((621, 1)));
+        assert_eq!(parse_driver_version("32.0.15.7242"), Some((572, 42)));
+
+        assert!(is_dualsense_hid(SONY_VID, DUALSENSE_PID));
+        assert!(is_dualsense_hid(SONY_VID, DUALSENSE_EDGE_PID));
+        assert!(!is_dualsense_hid(SONY_VID, 0x0E45)); // PSVR2 Sense Left
+        assert!(!is_dualsense_hid(SONY_VID, 0x0E46)); // PSVR2 Sense Right
+
+        // Real Windows USB & Bluetooth HID device paths (GitHub #140)
+        assert!(is_dualsense_hid_path(
+            r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&12345678&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        assert!(is_dualsense_hid_path(
+            r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054C_PID&0DF2#9&abcdef&0&0000"
+        ));
+        assert!(!is_dualsense_hid_path(
+            r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054C_PID&0E45#9&abcdef&0&0000"
+        ));
+        assert!(!is_dualsense_hid_path(
+            r"\\?\HID#VID_054C&PID_0E46#8&12345678&0&0000"
+        ));
+    }
+
+    #[test]
+    fn zen_cpuid_check_requires_authentic_amd_vendor() {
+        const ZEN5_9800X3D_EAX: u32 = 0x00B4_0F40; // Family 0x1A
+        const ZEN4_7800X3D_EAX: u32 = 0x00A6_0F12; // Family 0x19
+        assert!(is_amd_zen5_signature(b"AuthenticAMD", ZEN5_9800X3D_EAX, true));
+        assert!(!is_amd_zen5_signature(b"AuthenticAMD", ZEN5_9800X3D_EAX, false));
+        assert!(!is_amd_zen5_signature(b"AuthenticAMD", ZEN4_7800X3D_EAX, true));
+        // Intel / Hygon CPUs must NEVER match even if Family ID collides or is spoofed!
+        assert!(!is_amd_zen5_signature(b"GenuineIntel", ZEN5_9800X3D_EAX, true));
+        assert!(!is_amd_zen5_signature(b"HygonGenuine", ZEN5_9800X3D_EAX, true));
+    }
+
     #[test]
     fn first_line_and_uncommented_manifest_entries_win() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -654,9 +1720,10 @@ mod tests {
             format!("\u{feff}\"{}\"\r\nignored", dir.display()),
         )?;
         assert_eq!(title_id(root, None), "1234ABCD");
-        assert_eq!(game(root, &[]), Some(dir.join("title.exe")));
+        assert_eq!(game(root, &[], &[]), Some(dir.join("title.exe")));
         Ok(())
     }
+
     #[test]
     fn fork_readonly() {
         let t = tempfile::tempdir().unwrap();

@@ -124,8 +124,23 @@ pub struct ReportPlan<'a> {
     pub root: &'a Path,
     pub canaries: &'a [&'a str],
 }
+const STEAM_ACCOUNT: &str = "STEAM_ACCOUNT";
 fn include_canary(key: &str, value: &str) -> bool {
-    !value.is_empty() && (key != "USERNAME" || value.chars().count() >= 5)
+    !value.is_empty()
+        && (!matches!(key, "USERNAME" | STEAM_ACCOUNT) || value.chars().count() >= 5)
+}
+fn account_canaries(account: u32) -> Vec<String> {
+    let id = account.to_string();
+    let mut values = vec![
+        (76561197960265728u64 + u64::from(account)).to_string(),
+        format!("userdata/{id}"),
+        format!("[U:1:{id}]"),
+        format!("[U:1:{id}:"),
+    ];
+    if include_canary(STEAM_ACCOUNT, &id) {
+        values.push(id)
+    }
+    values
 }
 #[test]
 fn short_usernames_keep_path_checks() {
@@ -137,7 +152,56 @@ fn short_usernames_keep_path_checks() {
     assert!(scan(b"Steam/UserData", &[]).is_ok());
     assert!(scan(b"steam/userdata", &[r"Steam\User"]).is_err());
 }
-pub fn runtime_canaries(root: &Path) -> Vec<String> {
+#[test]
+fn short_steam_accounts_keep_path_and_steam64_checks() {
+    let report = br#"{"launcher":"0.1.0","logical_cpus":24}"#;
+    for account in [0, 7, 42, 9999] {
+        let owned = account_canaries(account);
+        let canaries: Vec<_> = owned.iter().map(String::as_str).collect();
+        assert!(!owned.contains(&account.to_string()));
+        assert!(scan(report, &canaries).is_ok(), "{account}");
+        let path = format!(r"Steam\UserData\{account}\config");
+        assert!(scan(path.as_bytes(), &canaries).is_err(), "{account}");
+        let steam64 = (76561197960265728u64 + u64::from(account)).to_string();
+        assert!(scan(steam64.as_bytes(), &canaries).is_err(), "{account}");
+        for steam3 in [
+            format!("[U:1:{account}]"),
+            format!("[u:1:{account}]"),
+            format!("[U:1:{account}:1]"),
+        ] {
+            assert!(scan(steam3.as_bytes(), &canaries).is_err(), "{steam3}");
+        }
+    }
+    let owned = account_canaries(10000);
+    let canaries: Vec<_> = owned.iter().map(String::as_str).collect();
+    assert!(scan(report, &canaries).is_ok());
+    assert!(scan(b"known_bytes=4100002", &canaries).is_err());
+}
+#[test]
+fn runtime_canaries_read_only_the_supplied_steam_roots() {
+    let d = tempfile::tempdir().unwrap();
+    let steam = d.path().join("steam");
+    for account in ["0", "123456789"] {
+        fs::create_dir_all(steam.join("userdata").join(account)).unwrap();
+    }
+    let root = d.path().join("root");
+    let none = runtime_canaries(&root, &[]);
+    assert_eq!(none[0], root.to_string_lossy());
+    assert!(none.iter().all(|v| !v.contains("userdata") && !v.starts_with("7656119")));
+    let found = runtime_canaries(&root, std::slice::from_ref(&steam));
+    for expected in [
+        steam.to_string_lossy().into_owned(),
+        "userdata/0".into(),
+        "[U:1:0]".into(),
+        "[U:1:0:".into(),
+        "76561197960265728".into(),
+        "123456789".into(),
+        "76561198083722517".into(),
+    ] {
+        assert!(found.contains(&expected), "{expected}");
+    }
+}
+pub fn runtime_canaries(root: &Path, steam: &[PathBuf]) -> Vec<String> {
     let mut values = vec![root.to_string_lossy().into_owned()];
     for k in ["USERNAME", "USERPROFILE", "COMPUTERNAME"] {
         if let Ok(s) = std::env::var(k)
@@ -146,13 +210,10 @@ pub fn runtime_canaries(root: &Path) -> Vec<String> {
             values.push(s)
         }
     }
-    for steam in discover::steam_roots() {
+    for steam in steam {
         values.push(steam.to_string_lossy().into_owned());
-        if let Ok(ids) = steam_shortcut::accounts(&steam) {
-            for n in ids {
-                values.push(n.to_string());
-                values.push((76561197960265728u64 + u64::from(n)).to_string());
-            }
+        if let Ok(ids) = steam_shortcut::accounts(steam) {
+            values.extend(ids.into_iter().flat_map(account_canaries))
         }
     }
     values
