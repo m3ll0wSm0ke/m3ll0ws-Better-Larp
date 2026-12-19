@@ -110,6 +110,7 @@ const VERSIONS: u32 = 83;
 const VERSION_CHECK: u32 = 84;
 const VERSION_PAGE: u32 = 85;
 const MFG_GET: u32 = 86;
+const PRERELEASES: u32 = 87;
 const VERSION: u32 = 1000;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
@@ -706,7 +707,11 @@ impl AppState {
     fn start_update_check(&mut self) {
         let http = self.http.clone();
         let version = self.version.clone();
+        let prereleases = self.cfg.ui.prereleases;
         if let Ok(job) = std::thread::Builder::new().spawn(move || {
+            if prereleases {
+                return updater::check_with_prereleases(&version, core::brand::LIST_API, &*http);
+            }
             updater::check_for_updates(
                 &version,
                 core::brand::LATEST_API,
@@ -722,8 +727,27 @@ impl AppState {
         self.versions = versions::merge(
             &self.version,
             versions::stored(&self.root),
-            self.releases.clone(),
+            self.releases
+                .iter()
+                .filter(|r| self.cfg.ui.prereleases || !r.prerelease)
+                .cloned()
+                .collect(),
         );
+    }
+    fn toggle_prereleases(&mut self) -> Result<()> {
+        let on = !self.cfg.ui.prereleases;
+        self.save_now(if on { "Pre-releases shown" } else { "Pre-releases hidden" }, |c| {
+            c.ui.prereleases = on;
+            Ok(())
+        })?;
+        self.armed_version = None;
+        self.offset = 0;
+        self.update = None;
+        self.list_versions();
+        if !self.smoke && self.cfg.ui.check_updates {
+            self.start_update_check();
+        }
+        Ok(())
     }
 
     fn start_mfg(&mut self) -> Result<()> {
@@ -1244,7 +1268,7 @@ impl AppState {
                 }
                 Ok(Err(e)) => {
                     self.log(&format!("Release list failed: {e:#}"));
-                    self.releases_status = "Could not reach the release page · kept versions still work";
+                    self.releases_status = "Could not reach the release page";
                 }
                 Err(_) => self.releases_status = "Could not read the release list",
             }
@@ -1789,6 +1813,7 @@ impl AppState {
                 self.start_mfg()?
             }
             VERSION_CHECK => self.fetch_releases(),
+            PRERELEASES => self.toggle_prereleases()?,
             VERSION_PAGE => return Ok(Action::Draft(RELEASES.into())),
             VERSION.. => {
                 let entry = self
@@ -1993,6 +2018,7 @@ impl AppState {
             || self.pending.is_some()
             || self.health_job.is_some()
             || self.update_job.is_some()
+            || self.releases_job.is_some()
             || self.launch.is_some()
             || self.cleanup.pending()
             || self.cleanup.armed()

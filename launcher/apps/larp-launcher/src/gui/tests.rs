@@ -1214,6 +1214,45 @@ fn migration_tree_and_quarantine_banners() -> Result<()> {
     Ok(())
 }
 
+struct ListHttp;
+
+impl updater::HttpClient for ListHttp {
+    fn get_bytes(&self, _url: &str, _max_bytes: usize) -> Result<Vec<u8>> {
+        Ok(br#"[
+            {"tag_name": "v0.7.0-better.91", "prerelease": true, "assets": []},
+            {"tag_name": "v0.7.0-better.90", "prerelease": false, "assets": []}
+        ]"#
+        .to_vec())
+    }
+}
+
+#[test]
+fn release_list_arrives_by_itself_and_prereleases_are_a_choice() -> Result<()> {
+    let listed = |a: &AppState, v: &str| a.versions.iter().any(|e| e.version == v);
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.http = Arc::new(ListHttp);
+    a.smoke = false;
+    a.mfg_tried = true;
+    a.cfg.ui.check_updates = false;
+    a.fetch_releases();
+    // The window only polls while something is pending.
+    let end = Instant::now() + Duration::from_secs(10);
+    while a.releases_job.is_some() {
+        assert!(a.polling() && Instant::now() < end, "the answer is never picked up");
+        a.poll()?;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(a.releases_status, "");
+    assert!(listed(&a, "0.7.0-better.90") && !listed(&a, "0.7.0-better.91"));
+    a.toggle_prereleases()?;
+    assert!(listed(&a, "0.7.0-better.91"));
+    assert!(store::load_lmb(d.path())?.ui.prereleases, "kept after reopening");
+    a.toggle_prereleases()?;
+    assert!(!listed(&a, "0.7.0-better.91"));
+    Ok(())
+}
+
 #[test]
 fn update_banner_offers_preserving_update_or_download() -> Result<()> {
     let d = tempfile::tempdir()?;
@@ -1225,6 +1264,7 @@ fn update_banner_offers_preserving_update_or_download() -> Result<()> {
         asset_name: None,
         asset_url: None,
         asset_sha256: None,
+        prerelease: false,
     });
     frame(&mut a)?;
     assert_eq!(

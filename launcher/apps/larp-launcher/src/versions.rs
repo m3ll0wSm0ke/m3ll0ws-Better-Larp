@@ -273,6 +273,7 @@ mod tests {
                 asset_name: Some("a.zip".into()),
                 asset_url: Some("https://example.invalid/a.zip".into()),
                 asset_sha256: Some(format!("{:x}", Sha256::digest(zip))),
+                prerelease: false,
             }),
         }
     }

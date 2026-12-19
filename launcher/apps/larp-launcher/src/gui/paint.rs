@@ -1491,13 +1491,16 @@ impl AppState {
     fn versions_view(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.back(p, x, y, "Versions");
         self.button(p, VERSION_CHECK, Rect::new(x + 858., y + 100., 170., 42.), "Check again", false);
+        let pre = self.cfg.ui.prereleases;
+        let text = if pre { "Pre-releases: On" } else { "Pre-releases: Off" };
+        self.button(p, PRERELEASES, Rect::new(x + 656., y + 100., 190., 42.), text, pre);
         self.button(p, VERSION_PAGE, Rect::new(x + 1040., y + 100., 192., 42.), "Release page", false);
         let note = if self.releases_status.is_empty() {
-            "Saves, settings and your own mods stay as they are"
+            "Saves, settings and mods are kept"
         } else {
             self.releases_status
         };
-        let note = fit(p, note, 480., 15.);
+        let note = fit(p, note, 310., 15.);
         label(p, &note, x + 330., y + 129., 15., SUB);
         let current = self.versions.iter().position(|e| e.current);
         let rows: Vec<_> = self
@@ -1517,6 +1520,10 @@ impl AppState {
                 (_, true, _) => "Kept on this PC · works offline",
                 (_, _, true) if entry.installable() => "Download",
                 _ => "No verified package",
+            };
+            let place = match &entry.online {
+                Some(r) if r.prerelease => format!("{place} · Pre-release"),
+                _ => place.to_string(),
             };
             let news = entry
                 .online

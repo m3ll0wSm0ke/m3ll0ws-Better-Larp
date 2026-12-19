@@ -210,9 +210,11 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
         asset_name: None,
         asset_url: Some("https://example.invalid/build.zip".into()),
         asset_sha256: Some("0".repeat(64)),
+        prerelease: v.ends_with(".4"),
     };
     a.version = "0.7.0-better.2".into();
     a.releases = vec![
+        demo("0.7.0-better.4", "Example notes of a pre-release"),
         demo("0.7.0-better.3", "Example notes of a newer release"),
         demo("0.7.0-better.2", "Example notes of the installed release"),
         demo("0.7.0-better.1", "Example notes of an older release"),
@@ -222,6 +224,10 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, VERSION + 2)?;
     ensure!(a.task.is_none() && a.armed_version.as_deref() == Some("0.7.0-better.1"));
     draw(&mut a, "11_versions")?;
+    click(&mut a, PRERELEASES)?;
+    ensure!(a.versions[0].version == "0.7.0-better.4");
+    draw(&mut a, "12_versions_prereleases")?;
+    click(&mut a, PRERELEASES)?;
     a.version = legacy::V06.to_string();
     click(&mut a, BACK)?;
     ensure!(a.page == Page::Tools && a.armed_version.is_none());
@@ -399,7 +405,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 12);
+    ensure!(fs::read_dir(&out)?.count() == 13);
     Ok(())
 }
 #[test]

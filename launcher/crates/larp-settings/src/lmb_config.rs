@@ -331,6 +331,8 @@ pub struct UiConfig {
     pub advisor: bool,
     pub reduce_motion: bool,
     pub check_updates: bool,
+    /// Offer pre-releases as updates too.
+    pub prereleases: bool,
 }
 
 impl Default for UiConfig {
@@ -347,6 +349,7 @@ impl Default for UiConfig {
             advisor: true,
             reduce_motion: false,
             check_updates: true,
+            prereleases: false,
         }
     }
 }
@@ -599,6 +602,7 @@ impl LmbConfig {
         write_bool(&mut out, "advisor", copy.ui.advisor);
         write_bool(&mut out, "reduce_motion", copy.ui.reduce_motion);
         write_bool(&mut out, "check_updates", copy.ui.check_updates);
+        write_bool(&mut out, "prereleases", copy.ui.prereleases);
         write_extras(&mut out, copy.extra_keys.get("ui"));
 
         // [overrides]
@@ -1460,6 +1464,11 @@ impl LmbConfig {
                 "check_updates" => {
                     if let Some(b) = as_bool(&val) {
                         self.ui.check_updates = b;
+                    }
+                }
+                "prereleases" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.ui.prereleases = b;
                     }
                 }
                 _ => {
