@@ -773,7 +773,13 @@ pub(crate) struct State {
     bind_cache: [BindCache; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<State>() <= 3584);
+/// The most bytes a [`State`] may take inline: it is moved whole when a list
+/// is reset. A diagnostics build may add its own two fields, nothing else.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) const STATE_LIMIT: usize = 3584;
+#[cfg(feature = "diagnostics")]
+pub(crate) const STATE_LIMIT: usize = 3584 + (std::mem::size_of::<Views>() + std::mem::size_of::<bool>()).next_multiple_of(8);
+const _: () = assert!(std::mem::size_of::<State>() <= STATE_LIMIT);
 
 #[derive(Clone, Copy)]
 struct HostInputViews {
