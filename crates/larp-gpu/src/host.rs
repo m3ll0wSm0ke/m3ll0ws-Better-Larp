@@ -20888,6 +20888,10 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<u64>,
     intervals: Vec<u32>,
+    /// For `LARP_FRAME_LOG`: frames presented over a loading screen since the last report, and the last
+    /// frame's frame generation code.
+    loading_frames: u32,
+    last_fg_state: u32,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -20904,6 +20908,8 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            loading_frames: 0,
+            last_fg_state: 0,
             caption: None,
             plots: Plots::new(),
         }
@@ -20979,6 +20985,10 @@ impl Meter {
             0
         };
         larp_core::flight::on_present_end(now, frame_draws, pso_delta, rt_delta, fg_state);
+        self.last_fg_state = fg_state;
+        if crate::overlay::ingame::on_loading_screen() {
+            self.loading_frames += 1;
+        }
         {
             static PREV_SUB_GPU_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             static PREV_CARD_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -21135,9 +21145,17 @@ impl Meter {
             let freed_slots = [0usize, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / line_frames);
             #[cfg(feature = "diagnostics")]
             self.plots.taken(&TAKEN_BY_LINES);
+            let frame_log = FrameLogTail {
+                utc_end_ms: crate::frame_log::utc_now_ms(),
+                // The last present of the window: where its last frame ended.
+                qpc_end: self.presented.unwrap_or_else(larp_core::flight::qpc_now),
+                loading_frames: std::mem::take(&mut self.loading_frames),
+                fg_state: self.last_fg_state,
+            };
             let report = MeterReport {
                 driving_json,
                 intervals,
+                frame_log,
                 line_frames,
                 frames,
                 fps,
@@ -25942,9 +25960,18 @@ impl Drop for ReportThread {
     }
 }
 
+/// What `LARP_FRAME_LOG` needs besides the times: when the window ended and what the frames were doing.
+struct FrameLogTail {
+    utc_end_ms: u128,
+    qpc_end: u64,
+    loading_frames: u32,
+    fg_state: u32,
+}
+
 struct MeterReport {
     driving_json: String,
     intervals: Vec<u32>,
+    frame_log: FrameLogTail,
     line_frames: f64,
     frames: f64,
     fps: f64,
@@ -25987,6 +26014,15 @@ impl MeterReport {
         lost_reports_line(lost);
         let line_frames = self.line_frames;
         let frames = self.frames;
+        crate::frame_log::append(&crate::frame_log::Window {
+            intervals: &self.intervals,
+            utc_end_ms: self.frame_log.utc_end_ms,
+            qpc_end: self.frame_log.qpc_end,
+            qpc_freq: larp_core::flight::qpc_freq(),
+            lost_reports: lost,
+            loading_frames: self.frame_log.loading_frames,
+            fg_state: self.frame_log.fg_state,
+        });
         Meter::intervals_line(self.intervals);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::makings_line();
