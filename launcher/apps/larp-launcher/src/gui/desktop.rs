@@ -43,6 +43,11 @@ pub(super) fn create(root: &Path, desktop: &Path) -> Result<()> {
         let shortcut = link()?;
         shortcut.SetPath(&HSTRING::from(target.as_os_str()))?;
         shortcut.SetWorkingDirectory(&HSTRING::from(root.as_os_str()))?;
+        // The player's own icon, next to their other artwork.
+        let icon = core::inside(&root, Path::new("artwork/icon.ico"))?;
+        if icon.is_file() {
+            shortcut.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
+        }
         shortcut
             .cast::<IPersistFile>()?
             .Save(&HSTRING::from(tmp.as_os_str()), true)?;
@@ -63,6 +68,8 @@ fn desktop_shortcut_in_temp_folder() -> Result<()> {
     fs::create_dir(&root)?;
     let target = root.join("larp-launcher.exe");
     fs::write(&target, b"fixture")?;
+    fs::create_dir(root.join("artwork"))?;
+    fs::write(root.join("artwork/icon.ico"), b"fixture")?;
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     }
@@ -72,6 +79,8 @@ fn desktop_shortcut_in_temp_folder() -> Result<()> {
         let shortcut = link()?;
         let mut exe = [0; 1024];
         let mut dir = [0; 1024];
+        let mut icon = [0; 1024];
+        let mut index = 1;
         unsafe {
             shortcut.cast::<IPersistFile>()?.Load(
                 &HSTRING::from(desktop.join(NAME).as_os_str()),
@@ -79,6 +88,7 @@ fn desktop_shortcut_in_temp_folder() -> Result<()> {
             )?;
             shortcut.GetPath(&mut exe, std::ptr::null_mut(), 0)?;
             shortcut.GetWorkingDirectory(&mut dir)?;
+            shortcut.GetIconLocation(&mut icon, &mut index)?;
         }
         let decode = |b: &[u16]| {
             PathBuf::from(std::ffi::OsString::from_wide(
@@ -87,6 +97,7 @@ fn desktop_shortcut_in_temp_folder() -> Result<()> {
         };
         assert_eq!(decode(&exe), target);
         assert_eq!(decode(&dir), root);
+        assert_eq!((decode(&icon), index), (root.join("artwork/icon.ico"), 0));
         Ok(())
     })();
     unsafe {
