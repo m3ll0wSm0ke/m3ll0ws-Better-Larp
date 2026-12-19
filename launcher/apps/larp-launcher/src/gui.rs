@@ -1424,9 +1424,15 @@ impl AppState {
                 l.progress = Some(p);
                 if ready && !l.hidden {
                     l.hidden = true;
+                    l.next_rehide = now + Duration::from_millis(1200);
                     return Ok(Some(Action::Hide));
                 }
             }
+        }
+        if l.hidden && l.rehides < 4 && now >= l.next_rehide {
+            l.rehides += 1;
+            l.next_rehide = now + Duration::from_millis(1200);
+            return Ok(Some(Action::Hide));
         }
         let Some(code) = l.process.try_wait()? else {
             return Ok(None);
@@ -1434,6 +1440,9 @@ impl AppState {
         let l = self.launch.take().unwrap();
         self.finish_launch(code, l.started, l.canceled);
         Ok(Some(Action::Restore))
+    }
+    pub(crate) fn game_pid(&self) -> u32 {
+        self.launch.as_ref().and_then(|l| l.progress.as_ref()).map_or(0, |p| p.pid)
     }
     pub(crate) fn begin_launch(&mut self, process: Box<dyn GameProcess>) {
         self.launch_error = None;

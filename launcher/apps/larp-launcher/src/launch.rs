@@ -74,6 +74,39 @@ pub fn process_has_visible_window(_pid: u32) -> bool {
     false
 }
 
+/// Brings the game's own window to the front once it is open, so it is not left behind the launcher.
+#[cfg(windows)]
+pub fn show_game_window(pid: u32) {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
+                SetForegroundWindow, ShowWindow,
+            },
+        },
+        core::BOOL,
+    };
+    if pid == 0 {
+        return;
+    }
+    unsafe extern "system" fn each(hwnd: HWND, param: LPARAM) -> BOOL {
+        let pid = param.0 as u32;
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        if owner == pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            }
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        true.into()
+    }
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(pid as isize)) };
+}
+#[cfg(not(windows))]
+pub fn show_game_window(_pid: u32) {}
+
 fn same_installation(root: &Path, image: Option<&Path>) -> Result<bool> {
     let Some(path) = image.and_then(|p| p.canonicalize().ok()) else {
         eprintln!("warning: running game image could not be identified");
