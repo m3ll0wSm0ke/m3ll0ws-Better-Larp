@@ -17,6 +17,8 @@ pub struct ReleaseInfo {
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
     pub asset_sha256: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +321,34 @@ pub fn parse_release_list(bytes: &[u8]) -> Result<Vec<ReleaseInfo>> {
         .collect())
 }
 
+/// The update check for people who want pre-releases: GitHub's "latest" address never names one.
+pub fn check_with_prereleases(
+    current_version: &str,
+    list_api: &str,
+    client: &dyn HttpClient,
+) -> Result<UpdateStatus> {
+    let Some(current) = parse_engine_version(current_version) else {
+        return Ok(UpdateStatus::Skipped(format!(
+            "Unrecognized local version '{current_version}'"
+        )));
+    };
+    let newest = parse_release_list(&client.get_bytes(list_api, 8 << 20)?)?
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                larp_settings::legacy::check_engine_version(&r.tag),
+                larp_settings::legacy::EngineCompat::V07(_)
+            )
+        })
+        .filter_map(|r| Some((parse_engine_version(&r.tag)?, r)))
+        .filter(|(v, _)| *v > current)
+        .max_by(|a, b| a.0.cmp(&b.0));
+    Ok(match newest {
+        Some((_, info)) => UpdateStatus::UpdateAvailable(info),
+        None => UpdateStatus::UpToDate(current.to_string()),
+    })
+}
+
 fn release_info(v: &serde_json::Value) -> Result<ReleaseInfo> {
     let tag = v
         .get("tag_name")
@@ -367,6 +397,7 @@ fn release_info(v: &serde_json::Value) -> Result<ReleaseInfo> {
         asset_name,
         asset_url,
         asset_sha256,
+        prerelease: v.get("prerelease").and_then(|p| p.as_bool()) == Some(true),
     })
 }
 
@@ -1031,6 +1062,30 @@ mod tests {
 
         let newer = check_for_updates("v0.7.3", fallback, None, &client)?;
         assert_eq!(newer, UpdateStatus::UpToDate("0.7.3".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn prerelease_check_takes_the_newest_engine_release() -> Result<()> {
+        let body = br#"[
+            {"tag_name": "launcher-preview-2", "prerelease": true, "assets": []},
+            {"tag_name": "v0.7.0-better.3", "prerelease": false, "assets": []},
+            {"tag_name": "v0.7.0-better.10", "prerelease": true, "assets": []},
+            {"tag_name": "v0.7.0-better.11", "draft": true, "prerelease": true, "assets": []}
+        ]"#;
+        let client = MockHttp {
+            responses: Map::from([("list".into(), Ok(body.to_vec()))]),
+        };
+        match check_with_prereleases("0.7.0-better.4", "list", &client)? {
+            UpdateStatus::UpdateAvailable(r) => {
+                assert!(r.prerelease && r.version == "0.7.0-better.10")
+            }
+            other => panic!("expected an update, got {other:?}"),
+        }
+        assert_eq!(
+            check_with_prereleases("0.7.0-better.10", "list", &client)?,
+            UpdateStatus::UpToDate("0.7.0-better.10".into())
+        );
         Ok(())
     }
 
