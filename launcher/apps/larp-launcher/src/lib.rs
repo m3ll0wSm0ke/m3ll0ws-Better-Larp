@@ -292,6 +292,7 @@ pub mod updater;
 pub mod extras;
 pub mod versions;
 pub mod brand;
+pub mod rename;
 pub mod steam_shortcut;
 
 mod nvidia;

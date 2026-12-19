@@ -213,7 +213,8 @@ enum Job {
     Steam,
     Report(PathBuf),
     Heap(nv_heap::Record),
-    Updated(updater::UpdateApplyReport),
+    /// The report, and the version id the install now holds (or will once the launcher closes).
+    Updated(updater::UpdateApplyReport, String),
     Cache(u64),
     OldCache(u64),
     Imported(saves::ImportResult),
@@ -805,10 +806,12 @@ impl AppState {
         } else {
             "Downloading (MB)"
         };
+        let version = entry.version.clone();
         self.start(label, move |progress| {
-            Ok(Job::Updated(versions::install(
-                &root, &entry, &*http, &progress,
-            )?))
+            Ok(Job::Updated(
+                versions::install(&root, &entry, &*http, &progress)?,
+                version,
+            ))
         })
     }
 
@@ -1327,8 +1330,24 @@ impl AppState {
                 self.toast(format!("NVIDIA shader heap · {:?}", r.state), None);
                 self.heap = Some(r)
             }
-            Job::Updated(r) => {
-                if r.awaiting_exit {
+            Job::Updated(r, version) => {
+                // The folder's name follows the version shown. Not with the game running, nor
+                // when Steam has a shortcut into the folder: its path would stop working.
+                let renamed = if self.launch.is_none() && !self.installed {
+                    match larp_launcher::rename::schedule(&self.root, &version) {
+                        Ok(new) => new,
+                        Err(e) => {
+                            self.log(&format!("Folder rename not started: {e:#}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(new) = &renamed {
+                    self.log(&format!("Folder renamed to {} after this launcher closes", new.display()));
+                }
+                if r.awaiting_exit || renamed.is_some() {
                     return Ok(Action::Quit);
                 }
                 self.update = None;

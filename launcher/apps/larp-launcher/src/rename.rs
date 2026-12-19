@@ -1,0 +1,196 @@
+//! The install folder follows the version the launcher shows: `Better-Larp-0.4.0` becomes
+//! `Better-Larp-0.5.0` after an update or a version switch. Only a folder that is already named
+//! `Better-Larp-…` is touched, and only to a plain name that does not exist yet.
+//!
+//! Windows cannot rename a folder with a running program inside it, so after an update the
+//! launcher closes and a small script waits for it, renames the folder (trying again while the
+//! game or the update helper winds down), points the shortcuts that led into the folder at the new
+//! name, and opens the launcher again from there. If the rename never succeeds the launcher opens
+//! again from the old folder and nothing is lost.
+
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+const PREFIX: &str = "Better-Larp-";
+
+/// The folder the install should be renamed to for `version` (an id such as `0.7.0-better.4`), when
+/// it is not named that already.
+pub fn target(root: &Path, version: &str) -> Option<PathBuf> {
+    let name = root.file_name()?.to_str()?;
+    if !name.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let new = format!("{PREFIX}{}", crate::brand::shown(version));
+    if new.eq_ignore_ascii_case(name)
+        || !new
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let dest = root.parent()?.join(new);
+    (!dest.exists()).then_some(dest)
+}
+
+/// Whether a path can go into a batch file between quotes unchanged.
+fn plain(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        !s.is_empty() && !s.chars().any(|c| matches!(c, '%' | '^' | '&' | '"' | '!' | '|' | '<' | '>' | '\r' | '\n'))
+    })
+}
+
+pub fn batch(parent_pid: u32, old: &Path, new: &Path, shortcuts: &Path) -> String {
+    let (old, new, shortcuts) = (old.display(), new.display(), shortcuts.display());
+    [
+        "@echo off".to_string(),
+        "setlocal".into(),
+        format!("set \"OLD={old}\""),
+        format!("set \"NEW={new}\""),
+        ":wait".into(),
+        format!("tasklist /FI \"PID eq {parent_pid}\" /NH 2>nul | find \"{parent_pid}\" >nul"),
+        "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto wait)".into(),
+        "set /a tries=0".into(),
+        ":try".into(),
+        "move \"%OLD%\" \"%NEW%\" >nul 2>&1".into(),
+        "if not errorlevel 1 goto moved".into(),
+        "set /a tries+=1".into(),
+        "if %tries% GEQ 90 goto failed".into(),
+        "ping -n 2 127.0.0.1 >nul".into(),
+        "goto try".into(),
+        ":moved".into(),
+        format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{shortcuts}\" -Old \"%OLD%\" -New \"%NEW%\" >nul 2>&1"),
+        "start \"\" /D \"%NEW%\" \"%NEW%\\larp-launcher.exe\"".into(),
+        "goto done".into(),
+        ":failed".into(),
+        "start \"\" /D \"%OLD%\" \"%OLD%\\larp-launcher.exe\"".into(),
+        ":done".into(),
+        format!("del \"{shortcuts}\" >nul 2>&1"),
+        "(goto) 2>nul & del \"%~f0\"".into(),
+        String::new(),
+    ]
+    .join("\r\n")
+}
+
+pub const SHORTCUTS: &str = r#"param([string]$Old,[string]$New)
+$shell = New-Object -ComObject WScript.Shell
+$folders = @('Desktop','CommonDesktopDirectory','Programs','CommonPrograms') | ForEach-Object { [Environment]::GetFolderPath($_) } | Where-Object { $_ } | Select-Object -Unique
+function Inside($v) { $v -and $v.StartsWith($Old, [StringComparison]::OrdinalIgnoreCase) -and ($v.Length -eq $Old.Length -or $v[$Old.Length] -eq '\') }
+foreach ($folder in $folders) {
+  Get-ChildItem -LiteralPath $folder -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      $link = $shell.CreateShortcut($_.FullName); $changed = $false
+      foreach ($prop in 'TargetPath','WorkingDirectory') {
+        $v = [string]$link.$prop
+        if (Inside $v) { $link.$prop = $New + $v.Substring($Old.Length); $changed = $true }
+      }
+      if ($changed) { $link.Save() }
+    } catch {}
+  }
+}
+"#;
+
+/// Starts the rename for after this launcher closes. `Some(new folder)` means: quit now.
+#[cfg(windows)]
+pub fn schedule(root: &Path, version: &str) -> Result<Option<PathBuf>> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let Some(new) = target(root, version) else {
+        return Ok(None);
+    };
+    let Some(parent) = root.parent() else {
+        return Ok(None);
+    };
+    if !plain(root) || !plain(&new) || !plain(parent) {
+        return Ok(None);
+    }
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let script = parent.join(format!(".larp-rename-{nonce}.cmd"));
+    let shortcuts = parent.join(format!(".larp-rename-{nonce}.ps1"));
+    std::fs::write(&shortcuts, SHORTCUTS)?;
+    std::fs::write(&script, batch(std::process::id(), root, &new, &shortcuts))?;
+    // No window, and not tied to this launcher: it has to outlive it.
+    const NO_WINDOW_DETACHED: u32 = 0x0800_0000 | 0x0000_0008;
+    Command::new("cmd")
+        .args(["/d", "/c"])
+        .arg(&script)
+        .current_dir(parent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(NO_WINDOW_DETACHED)
+        .spawn()?;
+    Ok(Some(new))
+}
+
+#[cfg(not(windows))]
+pub fn schedule(_root: &Path, _version: &str) -> Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_follows_the_shown_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Better-Larp-0.7.0-better.2");
+        std::fs::create_dir(&old).unwrap();
+        assert_eq!(
+            target(&old, "0.7.0-better.4"),
+            Some(dir.path().join("Better-Larp-0.4.0"))
+        );
+        assert_eq!(
+            target(&old, "v0.7.0-better.4.1"),
+            Some(dir.path().join("Better-Larp-0.4.1"))
+        );
+    }
+
+    #[test]
+    fn other_names_and_taken_names_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["BetterLarp", "My Game", "LarpMoreBetter-0.7.0-hotfix2"] {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            assert_eq!(target(&root, "0.7.0-better.4"), None, "{name}");
+        }
+        let current = dir.path().join("Better-Larp-0.4.0");
+        std::fs::create_dir(&current).unwrap();
+        assert_eq!(target(&current, "0.7.0-better.4"), None, "already right");
+        let old = dir.path().join("Better-Larp-0.3.0");
+        std::fs::create_dir(&old).unwrap();
+        assert_eq!(target(&old, "0.7.0-better.4"), None, "the new name exists");
+    }
+
+    #[test]
+    fn paths_that_a_batch_file_would_misread_are_refused() {
+        assert!(plain(Path::new(r"E:\Better-Larp-0.4.0")));
+        assert!(plain(Path::new(r"E:\My Games\Better-Larp-0.4.0")));
+        for bad in [r"E:\a&b", r"E:\100%", r"E:\a^b", r"E:\wow!", "E:\\a\"b"] {
+            assert!(!plain(Path::new(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_batch_waits_then_moves_then_reopens() {
+        let text = batch(
+            4242,
+            Path::new(r"E:\Better-Larp-0.3.0"),
+            Path::new(r"E:\Better-Larp-0.4.0"),
+            Path::new(r"E:\.larp-rename-1.ps1"),
+        );
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        assert!(at("PID eq 4242") < at("move \"%OLD%\" \"%NEW%\""));
+        assert!(at("move \"%OLD%\" \"%NEW%\"") < at(":moved"));
+        assert!(at(":moved") < at("start \"\" /D \"%NEW%\""));
+        assert!(at(":failed") < at("start \"\" /D \"%OLD%\""));
+        assert!(text.contains("set \"OLD=E:\\Better-Larp-0.3.0\""));
+        assert!(text.contains("\r\n") && !text.contains("\n\n"));
+    }
+}
