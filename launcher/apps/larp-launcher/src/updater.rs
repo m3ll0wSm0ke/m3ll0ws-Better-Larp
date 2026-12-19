@@ -6,10 +6,8 @@ use larp_settings::{legacy::parse_engine_version, semver::Version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const DEFAULT_RELEASE_API: &str =
-    "https://git.gtahub.st/api/v1/repos/larp-more-better/larp-more-better/releases/latest";
-pub const DEFAULT_FALLBACK_RELEASE_API: &str =
-    "https://api.github.com/repos/larp-more-better/larp-more-better/releases/latest";
+/// The release's own file list; it decides what a version switch may replace or remove.
+pub const SUMS: &str = "bin/SHA256SUMS.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
@@ -33,10 +31,22 @@ pub struct UpdateApplyReport {
     pub files_updated: usize,
     pub awaiting_exit: bool,
     pub preserved_paths: Vec<String>,
+    /// The replaced version, when it was kept for rolling back.
+    #[serde(default)]
+    pub kept_version: Option<String>,
 }
 
 pub trait HttpClient {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>>;
+    /// Same as `get_bytes`, counting received MiB in `progress`.
+    fn get_with_progress(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        _progress: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Vec<u8>> {
+        self.get_bytes(url, max_bytes)
+    }
 }
 
 /// Zero-dependency HTTP client backed by dynamic `winhttp.dll` FFI on Windows.
@@ -44,20 +54,32 @@ pub struct WinHttpClient;
 
 impl HttpClient for WinHttpClient {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.get_with_progress(url, max_bytes, &Default::default())
+    }
+    fn get_with_progress(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        progress: &std::sync::atomic::AtomicUsize,
+    ) -> Result<Vec<u8>> {
         #[cfg(windows)]
         {
-            winhttp_get(url, max_bytes)
+            winhttp_get(url, max_bytes, progress)
         }
         #[cfg(not(windows))]
         {
-            let _ = (url, max_bytes);
+            let _ = (url, max_bytes, progress);
             bail!("WinHTTP transport is only available on Windows")
         }
     }
 }
 
 #[cfg(windows)]
-fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+fn winhttp_get(
+    url: &str,
+    max_bytes: usize,
+    progress: &std::sync::atomic::AtomicUsize,
+) -> Result<Vec<u8>> {
     use std::ffi::c_void;
     use windows::{
         Win32::{
@@ -196,7 +218,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         }
         full_path.push(0);
 
-        let ua: Vec<u16> = "LMB-Launcher/0.7.0\0".encode_utf16().collect();
+        let ua: Vec<u16> = "Better-Larp-Launcher/0.7.0\0".encode_utf16().collect();
         let h_session = p_open(
             ua.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -275,6 +297,7 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
                 break;
             }
             out.extend_from_slice(&chunk[..got as usize]);
+            progress.store(out.len() >> 20, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(out)
     }
@@ -283,6 +306,20 @@ fn winhttp_get(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
 /// Parse GitHub / Gitea `/releases/latest` JSON payload into `ReleaseInfo`.
 pub fn parse_release_json(bytes: &[u8]) -> Result<ReleaseInfo> {
     let v: serde_json::Value = serde_json::from_slice(bytes).context("Invalid release JSON")?;
+    release_info(&v)
+}
+
+/// Parse a `/releases` list. Drafts and tags that are not versions are skipped.
+pub fn parse_release_list(bytes: &[u8]) -> Result<Vec<ReleaseInfo>> {
+    let v: Vec<serde_json::Value> =
+        serde_json::from_slice(bytes).context("Invalid release list")?;
+    Ok(v.iter()
+        .filter(|r| r.get("draft").and_then(|d| d.as_bool()) != Some(true))
+        .filter_map(|r| release_info(r).ok())
+        .collect())
+}
+
+fn release_info(v: &serde_json::Value) -> Result<ReleaseInfo> {
     let tag = v
         .get("tag_name")
         .and_then(|s| s.as_str())
@@ -307,7 +344,9 @@ pub fn parse_release_json(bytes: &[u8]) -> Result<ReleaseInfo> {
                 .get("browser_download_url")
                 .and_then(|s| s.as_str())
                 .unwrap_or("");
-            if name.to_ascii_lowercase().ends_with(".zip") && !url.is_empty() {
+            let lower = name.to_ascii_lowercase();
+            // The GPL source archive may sit next to the build.
+            if lower.ends_with(".zip") && !lower.contains("source") && !url.is_empty() {
                 asset_name = Some(name.to_string());
                 asset_url = Some(url.to_string());
                 asset_sha256 = asset
@@ -381,6 +420,87 @@ fn is_protected_user_path(rel: &Path) -> bool {
         || s.eq_ignore_ascii_case("settings-backup")
         || s.eq_ignore_ascii_case("logs")
         || s.eq_ignore_ascii_case("cache")
+        || s.eq_ignore_ascii_case(crate::versions::DIR)
+}
+
+pub(crate) fn is_mod_path(rel: &Path) -> bool {
+    let mut parts = rel.components().map(|c| c.as_os_str());
+    parts.next().is_some_and(|c| c.eq_ignore_ascii_case("bin"))
+        && parts.next().is_some_and(|c| c.eq_ignore_ascii_case("mods"))
+}
+
+pub(crate) type Sums = std::collections::BTreeMap<PathBuf, String>;
+
+fn parse_sums(raw: &[u8]) -> Result<Sums> {
+    let mut out = Sums::new();
+    for line in std::str::from_utf8(raw)?.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (hash, path) = line.split_once("  ").context("Bad checksum line")?;
+        ensure!(larp_settings::hash(hash), "Bad checksum");
+        let rel = PathBuf::from(path.trim());
+        validate_target(&rel)?;
+        out.insert(rel, hash.to_owned());
+    }
+    Ok(out)
+}
+
+/// File list of the installed release, or `None` when it has none.
+pub(crate) fn installed_sums(root: &Path) -> Result<Option<Sums>> {
+    let path = inside(root, Path::new(SUMS))?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(parse_sums(&read(&path, 1 << 20)?).ok())
+}
+
+fn file_sha(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// A mod file the player edited, added or removed. A version switch leaves it as it is.
+fn players_mod(root: &Path, rel: &Path, installed: &Sums) -> Result<bool> {
+    if !is_mod_path(rel) {
+        return Ok(false);
+    }
+    let path = inside(root, rel)?;
+    let shipped = installed.get(rel);
+    if !path.try_exists()? {
+        return Ok(shipped.is_some());
+    }
+    Ok(shipped.is_none_or(|hash| file_sha(&path).map_or(true, |now| now != *hash)))
+}
+
+/// Version named inside a release package; also checks that it is a complete build.
+pub(crate) fn package_version(zip_bytes: &[u8]) -> Result<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))?;
+    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let find = |rel: &str| {
+        names
+            .iter()
+            .find(|n| n.as_str() == rel || n.split_once('/').is_some_and(|(_, r)| r == rel))
+            .with_context(|| format!("The package has no {rel}"))
+    };
+    for rel in [SUMS, "bin/larp.exe", "larp-launcher.exe"] {
+        find(rel)?;
+    }
+    let mut raw = Vec::new();
+    archive
+        .by_name(find("bin/version.json")?)?
+        .take(8192)
+        .read_to_end(&mut raw)?;
+    let v: serde_json::Value = serde_json::from_slice(&raw)?;
+    Ok(v["version"].as_str().context("Missing version")?.to_owned())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    files: Vec<PathBuf>,
+    /// Files of the replaced release that the new one no longer has.
+    remove: Vec<PathBuf>,
 }
 
 /// Verify SHA-256 (if supplied), extract a release `.zip` into a sibling staging folder,
@@ -438,6 +558,7 @@ pub fn apply_staged_update(
     let mut report = UpdateApplyReport::default();
     let mut paths = Vec::new();
     let mut names = std::collections::BTreeSet::new();
+    let installed = installed_sums(root)?.unwrap_or_default();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         if !entry.is_file() {
@@ -457,6 +578,7 @@ pub fn apply_staged_update(
             continue;
         }
         validate_target(rel)?;
+        let theirs = players_mod(root, rel, &installed)?;
         ensure!(
             names.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase()),
             "Duplicate update path"
@@ -471,10 +593,39 @@ pub fn apply_staged_update(
             "Incomplete update file"
         );
         output.sync_all()?;
+        if theirs {
+            report
+                .preserved_paths
+                .push(rel.to_string_lossy().into_owned());
+            continue;
+        }
         paths.push(rel.to_owned());
     }
     ensure!(!paths.is_empty(), "No installable files");
     paths.sort();
+    let mut remove = Vec::new();
+    let sums = inside(&files, Path::new(SUMS))?;
+    if sums.try_exists()? {
+        let sums = parse_sums(&read(&sums, 1 << 20)?)?;
+        for (rel, hash) in &sums {
+            let staged = inside(&files, rel)?;
+            ensure!(
+                staged.is_file() && file_sha(&staged)? == *hash,
+                "The package is damaged: {}",
+                rel.display()
+            );
+        }
+        for (rel, hash) in &installed {
+            let path = inside(root, rel)?;
+            let known = names.contains(&rel.to_string_lossy().replace('\\', "/").to_lowercase());
+            let launcher = rel.as_os_str().eq_ignore_ascii_case("larp-launcher.exe");
+            // Only untouched files of the old release go; anything changed is not ours to delete.
+            if !known && !launcher && path.is_file() && file_sha(&path)? == *hash {
+                preflight_target(&path, false)?;
+                remove.push(rel.clone());
+            }
+        }
+    }
     let running = std::env::current_exe()?.canonicalize()?;
     let is_self = |dst: &Path| cfg!(windows) && dst.canonicalize().is_ok_and(|p| p == running);
     for rel in &paths {
@@ -484,7 +635,10 @@ pub fn apply_staged_update(
     }
     atomic(
         &stage.path().join("plan.json"),
-        &serde_json::to_vec(&paths)?,
+        &serde_json::to_vec(&Plan {
+            files: paths.clone(),
+            remove,
+        })?,
     )?;
     fs::rename(stage.path(), &pending)?;
     if report.awaiting_exit {
@@ -583,6 +737,7 @@ fn install_files(
     root: &Path,
     pending: &Path,
     paths: &[PathBuf],
+    remove: &[PathBuf],
     install: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
     for rel in paths {
@@ -597,12 +752,27 @@ fn install_files(
             fs::set_permissions(staged, dst.metadata()?.permissions())?;
         }
     }
+    for rel in remove {
+        let dst = inside(root, rel)?;
+        if dst.try_exists()? {
+            let old = inside(&pending.join("before"), rel)?;
+            fs::create_dir_all(old.parent().context("backup parent")?)?;
+            fs::copy(&dst, &old)?;
+            fs::OpenOptions::new().write(true).open(&old)?.sync_all()?;
+        }
+    }
     atomic(&pending.join("applying"), b"1")?;
     for rel in paths {
         let src = inside(&pending.join("files"), rel)?;
         let dst = inside(root, rel)?;
         fs::create_dir_all(dst.parent().context("install folder")?)?;
         install(&src, &dst).with_context(|| format!("Replace {}", dst.display()))?;
+    }
+    for rel in remove {
+        let dst = inside(root, rel)?;
+        if dst.try_exists()? {
+            fs::remove_file(&dst).with_context(|| format!("Remove {}", dst.display()))?;
+        }
     }
     atomic(&pending.join("committed"), b"1")
 }
@@ -612,19 +782,30 @@ fn finish_pending(root: &Path) -> Result<()> {
     if !pending.try_exists()? {
         return Ok(());
     }
-    let paths: Vec<PathBuf> = serde_json::from_slice(&read(&pending.join("plan.json"), 4 << 20)?)?;
-    for rel in &paths {
+    let raw = read(&pending.join("plan.json"), 4 << 20)?;
+    // A plan left by the Larp More Better launcher is a plain file list.
+    let plan = match serde_json::from_slice::<Plan>(&raw) {
+        Ok(plan) => plan,
+        Err(_) => Plan {
+            files: serde_json::from_slice(&raw)?,
+            remove: vec![],
+        },
+    };
+    let touched = [plan.files.as_slice(), plan.remove.as_slice()].concat();
+    for rel in &touched {
         validate_target(rel)?;
     }
     if !pending.join("committed").try_exists()? {
         let result = if pending.join("applying").try_exists()? {
             Err(anyhow::anyhow!("Interrupted update"))
         } else {
-            install_files(root, &pending, &paths, |src, dst| fs::rename(src, dst))
+            install_files(root, &pending, &plan.files, &plan.remove, |src, dst| {
+                fs::rename(src, dst)
+            })
         };
         if let Err(err) = result {
             if pending.join("applying").try_exists()? {
-                rollback(root, &pending, &paths)
+                rollback(root, &pending, &touched)
                     .with_context(|| format!("Recovery pending after {err:#}"))?;
             }
             retain_failed(root, &pending)?;
@@ -771,7 +952,7 @@ mod tests {
             }
         }
         atomic(&pending.join("plan.json"), &serde_json::to_vec(&paths)?)?;
-        let fault = install_files(root, &pending, &paths, |src, dst| {
+        let fault = install_files(root, &pending, &paths, &[], |src, dst| {
             if dst.ends_with("larp-launcher.exe") {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }

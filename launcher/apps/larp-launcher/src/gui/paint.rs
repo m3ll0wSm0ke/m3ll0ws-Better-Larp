@@ -336,6 +336,7 @@ impl AppState {
                 Page::Shader => self.shader(&mut p, x + slide, y),
                 Page::Saves => self.saves(&mut p, x + slide, y),
                 Page::Snapshots => self.history(&mut p, x + slide, y),
+                Page::Versions => self.versions_view(&mut p, x + slide, y),
                 Page::Launching => self.launching_view(&mut p, x, y),
                 Page::Crash => self.crash_view(&mut p, x + slide, y),
                 Page::Setup(_) => {}
@@ -402,7 +403,7 @@ impl AppState {
         );
         let badge = Rect::new(x + 47., y + 25., 46., 30.);
         p.gradient(badge, GRAD, 45., 8.);
-        p.text_center("LMB", badge.x + badge.w * 0.5, y + 47., ty(14.), DARK);
+        p.text_center("MBL", badge.x + badge.w * 0.5, y + 47., ty(14.), DARK);
         label(p, "LAUNCHER", badge.right() + 11., y + 48., 22., WHITE);
         if matches!(self.page, Page::Launching | Page::Crash) {
             return;
@@ -487,7 +488,7 @@ impl AppState {
     }
     fn home(&mut self, p: &mut Painter, x: f32, y: f32) {
         if !self.logo_art {
-            label(p, "Larp More Better", x + 48., y + 210., 46., WHITE);
+            label(p, core::brand::BUILD, x + 48., y + 210., 46., WHITE);
             label(p, "Launcher", x + 48., y + 274., 57., PINK);
         }
         self.button(p, PLAY, Rect::new(x + 48., y + 318., 304., 72.), "PLAY", false);
@@ -538,6 +539,9 @@ impl AppState {
             (GAME, game.to_string(), false),
             (STEAM, steam.to_string(), false),
         ];
+        if !self.version.is_empty() {
+            chips.push((VERSIONS, format!("Version {}", self.version), false));
+        }
         if let Some(clean) = self.cleanup.label(true) {
             let armed = self.cleanup.armed();
             chips.push((if armed { CONFIRM_CLEAN } else { CLEAN }, clean, armed));
@@ -642,7 +646,7 @@ impl AppState {
     }
     fn setup(&mut self, p: &mut Painter, x: f32, y: f32, n: u8) {
         let left = x + 96.;
-        label(p, "LARP MORE BETTER · SETUP", left, y + 113., 17., PINK);
+        label(p, "M3LL0W'S BETTER LARP · SETUP", left, y + 113., 17., PINK);
         for i in 0..3 {
             p.rect(
                 Rect::new(left + i as f32 * 83., y + 145., 73., 5.),
@@ -1160,6 +1164,13 @@ impl AppState {
     }
     fn tools(&mut self, p: &mut Painter, x: f32, y: f32) {
         label(p, "Tools", x + 48., y + 140., 30., WHITE);
+        self.button(
+            p,
+            VERSIONS,
+            Rect::new(x + 932., y + 104., 300., 46.),
+            "Update or roll back",
+            self.update.is_some(),
+        );
         let cache = self.cache_dir().display().to_string();
         let overrides = self.cfg.overrides.len();
         let steam = if self.installed {
@@ -1431,6 +1442,68 @@ impl AppState {
                 false,
             );
         }
+    }
+    fn versions_view(&mut self, p: &mut Painter, x: f32, y: f32) {
+        self.back(p, x, y, "Versions");
+        self.button(p, VERSION_CHECK, Rect::new(x + 858., y + 100., 170., 42.), "Check again", false);
+        self.button(p, VERSION_PAGE, Rect::new(x + 1040., y + 100., 192., 42.), "Release page", false);
+        let note = if self.releases_status.is_empty() {
+            "Saves, settings and your own mods stay as they are"
+        } else {
+            self.releases_status
+        };
+        let note = fit(p, note, 480., 15.);
+        label(p, &note, x + 330., y + 129., 15., SUB);
+        let current = self.versions.iter().position(|e| e.current);
+        let rows: Vec<_> = self
+            .versions
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(PAGE_SIZE)
+            .map(|(i, e)| (i, e.clone()))
+            .collect();
+        for (n, (i, entry)) in rows.iter().enumerate() {
+            let r = Rect::new(x + 48., y + 168. + n as f32 * 70., 1184., 60.);
+            boxy(p, r, PANEL.with_alpha(235));
+            label(p, &entry.version, r.x + 18., r.y + 26., 17., if entry.current { CYAN } else { WHITE });
+            let place = match (entry.current, entry.stored.is_some(), entry.online.is_some()) {
+                (true, ..) => "Installed now",
+                (_, true, _) => "Kept on this PC · works offline",
+                (_, _, true) if entry.installable() => "Download",
+                _ => "No verified package",
+            };
+            let news = entry
+                .online
+                .as_ref()
+                .and_then(|r| r.notes.lines().map(|l| l.trim_start_matches(['#', '-', '*', ' ']).trim()).find(|l| !l.is_empty()))
+                .map(|l| format!(" · {l}"))
+                .unwrap_or_default();
+            let t = fit(p, &format!("{place}{news}"), 940., 14.);
+            label(p, &t, r.x + 18., r.y + 48., 14., SUB);
+            if entry.installable() {
+                let armed = self.armed_version.as_ref() == Some(&entry.version);
+                let text = match (armed, current.is_some_and(|c| *i < c)) {
+                    (true, _) => "Press to confirm",
+                    (_, true) => "Update",
+                    (_, false) => "Roll back",
+                };
+                self.button(
+                    p,
+                    VERSION + n as u32,
+                    Rect::new(r.right() - 190., r.y + 10., 180., 40.),
+                    text,
+                    armed,
+                );
+            }
+        }
+        if self.offset > 0 {
+            self.button(p, PREV, Rect::new(x + 48., y + 668., 160., 44.), "Newer", false);
+        }
+        if self.offset + PAGE_SIZE < self.versions.len() {
+            self.button(p, MORE, Rect::new(x + 1072., y + 668., 160., 44.), "Older", false);
+        }
+        p.text_center(core::brand::CREDIT, x + 640., y + 695., ty(14.), SUB);
     }
     fn launching_view(&mut self, p: &mut Painter, x: f32, y: f32) {
         let r = Rect::new(x + 290., y + 210., 700., 340.);

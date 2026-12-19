@@ -155,7 +155,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "02_home")?;
     ensure!(a.input(Input::Key(13))? == Action::Play);
     click(&mut a, PRESET + 4)?;
-    ensure!(store::load_lmb(root)?.graphics.frame_generation == "2x");
+    ensure!(store::load_lmb(root)?.graphics.frame_generation == "off");
     draw(&mut a, "")?;
     click(&mut a, PRESET + 3)?;
     ensure!(store::load_lmb(root)?.meta.profile == "ps5-pro");
@@ -201,6 +201,31 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, NAV + 4)?;
     a.until = 0.;
     draw(&mut a, "07_tools")?;
+    click(&mut a, VERSIONS)?;
+    ensure!(a.page == Page::Versions && a.versions.iter().any(|e| e.current));
+    let demo = |v: &str, notes: &str| updater::ReleaseInfo {
+        tag: format!("v{v}"),
+        version: v.into(),
+        notes: notes.into(),
+        asset_name: None,
+        asset_url: Some("https://example.invalid/build.zip".into()),
+        asset_sha256: Some("0".repeat(64)),
+    };
+    a.version = "0.7.0-better.2".into();
+    a.releases = vec![
+        demo("0.7.0-better.3", "Example notes of a newer release"),
+        demo("0.7.0-better.2", "Example notes of the installed release"),
+        demo("0.7.0-better.1", "Example notes of an older release"),
+    ];
+    a.list_versions();
+    draw(&mut a, "")?;
+    click(&mut a, VERSION + 2)?;
+    ensure!(a.task.is_none() && a.armed_version.as_deref() == Some("0.7.0-better.1"));
+    draw(&mut a, "11_versions")?;
+    a.version = legacy::V06.to_string();
+    click(&mut a, BACK)?;
+    ensure!(a.page == Page::Tools && a.armed_version.is_none());
+    draw(&mut a, "")?;
     click(&mut a, STEAM)?;
     wait(&mut a)?;
     ensure!(a.installed, "VDF verification");
@@ -374,7 +399,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 11);
+    ensure!(fs::read_dir(&out)?.count() == 12);
     Ok(())
 }
 #[test]

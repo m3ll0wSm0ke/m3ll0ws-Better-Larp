@@ -173,6 +173,8 @@ fn five_tabs_with_tools_highlight_on_every_sub_view() -> Result<()> {
         (BACK, Page::Tools),
         (HISTORY, Page::Snapshots),
         (BACK, Page::Tools),
+        (VERSIONS, Page::Versions),
+        (BACK, Page::Tools),
         (OVERLAY_PAGE, Page::Overlay),
     ] {
         click(&mut a, id)?;
@@ -836,7 +838,7 @@ fn recomplauncher_suppresses_the_startup_update_check() -> Result<()> {
         let job = a.update_job.take().context("update check did not start")?;
         assert!(job.join().unwrap().is_err());
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
@@ -947,9 +949,11 @@ fn presets_match_their_cards() -> Result<()> {
     assert_eq!(saved(&a)?.display.frame_rate, 30);
     assert_eq!(a.selected(), Some(0));
     assert!(!a.customized());
-    a.preset(4)?;
-    assert_eq!(saved(&a)?.graphics.frame_generation, "2x");
-    a.edit("Frame generation", |c| c.graphics.frame_generation = "off".into())?;
+    for i in 0..PRESETS.len() {
+        a.preset(i)?;
+        assert_eq!(saved(&a)?.graphics.frame_generation, "off");
+    }
+    a.edit("Frame generation", |c| c.graphics.frame_generation = "2x".into())?;
     assert!(a.customized() && a.subtitle().contains("custom changes"));
     a.hw.dedicated_mib = Some(6 * 1024);
     let low = a.recommended();

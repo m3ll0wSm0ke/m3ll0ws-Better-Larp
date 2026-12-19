@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use larp_launcher::{
     self as core, discover, frontier, launch, migrate, nv_heap, preflight, report, saves,
-    steam_shortcut as steam, store, updater,
+    steam_shortcut as steam, store, updater, versions,
 };
 use larp_settings::{legacy, lmb_config::LmbConfig};
 use larp_ui::{
@@ -38,10 +38,10 @@ use rows::{Kind, ROWS, Section};
 
 pub(crate) const PRESETS: [(&str, &str, &str); 5] = [
     ("low-end", "Low-End PC", "30 fps cap"),
-    ("series-s", "Series S", "Balanced · 2× frame gen"),
-    ("series-x", "Series X", "Quality · 2× frame gen"),
-    ("ps5-pro", "PS5 Pro", "Balanced RR · 2× frame gen"),
-    ("high-end", "High-End PC", "RR + 2× frame gen"),
+    ("series-s", "Series S", "Balanced · frame gen off"),
+    ("series-x", "Series X", "Quality · frame gen off"),
+    ("ps5-pro", "PS5 Pro", "Balanced RR · frame gen off"),
+    ("high-end", "High-End PC", "RR · frame gen off"),
 ];
 const TABS: [&str; 5] = [
     "Home",
@@ -106,6 +106,10 @@ const LAUNCH_DISMISS: u32 = 79;
 const REPORT_REVEAL: u32 = 80;
 const UPDATE_DISMISS: u32 = 81;
 const OLD_CACHE: u32 = 82;
+const VERSIONS: u32 = 83;
+const VERSION_CHECK: u32 = 84;
+const VERSION_PAGE: u32 = 85;
+const VERSION: u32 = 1000;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
 const RESTORE: u32 = 500;
@@ -122,7 +126,7 @@ const HDR_DETAIL: [&str; 5] = [
     "hdr_paper_white",
     "hdr_brightness",
 ];
-const RELEASES: &str = "https://github.com/larp-more-better/larp-more-better/releases";
+use core::brand::RELEASES;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Page {
@@ -135,6 +139,7 @@ pub(crate) enum Page {
     Shader,
     Saves,
     Snapshots,
+    Versions,
     Overlay,
     Launching,
     Crash,
@@ -146,7 +151,12 @@ impl Page {
             Page::Graphics => Some(1),
             Page::Display => Some(2),
             Page::Controls => Some(3),
-            Page::Tools | Page::Shader | Page::Saves | Page::Snapshots | Page::Overlay => Some(4),
+            Page::Tools
+            | Page::Shader
+            | Page::Saves
+            | Page::Snapshots
+            | Page::Versions
+            | Page::Overlay => Some(4),
             _ => None,
         }
     }
@@ -265,6 +275,11 @@ pub struct AppState {
     health_job: Option<std::thread::JoinHandle<Result<preflight::HealthReport>>>,
     update: Option<updater::ReleaseInfo>,
     update_job: Option<std::thread::JoinHandle<Result<updater::UpdateStatus>>>,
+    versions: Vec<versions::Entry>,
+    releases: Vec<updater::ReleaseInfo>,
+    releases_job: Option<std::thread::JoinHandle<Result<Vec<updater::ReleaseInfo>>>>,
+    releases_status: &'static str,
+    armed_version: Option<String>,
     http: Http,
     page: Page,
     focus: u32,
@@ -462,6 +477,11 @@ impl AppState {
             health_job: None,
             update: None,
             update_job: None,
+            versions: vec![],
+            releases: vec![],
+            releases_job: None,
+            releases_status: "",
+            armed_version: None,
             http,
             page: Page::Home,
             focus: PLAY,
@@ -685,13 +705,57 @@ impl AppState {
         if let Ok(job) = std::thread::Builder::new().spawn(move || {
             updater::check_for_updates(
                 &version,
-                updater::DEFAULT_RELEASE_API,
-                Some(updater::DEFAULT_FALLBACK_RELEASE_API),
+                core::brand::LATEST_API,
+                None,
                 &*http,
             )
         }) {
             self.update_job = Some(job);
         }
+    }
+
+    fn list_versions(&mut self) {
+        self.versions = versions::merge(
+            &self.version,
+            versions::stored(&self.root),
+            self.releases.clone(),
+        );
+    }
+
+    fn fetch_releases(&mut self) {
+        if self.smoke || self.releases_job.is_some() {
+            return;
+        }
+        let http = self.http.clone();
+        if let Ok(job) = std::thread::Builder::new().spawn(move || {
+            updater::parse_release_list(&http.get_bytes(core::brand::LIST_API, 8 << 20)?)
+        }) {
+            self.releases_job = Some(job);
+            self.releases_status = "Looking for releases…";
+        }
+    }
+
+    /// First press arms the button, the second one switches.
+    fn switch_version(&mut self, entry: versions::Entry) -> Result<()> {
+        ensure!(self.writable(), "Read only");
+        ensure!(entry.installable(), "This version cannot be installed");
+        if self.armed_version.as_ref() != Some(&entry.version) {
+            self.armed_version = Some(entry.version);
+            return Ok(());
+        }
+        self.armed_version = None;
+        let root = self.root.clone();
+        let http = self.http.clone();
+        let label = if entry.stored.is_some() {
+            "Switching version"
+        } else {
+            "Downloading (MB)"
+        };
+        self.start(label, move |progress| {
+            Ok(Job::Updated(versions::install(
+                &root, &entry, &*http, &progress,
+            )?))
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -1056,6 +1120,7 @@ impl AppState {
         self.typing = None;
         self.save_error = None;
         self.close_steam = false;
+        self.armed_version = None;
         self.hover = None;
         self.offset = 0;
         self.scroll = 0.;
@@ -1072,7 +1137,7 @@ impl AppState {
             Page::Saves => SAVE_BACKUP,
             Page::Launching => CANCEL,
             Page::Crash => CRASH,
-            Page::Snapshots => BACK,
+            Page::Snapshots | Page::Versions => BACK,
         };
         self.springs.remove(&900);
         self.until = 0.;
@@ -1137,6 +1202,24 @@ impl AppState {
                 Err(_) => self.log("Update check stopped"),
             }
         }
+        if self.releases_job.as_ref().is_some_and(|j| j.is_finished()) {
+            match self.releases_job.take().unwrap().join() {
+                Ok(Ok(list)) => {
+                    self.releases_status = if list.is_empty() {
+                        "No releases published yet"
+                    } else {
+                        ""
+                    };
+                    self.releases = list;
+                }
+                Ok(Err(e)) => {
+                    self.log(&format!("Release list failed: {e:#}"));
+                    self.releases_status = "Could not reach the release page · kept versions still work";
+                }
+                Err(_) => self.releases_status = "Could not read the release list",
+            }
+            self.list_versions();
+        }
     }
     pub fn poll(&mut self) -> Result<Action> {
         self.cleanup.poll();
@@ -1190,6 +1273,7 @@ impl AppState {
                     return Ok(Action::Quit);
                 }
                 self.update = None;
+                self.list_versions();
                 self.toast(
                     format!(
                         "Updated {} files · saves and lmb.toml kept · Restart the launcher",
@@ -1526,7 +1610,7 @@ impl AppState {
             BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => return Ok(Action::Quit),
             BACK => self.goto(match self.page {
                 Setup(n) if n > 1 => Setup(n - 1),
-                Shader | Saves | Snapshots | Overlay => Tools,
+                Shader | Saves | Snapshots | Versions | Overlay => Tools,
                 _ => Home,
             }),
             PLAY | DONE => {
@@ -1624,16 +1708,12 @@ impl AppState {
             UPDATE_APPLY => {
                 ensure!(self.writable(), "Read only");
                 let info = self.update.clone().context("No update available")?;
-                let url = info.asset_url.clone().context("No update package")?;
-                let http = self.http.clone();
-                self.start("Downloading update", move |_| {
-                    let bytes = http.get_bytes(&url, 1 << 30)?;
-                    Ok(Job::Updated(updater::apply_staged_update(
-                        &root,
-                        &bytes,
-                        info.asset_sha256.as_deref(),
-                    )?))
-                })?;
+                let entry = versions::merge("", vec![], vec![info])
+                    .pop()
+                    .context("No update package")?;
+                // The banner button names the version, so it needs no second press.
+                self.armed_version = Some(entry.version.clone());
+                self.switch_version(entry)?;
             }
             GUARD..CRASH => {
                 let (g, f) = (((id - GUARD) / 4) as usize, ((id - GUARD) % 4) as usize);
@@ -1664,6 +1744,21 @@ impl AppState {
             HISTORY => {
                 self.snapshots = store::list_snapshots(&root)?;
                 self.goto(Snapshots)
+            }
+            VERSIONS => {
+                self.list_versions();
+                self.goto(Versions);
+                self.fetch_releases();
+            }
+            VERSION_CHECK => self.fetch_releases(),
+            VERSION_PAGE => return Ok(Action::Draft(RELEASES.into())),
+            VERSION.. => {
+                let entry = self
+                    .versions
+                    .get(self.offset + (id - VERSION) as usize)
+                    .context("Version not found")?
+                    .clone();
+                self.switch_version(entry)?;
             }
             OVERLAY_PAGE => self.goto(Overlay),
             CACHE_PICK if self.writable() => return Ok(Action::PickCache),
@@ -1909,8 +2004,13 @@ impl AppState {
     pub(crate) fn wheel(&mut self, notches: f32) {
         if self.page.list() {
             self.scroll = (self.scroll - notches * 132.).clamp(0., self.scroll_max);
-        } else if self.page == Page::Snapshots {
-            if notches < 0. && self.offset + PAGE_SIZE < self.snapshots.len() {
+        } else if matches!(self.page, Page::Snapshots | Page::Versions) {
+            let len = if self.page == Page::Versions {
+                self.versions.len()
+            } else {
+                self.snapshots.len()
+            };
+            if notches < 0. && self.offset + PAGE_SIZE < len {
                 self.offset += PAGE_SIZE;
             } else if notches > 0. {
                 self.offset = self.offset.saturating_sub(PAGE_SIZE);
