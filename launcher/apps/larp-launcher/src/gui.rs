@@ -1407,7 +1407,20 @@ impl AppState {
         if now >= l.next_read {
             l.next_read = now + Duration::from_millis(125);
             if let Some(p) = launch::read_prewarm_progress(&root) {
-                let ready = p.phase == "window_ready";
+                let mut ready = p.phase == "window_ready";
+                if l.progress.as_ref() != Some(&p) {
+                    l.progress_changed = now;
+                }
+                // Fallback for an engine that never writes `window_ready`: the last step is finished,
+                // nothing has changed for a few seconds and the game owns a visible window.
+                if !ready
+                    && p.total > 0
+                    && p.done >= p.total
+                    && now.duration_since(l.progress_changed) >= Duration::from_secs(4)
+                    && launch::process_has_visible_window(p.pid)
+                {
+                    ready = true;
+                }
                 l.progress = Some(p);
                 if ready && !l.hidden {
                     l.hidden = true;
