@@ -226,18 +226,38 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// The generator [`ask_generator`] named; DLSS, named or by default, gives way
+/// to FSR where only FSR can generate (RTX 20 and 30, AMD, Intel), unless
+/// Streamline presents (an unlocker let DLSS through).
 fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
-        1 => Generator::Dlss,
+    chosen_from(
+        ASKED_GENERATOR.load(Relaxed),
+        can(Generator::Dlss) || crate::slfg::live(),
+        can(Generator::Fsr),
+    )
+}
+
+fn chosen_from(asked: u32, dlss: bool, fsr: bool) -> Generator {
+    match asked {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
         5 if !framewarp::wanted() => Generator::Skodar,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
+        _ if !dlss && fsr => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_gives_way_to_fsr_only_where_the_card_cannot_run_it() {
+    for asked in [0, 1] {
+        assert_eq!(chosen_from(asked, false, true), Generator::Fsr, "RTX 30, asked {asked}");
+        assert_eq!(chosen_from(asked, true, true), Generator::Dlss, "RTX 40, asked {asked}");
+        assert_eq!(chosen_from(asked, false, false), Generator::Dlss, "nothing there, asked {asked}");
+    }
+    assert_eq!(chosen_from(2, true, true), Generator::Fsr);
+    assert_eq!(chosen_from(3, false, true), Generator::Mvfg);
 }
 
 /// DLSS-G can switch on live only when the swap chain has the configured backend.
@@ -414,7 +434,9 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
-    if let Some(said) = crate::slfg::status() {
+    if chosen() == Generator::Dlss
+        && let Some(said) = crate::slfg::status()
+    {
         return said;
     }
     let (generator, most) = match offered() {

@@ -889,7 +889,7 @@ mod presets {
 
     use super::super::super::State;
     use super::super::super::lmb_config::{GRAPHICS_PRESETS, LmbDocument, apply_graphics_preset, graphics_preset_choice, read_game_settings, update_atomic};
-    use super::super::{PRESET_SETTINGS, Preset, apply, apply_preset, boot_from, fixed, leave_preset, persist, shown, shown_preset, timing};
+    use super::super::{PRESET_SETTINGS, Preset, apply, apply_preset, boot_from, fixed, persist, shown, shown_preset, timing};
     use super::{fresh, reloaded, scratch, write_lmb};
     use crate::native_settings::catalog::{NativeRowId, NativeValue};
     use crate::native_settings::rows::Backend;
@@ -965,7 +965,6 @@ mod presets {
             let takes = apply(&mut self.state, id, choice)?;
             persist(&mut self.state, id, choice)?;
             update_atomic(&self.lmb, |doc| write_lmb(doc, id, usize::from(choice))).map_err(|_| HostError::Io)?;
-            leave_preset(&mut self.state, &self.lmb, id);
             Ok(takes)
         }
 
@@ -1099,21 +1098,19 @@ mod presets {
     }
 
     #[test]
-    fn a_hand_edit_of_upscaling_quality_makes_the_preset_custom_and_vignette_keeps_it() {
+    fn a_hand_edit_keeps_the_preset_name() {
         let series_x = after(CUSTOM_LMB, &[SERIES_X]);
         let mut backend = Launched::with("preset-flip", &series_x);
         let mut screen = Screen::graphics(&backend);
         let quality = NativeRowId::Setting(SettingId::UpscaleQuality);
         let (result, notified) = screen.edit(quality, NativeValue::Index(0), &mut backend);
         assert!(result.is_ok());
-        assert_eq!(notified, [(PRESET_ROW, DISPLAY_LEAF), (PRESET_ROW, VALUE_LEAF), (PRESET_ROW, NAME_LEAF),
-            (quality, DISPLAY_LEAF), (quality, NAME_LEAF)]);
-        assert_eq!((backend.preset(), screen.preset()), (Some(0), 0));
+        assert!(notified.iter().all(|(row, _)| *row != PRESET_ROW), "{notified:?}");
+        assert_eq!((backend.preset(), screen.preset()), (Some(SERIES_X), u32::from(SERIES_X)));
         let mut expected = LmbDocument::parse(&series_x);
         write_lmb(&mut expected, SettingId::UpscaleQuality, 0);
-        assert!(apply_graphics_preset(&mut expected, "custom"));
         assert_eq!(backend.saved(), expected.serialize());
-        assert_screen_matches(&mut screen, &backend);
+        assert_eq!(shown(&backend.state, SettingId::UpscaleQuality), Some(0));
         drop(screen);
 
         let mut backend = Launched::with("preset-keep", &series_x);
@@ -1131,7 +1128,7 @@ mod presets {
     }
 
     #[test]
-    fn preset_settings_and_manual_rr_quality_edits_make_a_named_preset_custom() {
+    fn every_edit_of_a_preset_setting_keeps_the_saved_preset_name() {
         let series_x = after(CUSTOM_LMB, &[SERIES_X]);
         let edits = [
             (SettingId::Upscaler, 1),
@@ -1149,14 +1146,10 @@ mod presets {
             let mut backend = Launched::with("preset-owned", &series_x);
             assert_ne!(shown(&backend.state, id), Some(choice), "{id:?}");
             assert!(backend.commit(id, choice).is_ok(), "{id:?}");
-            assert_eq!(backend.preset(), Some(0), "{id:?}");
-            assert_eq!(graphics_preset_choice(&LmbDocument::parse(&backend.saved())), 0, "{id:?}");
+            assert_eq!(backend.preset(), Some(SERIES_X), "{id:?}");
+            assert_eq!(graphics_preset_choice(&LmbDocument::parse(&backend.saved())), SERIES_X, "{id:?}");
         }
         let mut backend = Launched::with("preset-kept", &series_x);
-        for id in SettingId::ALL.into_iter().filter(|id| !PRESET_SETTINGS.contains(id) && *id != SettingId::RrMode) {
-            leave_preset(&mut backend.state, &backend.lmb, id);
-            assert_eq!((backend.preset(), backend.saved()), (Some(SERIES_X), series_x.clone()), "{id:?}");
-        }
         for (id, choice) in [(SettingId::HeatHaze, 0), (SettingId::MotionBlur, 2), (SettingId::TextureDetail, 1)] {
             assert_ne!(shown(&backend.state, id), Some(choice), "{id:?}");
             assert!(backend.commit(id, choice).is_ok(), "{id:?}");
@@ -1239,7 +1232,6 @@ mod presets {
         let lmb = dir.join("lmb.toml");
         assert_eq!(shown_preset(&state), None);
         assert_eq!(apply_preset(&mut state, &lmb, HIGH_END), Err(HostError::Unavailable));
-        leave_preset(&mut state, &lmb, SettingId::Reflex);
         assert!(!lmb.exists());
     }
 }

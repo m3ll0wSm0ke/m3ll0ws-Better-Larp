@@ -778,20 +778,6 @@ fn apply_preset(s: &mut State, lmb: &std::path::Path, choice: u8) -> Result<Take
     Ok(if preset_waits_for_restart(s, &doc) { Takes::Start } else { Takes::Now })
 }
 
-#[cfg(test)]
-fn leave_preset(s: &mut State, lmb: &std::path::Path, id: SettingId) {
-    if !(PRESET_SETTINGS.contains(&id) || id == SettingId::RrMode) || s.menu.preset.as_ref().is_none_or(|preset| preset.choice == 0) {
-        return;
-    }
-    let renamed = lmb_config::update_atomic(lmb, |doc| {
-        lmb_config::apply_graphics_preset(doc, lmb_config::GRAPHICS_PRESETS[0]);
-    });
-    match renamed {
-        Ok(()) => s.menu.preset.iter_mut().for_each(|preset| preset.choice = 0),
-        Err(error) => tracing::warn!(?id, %error, "settings: graphics preset not marked custom"),
-    }
-}
-
 fn shown_preset(s: &State) -> Option<u8> {
     s.menu.preset.as_ref().map(|preset| preset.choice)
 }
@@ -801,7 +787,7 @@ enum PendingLmbEdit {
     GameSettings(Vec<(&'static str, &'static str)>),
 }
 
-fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>, mark_custom: bool) {
+fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>) {
     match edit {
         Some(PendingLmbEdit::MenuValue { key, value }) => {
             lmb_config::set_menu_value(doc, key, value);
@@ -813,14 +799,6 @@ fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>, m
         }
         None => {}
     }
-    if mark_custom {
-        lmb_config::apply_graphics_preset(doc, lmb_config::GRAPHICS_PRESETS[0]);
-    }
-}
-
-fn should_leave_preset(s: &State, id: SettingId) -> bool {
-    (PRESET_SETTINGS.contains(&id) || id == SettingId::RrMode)
-        && s.menu.preset.as_ref().is_some_and(|preset| preset.choice != 0)
 }
 
 fn stage_lmb_persist(s: &mut State, id: SettingId, v: u8) -> Result<Option<PendingLmbEdit>, HostError> {
@@ -887,22 +865,15 @@ pub(crate) fn commit_native_setting(id: SettingId, value: u8) -> Result<Takes, H
         }
         let when = apply(s, id, value)?;
         if lmb.is_some() {
-            let edit = stage_lmb_persist(s, id, value)?;
-            let leave = should_leave_preset(s, id);
-            if leave {
-                s.menu.preset.iter_mut().for_each(|preset| preset.choice = 0);
-            }
-            (when, Some((edit, leave)))
+            (when, stage_lmb_persist(s, id, value)?)
         } else {
             persist(s, id, value)?;
             (when, None)
         }
     };
-    if let (Some(lmb), Some((edit, leave))) = (lmb, pending) {
-        if edit.is_some() || leave {
-            lmb_config::update_async(&lmb, |doc| apply_pending_lmb_edit(doc, edit, leave))
-                .map_err(|_| HostError::Io)?;
-        }
+    // The preset keeps its name after an edit, so the launcher still shows which one is in use.
+    if let (Some(lmb), Some(edit)) = (lmb, pending) {
+        lmb_config::update_async(&lmb, |doc| apply_pending_lmb_edit(doc, Some(edit))).map_err(|_| HostError::Io)?;
     }
     Ok(when)
 }
@@ -959,22 +930,13 @@ impl OverlayHost for OverlaySettings {
             let staged = {
                 let mut guard = state();
                 let s = guard.as_mut().ok_or(HostError::Unavailable)?;
-                match stage_lmb_persist(s, id, value) {
-                    Ok(edit) => {
-                        let leave = should_leave_preset(s, id);
-                        if leave {
-                            s.menu.preset.iter_mut().for_each(|preset| preset.choice = 0);
-                        }
-                        Ok((edit, leave))
-                    }
-                    Err(e) => Err(e),
-                }
+                stage_lmb_persist(s, id, value)
             };
             return match staged {
-                Ok((edit, leave)) => {
-                    if edit.is_some() || leave {
+                Ok(edit) => {
+                    if edit.is_some() {
                         if let Err(e) = lmb_config::update_async(&lmb, |doc| {
-                            apply_pending_lmb_edit(doc, edit, leave);
+                            apply_pending_lmb_edit(doc, edit);
                         }) {
                             tracing::warn!(?id, value, %e, "in-game overlay: setting not saved");
                             return Err(HostError::Io);
