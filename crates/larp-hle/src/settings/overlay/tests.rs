@@ -1002,9 +1002,15 @@ mod presets {
         }
     }
 
+    /// `CUSTOM_LMB` with frame generation on, so a preset visibly turns it off.
+    fn with_frame_generation() -> String {
+        CUSTOM_LMB.replace("frame_generation = \"off\"", "frame_generation = \"2x\"")
+    }
+
     #[test]
     fn high_end_on_the_native_screen_saves_the_launcher_preset_and_moves_every_row_it_owns() {
-        let mut backend = Launched::with("preset-high-end", CUSTOM_LMB);
+        let start = with_frame_generation();
+        let mut backend = Launched::with("preset-high-end", &start);
         let mut screen = Screen::graphics(&backend);
         assert_eq!(screen.preset(), 0);
         assert_screen_matches(&mut screen, &backend);
@@ -1012,7 +1018,7 @@ mod presets {
 
         let (result, notified) = screen.edit(PRESET_ROW, NativeValue::Index(u32::from(HIGH_END)), &mut backend);
         assert_eq!(result, Ok(Takes::Start));
-        assert_eq!(backend.saved(), after(CUSTOM_LMB, &[HIGH_END]));
+        assert_eq!(backend.saved(), after(&start, &[HIGH_END]));
         assert_eq!((screen.preset(), backend.preset()), (u32::from(HIGH_END), Some(HIGH_END)));
         assert!(screen.asks_for_restart(PRESET_ROW));
         assert_screen_matches(&mut screen, &backend);
@@ -1023,7 +1029,7 @@ mod presets {
             [
                 Some(value::UPSCALER_DLSS_RR),
                 Some(1),
-                Some(value::FG_2X),
+                Some(value::FG_OFF),
                 Some(2),
                 Some(value::ON),
                 Some(0),
@@ -1164,7 +1170,8 @@ mod presets {
 
     #[test]
     fn a_setting_the_environment_fixes_is_saved_but_left_running_as_it_is() {
-        let mut backend = Launched::with("preset-env", CUSTOM_LMB);
+        let start = with_frame_generation();
+        let mut backend = Launched::with("preset-env", &start);
         backend.state.menu.lock_policy.launch = true;
         backend.env_fixes("upscaler", "fsr");
         backend.env_fixes("reflex", "off");
@@ -1173,9 +1180,9 @@ mod presets {
         assert!(fixed_rows.into_iter().all(|id| fixed(&backend.state, id)));
 
         assert!(backend.commit_preset(HIGH_END).is_ok());
-        assert_eq!(backend.saved(), after(CUSTOM_LMB, &[HIGH_END]));
+        assert_eq!(backend.saved(), after(&start, &[HIGH_END]));
         assert_eq!(fixed_rows.map(|id| shown(&backend.state, id)), before);
-        assert_eq!(shown(&backend.state, SettingId::FrameGen), Some(value::FG_2X));
+        assert_eq!(shown(&backend.state, SettingId::FrameGen), Some(value::FG_OFF));
         assert_eq!(shown(&backend.state, SettingId::UpscaleQuality), Some(1));
         let relaunched = backend.relaunched();
         let next_start: Vec<_> = relaunched.opts.iter().map(|opt| (opt.def.key, opt.wanted)).collect();

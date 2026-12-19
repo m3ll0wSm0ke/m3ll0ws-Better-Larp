@@ -66,11 +66,14 @@ fn load_artwork(
     let dirs = core::art::search_dirs(root, game.and_then(|g| g.parent()), Some(state_art));
     core::art::load_custom_image(&dirs, stem)
 }
-fn shade(img: &mut image::RgbaImage, s: f32, x: f32, y: f32, left: f32, floor: f32) {
+/// Darkens the picture on the left, behind the title, and at the bottom, behind the presets.
+/// `art` is a real picture: it stays visible down to the window's edge.
+fn shade(img: &mut image::RgbaImage, s: f32, x: f32, y: f32, left: f32, floor: f32, art: bool) {
+    let (from, over, rest) = if art { (430., 170., 0.3) } else { (310., 237., 0.) };
     for (u, v, p) in img.enumerate_pixels_mut() {
         let a = ((u as f32 / s - x - left) / 530.).clamp(0., 1.);
-        let b = ((v as f32 / s - y - 310.) / 237.).clamp(0., 1.);
-        let f = (floor + (1. - floor) * a) * (1. - b * b * (3. - 2. * b));
+        let b = ((v as f32 / s - y - from) / over).clamp(0., 1.);
+        let f = (floor + (1. - floor) * a) * (1. - (1. - rest) * b * b * (3. - 2. * b));
         for (c, k) in p.0[..3].iter_mut().zip([16., 14., 32.]) {
             *c = (k + (*c as f32 - k) * f) as u8
         }
@@ -124,18 +127,22 @@ impl AppState {
         self.logo_art = logo.is_some();
         let mut img = if let Some(hero) = hero {
             let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba([16, 14, 32, 255]));
-            let height = (w as f32 * 9. / 16.).round() as u32;
-            let resized = hero.resize_exact(w, height.max(1), filter);
-            imageops::overlay(&mut out, &resized, 0, 0);
+            // Fill the window and keep the proportions; what does not fit is cut evenly at the sides.
+            let fill = (w as f32 / hero.width() as f32).max(h as f32 / hero.height() as f32);
+            let width = (hero.width() as f32 * fill).round().max(1.) as u32;
+            let height = (hero.height() as f32 * fill).round().max(1.) as u32;
+            let resized = hero.resize_exact(width, height, filter);
+            imageops::overlay(&mut out, &resized, (w as i64 - width as i64) / 2, 0);
             out
         } else {
             let dusk = larp_ui::backdrop::dusk(w, h);
             image::RgbaImage::from_raw(w, h, dusk.rgba).unwrap()
         };
         let mut plain = img.clone();
-        shade(&mut img, s, x, y, 70., 0.22);
+        let art = self.custom_art;
+        shade(&mut img, s, x, y, if art { -260. } else { 70. }, 0.22, art);
         if let Some(logo) = logo {
-            shade(&mut plain, s, x, y, 440., 0.09);
+            shade(&mut plain, s, x, y, if art { 200. } else { 440. }, 0.09, art);
             let mark = logo.resize_exact((356. * s) as u32, (200. * s) as u32, filter);
             imageops::overlay(
                 &mut img,
@@ -316,6 +323,8 @@ impl AppState {
                 Rect::new(0., 0., w as f32 / s, h as f32 / s),
                 BASE.with_alpha(if matches!(self.page, Page::Setup(_)) {
                     155
+                } else if self.custom_art {
+                    200
                 } else {
                     251
                 }),
@@ -486,22 +495,35 @@ impl AppState {
         };
         format!("{name}{custom}")
     }
+    /// Dark backing for loose text on top of a real picture.
+    fn plate(&self, p: &mut Painter, text: &str, x: f32, y: f32, size: f32) {
+        if self.custom_art && !text.is_empty() {
+            let w = p.measure(text, ty(size), false);
+            p.rect(
+                Rect::new(x - 8., y - size - 2., w + 16., size + 11.),
+                BASE.with_alpha(205),
+                8.,
+            );
+        }
+    }
     fn home(&mut self, p: &mut Painter, x: f32, y: f32) {
         if !self.logo_art {
             label(p, core::brand::BUILD, x + 48., y + 210., 46., WHITE);
             label(p, "Launcher", x + 48., y + 274., 57., PINK);
         }
         self.button(p, PLAY, Rect::new(x + 48., y + 318., 304., 72.), "PLAY", false);
-        let sub = fit(p, &self.subtitle(), 560., 17.);
-        label(p, &sub, x + 50., y + 420., 17., SUB);
+        let sub = fit(p, &self.subtitle(), 400., 17.);
+        self.plate(p, &sub, x + 50., y + 420., 17.);
+        label(p, &sub, x + 50., y + 420., 17., if self.custom_art { WHITE } else { SUB });
         if let Some(game) = &self.game {
             let name = game
                 .parent()
                 .and_then(|d| d.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let t = fit(p, &name, 560., 15.);
-            label(p, &t, x + 50., y + 448., 15., SUB.alpha(0.7));
+            let t = fit(p, &name, 400., 15.);
+            self.plate(p, &t, x + 50., y + 450., 15.);
+            label(p, &t, x + 50., y + 450., 15., if self.custom_art { SUB } else { SUB.alpha(0.7) });
         }
         let mut slot = 0.;
         for b in self.banners() {
@@ -520,8 +542,9 @@ impl AppState {
             );
             slot += rows;
         }
-        self.health_panel(p, Rect::new(x + 640., y + 230., 592., 280.));
-        label(p, "Quality preset", x + 48., y + 531., 17., SUB);
+        self.health_panel(p, Rect::new(x + 848., y + 230., 384., 290.));
+        self.plate(p, "Quality preset", x + 50., y + 531., 17.);
+        label(p, "Quality preset", x + 50., y + 531., 17., if self.custom_art { WHITE } else { SUB });
         let enabled = self.writable();
         self.cards(p, x + 48., y + 551., enabled);
         let mut left = x + 48.;
@@ -557,7 +580,7 @@ impl AppState {
         label(p, "System health", r.x + 20., r.y + 34., 19., WHITE);
         let Some(report) = &self.health else {
             let t = if self.smoke {
-                "Health checks run when the launcher opens"
+                "Checks run when the launcher opens"
             } else {
                 "Checking your PC…"
             };
@@ -583,8 +606,15 @@ impl AppState {
         let pr = Rect::new(r.right() - pw - 18., r.y + 14., pw, 28.);
         p.rect(pr, color.alpha(0.2), 14.);
         p.text_center(&pill, pr.x + pw * 0.5, pr.y + 20., ty(14.), color);
-        for (i, c) in checks.iter().take(5).enumerate() {
-            let top = r.y + 58. + i as f32 * 44.;
+        let mut next = r.y + 54.;
+        for c in &checks {
+            let top = next;
+            let issue = c.severity != HealthSeverity::Ok;
+            let height = if issue { 64. } else { 44. };
+            if top + height > r.bottom() {
+                break;
+            }
+            next += height;
             let dot = match c.severity {
                 HealthSeverity::Critical => PINK,
                 HealthSeverity::Warning => AMBER,
@@ -594,19 +624,25 @@ impl AppState {
             let fix = match (c.id.as_str(), c.severity) {
                 (_, HealthSeverity::Ok) => None,
                 ("nvidia.shader_heap", _) => Some((HEAP, "Fix")),
-                ("windows.developer_mode", _) => Some((DEVELOPER, "Open settings")),
+                ("windows.developer_mode", _) => Some((DEVELOPER, "Open")),
                 _ => None,
             };
-            let room = if fix.is_some() { 390. } else { 530. };
+            let room = r.w - if fix.is_some() { 142. } else { 58. };
             let t = fit(p, &c.title, room, 15.);
             label(p, &t, r.x + 40., top + 21., 15., WHITE);
-            let d = fit(p, &c.detail, room, 13.);
-            p.text(&d, r.x + 40., top + 39., ty(13.), SUB, false);
+            if issue {
+                // Two lines, so the narrow panel still says what is wrong.
+                let d = fit(p, &c.detail, room * 1.8, 13.);
+                p.wrap(&d, r.x + 40., top + 39., room, ty(13.), SUB);
+            } else {
+                let d = fit(p, &c.detail, room, 13.);
+                p.text(&d, r.x + 40., top + 39., ty(13.), SUB, false);
+            }
             if let Some((id, text)) = fix {
                 self.button(
                     p,
                     id,
-                    Rect::new(r.right() - 150., top + 4., 132., 34.),
+                    Rect::new(r.right() - 90., top + 4., 72., 34.),
                     text,
                     false,
                 );

@@ -235,7 +235,7 @@ high-end|display|frame_rate|n:0
 high-end|graphics|aniso_16|b:true
 high-end|graphics|card_budget|n:0
 high-end|graphics|dlss_preset|s:default
-high-end|graphics|frame_generation|s:2x
+high-end|graphics|frame_generation|s:off
 high-end|graphics|frame_generator|s:dlss
 high-end|graphics|hair_tile_shadows|b:true
 high-end|graphics|low_memory|s:auto
