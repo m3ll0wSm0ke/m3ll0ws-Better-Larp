@@ -25,6 +25,8 @@ pub(crate) struct Launch {
     pub progress: Option<PrewarmProgress>,
     pub next_read: Instant,
     pub hidden: bool,
+    pub rehides: u8,
+    pub next_rehide: Instant,
     pub canceled: bool,
     pub progress_changed: Instant,
 }
@@ -37,6 +39,8 @@ impl Launch {
             progress: None,
             next_read: Instant::now(),
             hidden: false,
+            rehides: 0,
+            next_rehide: Instant::now(),
             canceled: false,
             progress_changed: Instant::now(),
         }

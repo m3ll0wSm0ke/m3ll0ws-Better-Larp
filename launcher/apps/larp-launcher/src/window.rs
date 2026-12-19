@@ -802,9 +802,14 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
             Action::Draft(url) => {
                 shell_open(hwnd, &HSTRING::from(url), "Could not open your browser")?
             }
-            Action::Hide => unsafe {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            },
+            Action::Hide => {
+                unsafe {
+                    if !IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                }
+                core::launch::show_game_window(a.game_pid());
+            }
             Action::Restore => unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
