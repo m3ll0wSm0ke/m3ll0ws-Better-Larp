@@ -116,8 +116,8 @@ pub fn keep_current(root: &Path) -> Result<Option<Stored>> {
         .chain([(PathBuf::from(SUMS), None)]);
     for (rel, expected) in names {
         let path = inside(root, &rel)?;
-        // Mods belong to the player: a changed or removed one does not make the install damaged.
-        let is_mod = updater::is_mod_path(&rel);
+        // Mods and pictures belong to the player: a changed or removed one does not make the install damaged.
+        let is_mod = updater::is_players_path(&rel);
         if !path.try_exists()? {
             if is_mod {
                 continue;
@@ -337,6 +337,31 @@ mod tests {
         assert_eq!(report.kept_version.as_deref(), Some(ONE));
         assert_eq!(get(root, "bin/mods/a.ini"), "x=mine");
         assert_eq!(get(root, "bin/mods/b.dll"), "missing");
+        let list = merge(TWO, stored(root), vec![]);
+        install(root, &list[1], &Offline, &AtomicUsize::new(0))?;
+        assert_eq!(get(root, "bin/larp.exe"), ONE);
+        assert_eq!(get(root, "bin/mods/a.ini"), "x=mine");
+        assert_eq!(get(root, "bin/mods/b.dll"), "missing");
+        Ok(())
+    }
+
+    #[test]
+    fn pictures_survive_updates_and_rolling_back() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let (hero, logo, icon) = ("artwork/launcher_hero.png", "artwork/logo.png", "artwork/icon.ico");
+        installed(root, ONE, &[])?;
+        fs::create_dir_all(root.join("artwork"))?;
+        fs::write(root.join(hero), "my cover")?;
+        fs::write(root.join(logo), "same logo")?;
+        let zip = package(TWO, &[(hero, "new cover"), (logo, "same logo"), (icon, "new icon")])?;
+        install(root, &online(TWO, &zip), &Serve(zip.clone()), &AtomicUsize::new(0))?;
+        assert_eq!((get(root, hero), get(root, logo)), ("my cover".into(), "same logo".into()));
+        assert_eq!(get(root, icon), "new icon");
+        let list = merge(TWO, stored(root), vec![]);
+        install(root, &list[1], &Offline, &AtomicUsize::new(0))?;
+        assert_eq!(get(root, "bin/larp.exe"), ONE);
+        assert_eq!((get(root, hero), get(root, logo)), ("my cover".into(), "same logo".into()));
         Ok(())
     }
 

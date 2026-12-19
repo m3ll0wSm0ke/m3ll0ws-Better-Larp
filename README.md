@@ -11,7 +11,7 @@ A modified version of [Larp More Better](https://github.com/larp-more-better/lar
 - **Update and roll back in the launcher.** The Versions page lists every release. The last three versions you replace stay on your PC, so going back works offline. Downloads are checked by SHA-256 before anything changes.
 - **Your files stay yours.** Switching versions leaves saves, `lmb.toml`, and mods you added, edited or removed as they are.
 - **Frame generation is off in every preset**, in the launcher and in the F10 menu. The goal is a steady 30 really rendered frames per second on 8 GB cards. You can still turn it on.
-- **New look.** Put your own pictures in an `artwork` folder next to the launcher: `launcher_hero.png` (or `.jpg`) fills the background and `logo.png` is the title.
+- **New look.** The download comes with a background, title and desktop icon in its `artwork` folder. Swap in your own: `launcher_hero.png` (or `.jpg`) fills the background, `logo.png` is the title and `icon.ico` is used for the desktop shortcut. The GTA VI cover art and logo belong to Rockstar Games; they are not part of this source code or its licence.
 
 ## Try the launcher
 
