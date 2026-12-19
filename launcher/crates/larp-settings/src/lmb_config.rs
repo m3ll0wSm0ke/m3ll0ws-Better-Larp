@@ -834,7 +834,7 @@ impl LmbConfig {
                 self.graphics.upscaler = "dlss".into();
                 self.graphics.upscaler_mode = "balanced".into();
                 self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
+                self.graphics.frame_generation = "off".into();
                 self.graphics.reflex = "on".into();
                 self.graphics.low_memory = "auto".into();
                 self.graphics.ui_half = "default".into();
@@ -845,7 +845,7 @@ impl LmbConfig {
                 self.graphics.upscaler = "dlss".into();
                 self.graphics.upscaler_mode = "quality".into();
                 self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
+                self.graphics.frame_generation = "off".into();
                 self.graphics.reflex = "boost".into();
                 self.graphics.low_memory = "auto".into();
                 self.graphics.ui_half = "default".into();
@@ -856,7 +856,7 @@ impl LmbConfig {
                 self.graphics.upscaler = "dlss-rr".into();
                 self.graphics.upscaler_mode = "balanced".into();
                 self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
+                self.graphics.frame_generation = "off".into();
                 self.graphics.reflex = "boost".into();
                 self.graphics.low_memory = "auto".into();
                 self.graphics.ui_half = "default".into();
@@ -872,7 +872,7 @@ impl LmbConfig {
                 self.graphics.upscaler = "dlss-rr".into();
                 self.graphics.upscaler_mode = "balanced".into();
                 self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "2x".into();
+                self.graphics.frame_generation = "off".into();
                 self.graphics.reflex = "boost".into();
                 self.graphics.low_memory = "auto".into();
                 self.graphics.ui_half = "default".into();
@@ -1952,7 +1952,7 @@ my_list = [\"a\", \"b\"]\n";
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("High End PC").unwrap();
         assert_eq!(cfg.meta.profile, "high-end");
-        assert_eq!(cfg.graphics.frame_generation, "2x");
+        assert_eq!(cfg.graphics.frame_generation, "off");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(!cfg.graphics.game.contains_key("alpha_transmission"));
         assert_eq!(cfg.graphics.rr_mode, "default");
@@ -2020,10 +2020,10 @@ my_list = [\"a\", \"b\"]\n";
     fn presets_match_the_shipped_launcher_presets() {
         for (name, shipped) in [
             ("low-end", "series-s 30 dlss perf off on off"),
-            ("series-s", "series-s 0 dlss balanced 2x on default"),
-            ("series-x", "series-x 0 dlss quality 2x boost default"),
-            ("ps5-pro", "series-x 0 dlss-rr balanced 2x boost default"),
-            ("high-end", "series-x 0 dlss-rr balanced 2x boost default"),
+            ("series-s", "series-s 0 dlss balanced off on default"),
+            ("series-x", "series-x 0 dlss quality off boost default"),
+            ("ps5-pro", "series-x 0 dlss-rr balanced off boost default"),
+            ("high-end", "series-x 0 dlss-rr balanced off boost default"),
         ] {
             let mut shipped = shipped.split(' ');
             let mut next = || shipped.next().unwrap();

@@ -10,7 +10,7 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
-const NAME: &str = "LMB Launcher.lnk";
+const NAME: &str = "m3ll0w's Better Larp Launcher.lnk";
 
 pub(super) fn folder() -> Result<PathBuf> {
     unsafe {
@@ -74,7 +74,7 @@ fn desktop_shortcut_in_temp_folder() -> Result<()> {
         let mut dir = [0; 1024];
         unsafe {
             shortcut.cast::<IPersistFile>()?.Load(
-                &HSTRING::from(desktop.join("LMB Launcher.lnk").as_os_str()),
+                &HSTRING::from(desktop.join(NAME).as_os_str()),
                 STGM_READ,
             )?;
             shortcut.GetPath(&mut exe, std::ptr::null_mut(), 0)?;

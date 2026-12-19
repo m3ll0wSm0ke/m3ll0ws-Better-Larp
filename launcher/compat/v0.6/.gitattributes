@@ -1,2 +1,4 @@
+# Signed content: never convert line endings, or the signature check fails.
+* -text
 index.sig binary
 fixture.pub binary

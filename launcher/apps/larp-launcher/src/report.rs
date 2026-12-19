@@ -29,12 +29,14 @@ pub fn issue_url(build: &str, crash: u32) -> Result<String> {
         build.len() <= 48
             && build
                 .bytes()
-                .all(|b| b.is_ascii_digit() || b"v.-".contains(&b))
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+            && larp_settings::legacy::parse_engine_version(build).is_some()
     );
     let title = format!("Launch problem {build}");
     let body = format!("Build {build}\nExit 0x{crash:08X}\n{}", decode(crash));
     let s = format!(
-        "https://github.com/larp-more-better/larp-more-better/issues/new?title={}&body={}",
+        "{}?title={}&body={}",
+        crate::brand::ISSUES,
         utf8_percent_encode(&title, NON_ALPHANUMERIC),
         utf8_percent_encode(&body, NON_ALPHANUMERIC)
     );

@@ -289,6 +289,8 @@ pub mod preflight;
 pub mod report;
 pub mod saves;
 pub mod updater;
+pub mod versions;
+pub mod brand;
 pub mod steam_shortcut;
 
 mod nvidia;

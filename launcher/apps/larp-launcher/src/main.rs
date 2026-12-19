@@ -205,6 +205,12 @@ fn run() -> Result<()> {
         if let Err(err) = &result {
             launch::log_failure(root, &format!("Update failed: {err:#}"))?;
         }
+        // Back to the launcher, unless an unfinished switch still needs recovering.
+        if !root.join(".launcher-update").try_exists()? {
+            std::process::Command::new(root.join("larp-launcher.exe"))
+                .current_dir(root)
+                .spawn()?;
+        }
         return result;
     }
     if larp_launcher::updater::resume_update(root)? {
@@ -298,7 +304,7 @@ fn main() -> ExitCode {
                         "Could not start the game.\n\n{e:#}\n\nSee logs/play.log.err for details."
                     )
                 } else {
-                    format!("Could not open LMB Launcher.\n\n{e:#}")
+                    format!("Could not open {}.\n\n{e:#}", larp_launcher::brand::LAUNCHER)
                 };
                 if let Ok(path) = env::current_exe()
                     && let Some(root) = path.parent()
@@ -309,13 +315,13 @@ fn main() -> ExitCode {
                 if env::var_os("LMB_LAUNCHER_PARENT").is_none() {
                     use windows::{
                         Win32::UI::WindowsAndMessaging::*,
-                        core::{HSTRING, w},
+                        core::HSTRING,
                     };
                     unsafe {
                         let _ = MessageBoxW(
                             None,
                             &HSTRING::from(message),
-                            w!("LMB Launcher"),
+                            &HSTRING::from(larp_launcher::brand::LAUNCHER),
                             MB_OK | MB_ICONERROR,
                         );
                     }
