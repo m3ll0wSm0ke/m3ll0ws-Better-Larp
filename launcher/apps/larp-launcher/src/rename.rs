@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "Better-Larp-";
 
+/// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP. Never DETACHED_PROCESS: Windows then ignores
+/// CREATE_NO_WINDOW and `cmd` opens a console of its own, which showed as a visible "ping" window.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SCRIPT_FLAGS: u32 = 0x0800_0000 | 0x0000_0200;
+
 /// The folder the install should be renamed to for `version` (an id such as `0.7.0-better.4`), when
 /// it is not named that already.
 pub fn target(root: &Path, version: &str) -> Option<PathBuf> {
@@ -114,8 +119,7 @@ pub fn schedule(root: &Path, version: &str) -> Result<Option<PathBuf>> {
     let shortcuts = parent.join(format!(".larp-rename-{nonce}.ps1"));
     std::fs::write(&shortcuts, SHORTCUTS)?;
     std::fs::write(&script, batch(std::process::id(), root, &new, &shortcuts))?;
-    // No window, and not tied to this launcher: it has to outlive it.
-    const NO_WINDOW_DETACHED: u32 = 0x0800_0000 | 0x0000_0008;
+    // The script has to outlive this launcher (a child does, with its own process group) and show no window.
     Command::new("cmd")
         .args(["/d", "/c"])
         .arg(&script)
@@ -123,7 +127,7 @@ pub fn schedule(root: &Path, version: &str) -> Result<Option<PathBuf>> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(NO_WINDOW_DETACHED)
+        .creation_flags(SCRIPT_FLAGS)
         .spawn()?;
     Ok(Some(new))
 }
@@ -175,6 +179,15 @@ mod tests {
         for bad in [r"E:\a&b", r"E:\100%", r"E:\a^b", r"E:\wow!", "E:\\a\"b"] {
             assert!(!plain(Path::new(bad)), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_script_never_gets_a_console_window() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        assert_ne!(SCRIPT_FLAGS & CREATE_NO_WINDOW, 0);
+        assert_eq!(SCRIPT_FLAGS & (DETACHED_PROCESS | CREATE_NEW_CONSOLE), 0);
     }
 
     #[test]
