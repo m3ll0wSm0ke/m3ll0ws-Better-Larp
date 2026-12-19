@@ -1615,7 +1615,7 @@ impl AppState {
         }
         if let Some(u) = &self.update {
             out.push(Banner {
-                text: format!("{} available", u.tag),
+                text: format!("{} {} available", core::brand::BUILD, core::brand::shown(&u.tag)),
                 buttons: vec![if u.asset_url.is_some() {
                     (UPDATE_APPLY, "Update & preserve saves/lmb.toml")
                 } else {

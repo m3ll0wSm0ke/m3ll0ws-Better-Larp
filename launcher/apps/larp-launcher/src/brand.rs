@@ -9,3 +9,31 @@ pub const LATEST_API: &str =
     "https://api.github.com/repos/m3ll0wSm0ke/m3ll0ws-Better-Larp/releases/latest";
 pub const LIST_API: &str =
     "https://api.github.com/repos/m3ll0wSm0ke/m3ll0ws-Better-Larp/releases?per_page=30";
+
+/// The version people see. Releases keep the id `0.7.0-better.N` (engine compatibility, and older
+/// launchers must sort it as newer), shown as `0.N.0`; `better.N.P` is shown as `0.N.P`.
+pub fn shown(version: &str) -> String {
+    let plain = version.strip_prefix('v').unwrap_or(version);
+    let Some(own) = plain.strip_prefix("0.7.0-better.") else {
+        return plain.into();
+    };
+    match own.split_once('.') {
+        Some(_) => format!("0.{own}"),
+        None => format!("0.{own}.0"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn own_versions_are_shown_by_their_own_number() {
+    for (id, text) in [
+        ("0.7.0-better.4", "0.4.0"),
+        ("v0.7.0-better.4", "0.4.0"),
+        ("0.7.0-better.4.1", "0.4.1"),
+        ("0.7.0-better.12", "0.12.0"),
+        ("v0.7.1", "0.7.1"),
+        ("", ""),
+    ] {
+        assert_eq!(shown(id), text);
+    }
+}
