@@ -131,6 +131,38 @@ fn calm_below_target_has_zero_goal_and_zero_eviction_work() {
 }
 
 #[test]
+fn critical_passes_that_free_nothing_release_empty_heaps_once_in_five_seconds() {
+    let budget = 8 * GIB;
+    let critical = Load { used: 90 * budget / 100, kept: 0, budget };
+    let over = Load { used: 110 * budget / 100, kept: 0, budget };
+    let now = moment(50_000, 100_000);
+    let mut sources = FakeSources::with_candidates(now, vec![]);
+    let mut state = State::new();
+    let wait = 5_000 / TICK_MS;
+    for _ in 0..wait {
+        step(&mut state, Some(critical), &mut sources, true, 0);
+    }
+    assert_eq!(sources.release_heap_calls, 1, "nothing was freed: one release is enough");
+    step(&mut state, Some(critical), &mut sources, true, 0);
+    assert_eq!(sources.release_heap_calls, 2, "the cooldown ends");
+    step(&mut state, Some(over), &mut sources, true, 0);
+    assert_eq!(sources.release_heap_calls, 3, "a higher tier does not wait");
+
+    let cold = Candidate {
+        kind: Kind::Texture,
+        key: [7, 0],
+        used: moment(1, 1),
+        bytes: 32 * MIB,
+        held: false,
+        back: false,
+    };
+    let mut sources = FakeSources::with_candidates(now, vec![cold]);
+    let tick = step(&mut state, Some(over), &mut sources, true, 0);
+    assert_eq!(tick.total_objects(), 1);
+    assert_eq!(sources.release_heap_calls, 1, "freed memory is given back at once");
+}
+
+#[test]
 fn five_tier_age_curve_and_downward_hysteresis() {
     assert_eq!(Tier::Calm.pass().idle_ms, 300_000);
     assert_eq!(Tier::Steady.pass().idle_ms, 60_000);

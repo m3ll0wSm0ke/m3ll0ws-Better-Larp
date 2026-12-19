@@ -26,9 +26,10 @@ impl Bind {
 
     fn from_text(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
-            "off" | "0" | "false" | "no" | "none" => Self::Off,
+            "stick_clicks" | "1" => Self::StickClicks,
             "steam_grip" | "2" => Self::SteamGrip,
-            _ => Self::StickClicks,
+            // Off unless asked for: L3 + R3 is the title's own Focus / special ability.
+            _ => Self::Off,
         }
     }
 }
@@ -136,7 +137,7 @@ mod tests {
         set_binding(9);
         assert!(binding() == Bind::Off);
         assert!(Bind::from_text(" Steam_Grip ") == Bind::SteamGrip);
-        assert!(Bind::from_text("") == Bind::StickClicks);
+        assert!(Bind::from_text("") == Bind::Off);
         assert!(Bind::from_text("stick_clicks") == Bind::StickClicks);
         for off in ["off", " OFF ", "0"] {
             assert!(Bind::from_text(off) == Bind::Off, "{off}");

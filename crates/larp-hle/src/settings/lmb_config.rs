@@ -1614,7 +1614,7 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
     }
     match key {
         "preset" => set_control_entry(doc, key, to),
-        "pad_first_person" => doc.set("controls", key, LmbValue::Str(to.unwrap_or("stick_clicks").to_owned())),
+        "pad_first_person" => doc.set("controls", key, LmbValue::Str(to.unwrap_or("off").to_owned())),
         "console" => match to {
             Some(v) => doc.set("meta", "console", LmbValue::Str(v.to_owned())),
             None => doc.set("meta", "console", LmbValue::Str("series-x".to_owned())),
@@ -2257,9 +2257,10 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         .trim()
         .to_ascii_lowercase();
     match xess_fg.as_str() {
-        "on" | "1" | "true" if !frame_warp_on => push("LARP_XESS_FG", "1".to_owned()),
+        // The engine takes the multiplier here, 2 to 4; anything else means off.
+        "on" | "1" | "true" if !frame_warp_on => push("LARP_XESS_FG", "2".to_owned()),
         "off" | "0" | "false" => push("LARP_XESS_FG", "0".to_owned()),
-        "auto" if frame_generator == "xess" && !frame_warp_on => push("LARP_XESS_FG", "1".to_owned()),
+        "auto" if frame_generator == "xess" && !frame_warp_on => push("LARP_XESS_FG", "2".to_owned()),
         _ => {}
     }
 
@@ -2666,7 +2667,7 @@ mod tests {
         assert_eq!(doc.get_f64("display", "hdr_brightness"), Some(1.0));
         assert_eq!(doc.get_str("graphics", "sharpen_mode").as_deref(), Some("nis"));
         assert_eq!(doc.get_str("display", "window_mode").as_deref(), Some("borderless"));
-        assert_eq!(doc.get_str("controls", "pad_first_person").as_deref(), Some("stick_clicks"));
+        assert_eq!(doc.get_str("controls", "pad_first_person").as_deref(), Some("off"));
         assert_eq!(doc.get_bool("controls", "ds_haptics"), Some(true));
         for (raw, expected) in [(0.5, Some("0.50")), (4.0, Some("4.00")), (0.2, None), (f64::NAN, None)] {
             assert_eq!(hdr_brightness_choice(raw).as_deref(), expected);

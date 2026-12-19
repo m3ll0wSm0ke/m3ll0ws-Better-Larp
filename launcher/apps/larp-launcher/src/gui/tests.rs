@@ -774,7 +774,7 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
     assert!(saved(&a)?.ui.pad_chord);
     click(&mut a, NAV + 3)?;
     frame(&mut a)?;
-    assert_eq!(a.value_label(key("pad_first_person")), "L3 + R3");
+    assert_eq!(a.value_label(key("pad_first_person")), "Off");
     for name in [
         "prompts",
         "prompts",
@@ -798,12 +798,12 @@ fn controller_polish_rows_edit_and_save() -> Result<()> {
     let s = saved(&a)?;
     assert_eq!(s.controls.prompts, "steam");
     assert!(s.controls.first_person && !s.controls.ds_touchpad_map && !s.ui.pad_chord);
-    assert_eq!(s.controls.pad_first_person, "steam_grip");
+    assert_eq!(s.controls.pad_first_person, "stick_clicks");
     let text = fs::read_to_string(d.path().join("lmb.toml"))?;
     for line in [
         "prompts = \"steam\"",
         "first_person = true",
-        "pad_first_person = \"steam_grip\"",
+        "pad_first_person = \"stick_clicks\"",
         "ds_touchpad_map = false",
         "pad_chord = false",
     ] {

@@ -93,7 +93,13 @@ pub(crate) struct State {
     second: [u64; 2],
     window: VecDeque<[u64; 2]>,
     quiet_s: u64,
+    /// The tick from which a pass that freed nothing may release empty heaps again.
+    next_bare_release: u64,
 }
+
+/// Ticks between two releases of empty heaps when the passes free nothing: five seconds.
+/// Each release gives heaps back that the next frames make again.
+const BARE_RELEASE_TICKS: u64 = 5_000 / rules::TICK_MS;
 
 impl Default for State {
     fn default() -> Self {
@@ -110,6 +116,7 @@ impl State {
             second: [0; 2],
             window: VecDeque::new(),
             quiet_s: 0,
+            next_bare_release: 0,
         }
     }
 
@@ -226,7 +233,9 @@ pub(crate) fn step(
             crate::host::retire_release_many(gone.retired);
         }
     }
-    if freed_bytes > 0 || tier >= Tier::Critical {
+    let bare = tier >= Tier::Critical && (tier > was || state.ticks >= state.next_bare_release);
+    if freed_bytes > 0 || bare {
+        state.next_bare_release = state.ticks.saturating_add(BARE_RELEASE_TICKS);
         sources.release_empty_heaps(tier, freed_bytes);
     }
     out.order = chosen;

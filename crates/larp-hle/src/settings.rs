@@ -926,8 +926,39 @@ fn seed_unlocked_env_value(o: &mut Opt) -> Option<f64> {
 fn use_saved_output(o: &mut Opt, match_monitor: bool) {
     if (match_monitor || o.wanted.is_some()) && !["LARP_RESOLUTION", "LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"]
         .iter().any(|var| extra::fixed_by_user(var)) {
-        o.env = None;
+        let seed = o.env.take().map(|(_, value)| value);
+        if match_monitor && o.wanted.is_none() {
+            // Not the file's value: the next start looks at the screen again, and F10 can still change it.
+            let series_s = crate::console::current() == crate::console::Console::SeriesS;
+            o.launch_value = seed.or_else(|| screen_size().and_then(|size| screen_output(o.def, size, series_s)));
+        }
     }
+}
+
+/// The main screen's size in pixels.
+fn screen_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: a null name is the main screen; `mode` is a live, sized structure.
+    let read = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (read != 0 && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+/// The choice of `def` for a screen: its own size when the title has it, otherwise the largest
+/// 16:9 size that fits. Series S has no ultrawide output and ends at 2560x1440.
+fn screen_output(def: &Setting, (width, height): (u32, u32), series_s: bool) -> Option<f64> {
+    let wide = |(w, h): (u32, u32)| w * 9 > h * 16;
+    let allowed = |(w, h): (u32, u32)| !series_s || (!wide((w, h)) && w <= 2560);
+    let sizes = || def.choices.iter().map(|c| (size_of(c.value), c.value)).filter(|(size, _)| allowed(*size));
+    sizes()
+        .find(|(size, _)| *size == (width, height))
+        .or_else(|| {
+            sizes()
+                .filter(|(size, _)| !wide(*size) && size.0 <= width && size.1 <= height)
+                .max_by_key(|(size, _)| size.0)
+        })
+        .or_else(|| sizes().min_by_key(|(size, _)| size.0))
+        .map(|(_, value)| value)
 }
 
 /// Streamline decides whether to wrap the device and swap chain once. Publish the
@@ -2195,6 +2226,48 @@ mod tests {
             assert_eq!(parse(res, refused), None, "{refused}");
             assert_eq!(super::env_value(res, refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn match_monitor_takes_the_screens_size_or_the_largest_that_fits() {
+        use super::{screen_output, use_saved_output};
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        for (screen, series_s, expected) in [
+            ((1920, 1080), false, (1920, 1080)),
+            ((2560, 1440), false, (2560, 1440)),
+            ((3840, 2160), false, (3840, 2160)),
+            ((3440, 1440), false, (3440, 1440)),
+            ((1920, 1200), false, (1920, 1080)),
+            ((2880, 1800), false, (2560, 1440)),
+            ((5120, 2880), false, (3840, 2160)),
+            ((1024, 768), false, (1280, 720)),
+            ((3440, 1440), true, (2560, 1440)),
+            ((2560, 1080), true, (1920, 1080)),
+            ((3840, 2160), true, (2560, 1440)),
+        ] {
+            assert_eq!(screen_output(res, screen, series_s).map(size_of), Some(expected), "{screen:?} {series_s}");
+        }
+    }
+
+    #[test]
+    fn match_monitor_keeps_the_launchers_size_for_this_run_only() {
+        use super::{screen_output, use_saved_output};
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let seed = super::env_value(def, "2560x1440").unwrap();
+        let opt = |wanted| Opt {
+            def, wanted, running: None, launch_value: None, queued: None, title: None,
+            env: Some(("2560x1440".to_owned(), seed)),
+        };
+        let mut o = opt(None);
+        use_saved_output(&mut o, true);
+        assert!(o.env.is_none() && o.wanted.is_none());
+        assert_eq!(o.written().map(size_of), Some((2560, 1440)));
+
+        let saved = parse(def, "1920x1080").flatten();
+        let mut o = opt(saved);
+        use_saved_output(&mut o, false);
+        o.running = o.wanted;
+        assert_eq!(o.written().map(size_of), Some((1920, 1080)));
     }
 
     #[test]
