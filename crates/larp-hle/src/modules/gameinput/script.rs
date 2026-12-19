@@ -187,6 +187,88 @@ mod parse_tests {
     }
 }
 
+/// `LARP_INPUT_SCRIPT_LIVE=<file>`: a command file that is followed while the game runs. Every complete line
+/// appended to it is a script step (`0s stick l 0.5 1`, `0s press A`, `0s trigger r 1`, ...) that happens
+/// at once, so a test driver can steer by looking at the screen. What was in the file at the start is
+/// skipped; a file that gets shorter is read again from its start. Needs `LARP_INPUT_SCRIPT` as well
+/// (a script with no steps will do), because that is what puts the scripted pad on slot 0.
+struct Live {
+    path: std::path::PathBuf,
+    /// How far the file has been read; `u64::MAX` until the first look.
+    offset: u64,
+    partial: String,
+    checked: Instant,
+}
+
+impl Live {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            offset: u64::MAX,
+            partial: String::new(),
+            checked: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    /// Adds the steps of the lines appended since the last look to `pending`.
+    fn poll(&mut self, pending: &mut Vec<Step>) {
+        use std::io::{Read, Seek, SeekFrom};
+        if self.checked.elapsed() < Duration::from_millis(10) {
+            return;
+        }
+        self.checked = Instant::now();
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return;
+        };
+        let len = meta.len();
+        if self.offset == u64::MAX {
+            self.offset = len;
+            return;
+        }
+        if len < self.offset {
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if len == self.offset {
+            return;
+        }
+        let Ok(mut file) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(self.offset)).is_err()
+            || file.take(len - self.offset).read_to_end(&mut bytes).is_err()
+        {
+            return;
+        }
+        self.offset += bytes.len() as u64;
+        self.partial.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(end) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=end).collect();
+            match parse(&line) {
+                Ok(steps) => pending.extend(steps),
+                Err((_, e)) => tracing::warn!("live input: line {:?} refused: {e}", line.trim()),
+            }
+        }
+    }
+}
+
+fn live_poll(pending: &mut Vec<Step>) {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<Option<Live>>> = std::sync::OnceLock::new();
+    let live = LIVE.get_or_init(|| {
+        let path = std::env::var_os("LARP_INPUT_SCRIPT_LIVE").filter(|p| !p.is_empty());
+        if let Some(path) = &path {
+            tracing::info!(path = %std::path::Path::new(path).display(), "live input: following this file for steps");
+        }
+        std::sync::Mutex::new(path.map(|p| Live::new(p.into())))
+    });
+    if let Ok(mut live) = live.try_lock()
+        && let Some(live) = live.as_mut()
+    {
+        live.poll(pending);
+    }
+}
+
 /// The host's input with the script's pad on host slot 0.
 fn anchor_post_compile(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "gameplay" | "post_compile"))
@@ -266,6 +348,7 @@ impl Scripted {
             }
             !due
         });
+        live_poll(&mut self.pending);
         if self.pending.is_empty() {
             return;
         }
@@ -528,6 +611,29 @@ mod tests {
             triggers: [None; 2],
             right_stick_active: false,
         }
+    }
+
+    #[test]
+    fn a_followed_file_hands_over_only_the_lines_appended_later() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("larp-live-input-{}.txt", std::process::id()));
+        std::fs::write(&path, "0s press A\n").unwrap();
+        let mut live = Live::new(path.clone());
+        let mut pending = Vec::new();
+        live.poll(&mut pending);
+        assert!(pending.is_empty(), "what was there at the start is skipped");
+        std::thread::sleep(Duration::from_millis(15));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "0s stick l 0.5 1\n0s trig").unwrap();
+        live.poll(&mut pending);
+        assert_eq!(pending.len(), 1, "the half line waits for its end");
+        assert_eq!(pending[0].what, What::Stick(0, 0.5, 1.0));
+        std::thread::sleep(Duration::from_millis(15));
+        write!(file, "ger r 1\n").unwrap();
+        live.poll(&mut pending);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[1].what, What::Trigger(1, 1.0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
