@@ -176,7 +176,13 @@ fn main() {
             let rc_path = out_dir.join("lmb-launcher.rc");
             let res_path = out_dir.join("lmb-launcher.res");
             let _ = fs::write(&manifest_path, MANIFEST_XML);
-            let _ = fs::write(&ico_path, generate_ico());
+            // A release may bring its own icon; the pictures are not part of the source.
+            println!("cargo:rerun-if-env-changed=BETTER_LARP_ICON");
+            let icon = env::var_os("BETTER_LARP_ICON").map(|p| {
+                println!("cargo:rerun-if-changed={}", Path::new(&p).display());
+                fs::read(p).expect("BETTER_LARP_ICON cannot be read")
+            });
+            let _ = fs::write(&ico_path, icon.unwrap_or_else(generate_ico));
             let _ = fs::write(&rc_path, RC_SOURCE);
             if let Some(res) = compile_rc(&out_dir, &rc_path, &res_path) {
                 println!("cargo:rustc-link-arg={}", res.display());

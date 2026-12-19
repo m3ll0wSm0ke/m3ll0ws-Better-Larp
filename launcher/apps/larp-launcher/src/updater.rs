@@ -423,7 +423,17 @@ fn is_protected_user_path(rel: &Path) -> bool {
         || s.eq_ignore_ascii_case(crate::versions::DIR)
 }
 
-pub(crate) fn is_mod_path(rel: &Path) -> bool {
+/// Mods and artwork: shipped with a release, but the player may change or remove them.
+pub(crate) fn is_players_path(rel: &Path) -> bool {
+    is_mod_path(rel) || is_artwork_path(rel)
+}
+
+fn is_artwork_path(rel: &Path) -> bool {
+    let first = rel.components().next();
+    first.is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("artwork"))
+}
+
+fn is_mod_path(rel: &Path) -> bool {
     let mut parts = rel.components().map(|c| c.as_os_str());
     parts.next().is_some_and(|c| c.eq_ignore_ascii_case("bin"))
         && parts.next().is_some_and(|c| c.eq_ignore_ascii_case("mods"))
@@ -461,9 +471,9 @@ fn file_sha(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// A mod file the player edited, added or removed. A version switch leaves it as it is.
-fn players_mod(root: &Path, rel: &Path, installed: &Sums) -> Result<bool> {
-    if !is_mod_path(rel) {
+/// A mod or picture the player edited, added or removed. A version switch leaves it as it is.
+fn players_file(root: &Path, rel: &Path, installed: &Sums) -> Result<bool> {
+    if !is_players_path(rel) {
         return Ok(false);
     }
     let path = inside(root, rel)?;
@@ -578,7 +588,7 @@ pub fn apply_staged_update(
             continue;
         }
         validate_target(rel)?;
-        let theirs = players_mod(root, rel, &installed)?;
+        let theirs = players_file(root, rel, &installed)?;
         ensure!(
             names.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase()),
             "Duplicate update path"
@@ -609,7 +619,9 @@ pub fn apply_staged_update(
         let sums = parse_sums(&read(&sums, 1 << 20)?)?;
         for (rel, hash) in &sums {
             let staged = inside(&files, rel)?;
+            // A kept version holds these as the player had them; the whole package has its own checksum.
             ensure!(
+                is_players_path(rel) ||
                 staged.is_file() && file_sha(&staged)? == *hash,
                 "The package is damaged: {}",
                 rel.display()
@@ -619,8 +631,9 @@ pub fn apply_staged_update(
             let path = inside(root, rel)?;
             let known = names.contains(&rel.to_string_lossy().replace('\\', "/").to_lowercase());
             let launcher = rel.as_os_str().eq_ignore_ascii_case("larp-launcher.exe");
-            // Only untouched files of the old release go; anything changed is not ours to delete.
-            if !known && !launcher && path.is_file() && file_sha(&path)? == *hash {
+            // Only untouched files of the old release go; anything changed is not ours to delete. Pictures always stay:
+            // the player may have had the same one before it was shipped.
+            if !known && !launcher && !is_artwork_path(rel) && path.is_file() && file_sha(&path)? == *hash {
                 preflight_target(&path, false)?;
                 remove.push(rel.clone());
             }
