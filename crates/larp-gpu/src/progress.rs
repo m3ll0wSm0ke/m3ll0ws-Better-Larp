@@ -79,6 +79,10 @@ fn push_json_escaped(out: &mut String, s: &str) {
 /// Phase transitions and completion (`total > 0 && done >= total`) flush immediately;
 /// repeated updates within the same phase are throttled to ~4 Hz.
 pub fn emit(phase: &str, done: u64, total: u64, message: &str) {
+    // Once the window is ready, later phases must not overwrite that state: the launcher may poll late.
+    if phase != "window_ready" && WINDOW_READY_EMITTED.load(Ordering::Acquire) {
+        return;
+    }
     let path = {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(st) = guard.as_mut() else {
