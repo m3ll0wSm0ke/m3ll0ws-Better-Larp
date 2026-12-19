@@ -1,3 +1,4 @@
+mod framegen;
 mod save;
 use super::*;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -311,6 +312,7 @@ pub fn build(plan: ReportPlan<'_>) -> Result<PathBuf> {
         .into_bytes(),
     );
     entries.insert("build.json".into(), canonical(&release)?);
+    entries.insert("frame-generation.json".into(), canonical(&framegen::summary(root, &logs)?)?);
     entries.insert("system.json".into(),canonical(&json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"logical_cpus":std::thread::available_parallelism().ok().map(|n|n.get())}))?);
     entries.insert(
         "cache-summary.json".into(),
