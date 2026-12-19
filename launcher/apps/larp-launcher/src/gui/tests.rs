@@ -955,6 +955,9 @@ fn presets_match_their_cards() -> Result<()> {
     }
     a.edit("Frame generation", |c| c.graphics.frame_generation = "2x".into())?;
     assert!(a.customized() && a.subtitle().contains("custom changes"));
+    a.flush()?;
+    let reopened = AppState::open(d.path(), d.path().join("art"), true)?;
+    assert_eq!(reopened.selected(), Some(PRESETS.len() - 1), "still highlighted after a restart");
     a.hw.dedicated_mib = Some(6 * 1024);
     let low = a.recommended();
     a.hw.dedicated_mib = Some(32 * 1024);

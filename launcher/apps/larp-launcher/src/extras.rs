@@ -1,5 +1,6 @@
 //! Optional add-ons a release may not contain, downloaded from their author on request.
 use crate::{atomic, inside, updater::HttpClient};
+use larp_settings::lmb_config::LmbConfig;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path, sync::atomic::AtomicUsize};
@@ -14,6 +15,20 @@ pub fn mfg_installed(root: &Path) -> bool {
     [MFG_DLL, "bin/mfg/winmm.dll", "mfg/MFGUnlocker.dll", "mfg/winmm.dll"]
         .iter()
         .any(|rel| root.join(rel).exists())
+}
+
+/// DLSS frame generation is asked for on an RTX 20 or 30, which only runs it with the unlocker.
+pub fn needs_mfg(c: &LmbConfig, gpu: Option<&str>) -> bool {
+    let g = &c.graphics;
+    let gpu = gpu.unwrap_or_default().to_ascii_uppercase();
+    let model = gpu.split("GEFORCE RTX").nth(1).unwrap_or_default().trim_start();
+    (model.starts_with("20") || model.starts_with("30"))
+        && model.bytes().take_while(u8::is_ascii_digit).count() == 4
+        && g.frame_generation != "off"
+        && g.frame_generator == "dlss"
+        && g.mfg_unlocker != "off"
+        && g.streamline != "off"
+        && g.frame_warp == "off"
 }
 
 pub fn get_mfg(root: &Path, http: &dyn HttpClient, progress: &AtomicUsize) -> Result<()> {
@@ -50,6 +65,26 @@ mod tests {
             assert_eq!(url, MFG_URL);
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn only_rtx_20_and_30_with_dlss_frame_generation_need_the_unlocker() {
+        let mut c = LmbConfig::default();
+        c.graphics.frame_generator = "dlss".into();
+        let card = Some("NVIDIA GeForce RTX 3060 Ti");
+        assert!(!needs_mfg(&c, card), "frame generation is off");
+        c.graphics.frame_generation = "2x".into();
+        assert!(needs_mfg(&c, card));
+        assert!(needs_mfg(&c, Some("NVIDIA GeForce RTX 2080 Laptop GPU")));
+        for other in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 5090", "NVIDIA GeForce GTX 1080", "AMD Radeon RX 7900 XTX", "NVIDIA RTX 3000 Ada"] {
+            assert!(!needs_mfg(&c, Some(other)), "{other}");
+        }
+        assert!(!needs_mfg(&c, None));
+        c.graphics.mfg_unlocker = "off".into();
+        assert!(!needs_mfg(&c, card));
+        c.graphics.mfg_unlocker = "auto".into();
+        c.graphics.frame_generator = "fsr".into();
+        assert!(!needs_mfg(&c, card));
     }
 
     #[test]

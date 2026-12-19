@@ -12,7 +12,7 @@ A modified version of [Larp More Better](https://github.com/larp-more-better/lar
 - **Your files stay yours.** Switching versions leaves saves, `lmb.toml`, and mods you added, edited or removed as they are.
 - **Frame generation is off in every preset**, in the launcher and in the F10 menu. The goal is a steady 30 really rendered frames per second on 8 GB cards. You can still turn it on.
 - **Fixes described in the official hotfix notes, written again here** because that source was not published: video memory filling up on smaller cards, flickering sand, "Match monitor" using 4K, the XeSS frame generation setting, and L3 + R3 blocking the special ability.
-- **Nothing to add by hand.** DLSS (upscaling, ray reconstruction, frame generation), Reflex, FSR and XeSS with frame generation are in the download, and frame warp is built into the engine. The MFG unlocker for RTX 20, 30 and 40 cards is one click in Tools: it comes from [its author](https://github.com/dashdogy/MFG-Unlocker). Mods go in `bin\mods`.
+- **Nothing to add by hand.** DLSS (upscaling, ray reconstruction, frame generation), Reflex, FSR and XeSS with frame generation are in the download, and frame warp is built into the engine. RTX 20 and 30 cards need a mod for DLSS frame generation: the launcher downloads it when you turn that on, from [its author](https://github.com/dashdogy/MFG-Unlocker). Mods go in `bin\mods`.
 - **New look.** The download comes with a background, title and desktop icon in its `artwork` folder. Swap in your own: `launcher_hero.png` (or `.jpg`) fills the background, `logo.png` is the title and `icon.ico` is used for the desktop shortcut. The game's cover art and logo belong to Rockstar Games; they are not part of this source code or its licence.
 
 ## Install

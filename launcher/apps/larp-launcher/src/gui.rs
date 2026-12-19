@@ -300,6 +300,7 @@ pub struct AppState {
     account: usize,
     installed: bool,
     first_steam: bool,
+    mfg_tried: bool,
     close_steam: bool,
     include_save: bool,
     heap: Option<nv_heap::Record>,
@@ -502,6 +503,7 @@ impl AppState {
             account: 0,
             installed: false,
             first_steam: false,
+            mfg_tried: false,
             close_steam: false,
             include_save: false,
             heap: None,
@@ -724,6 +726,32 @@ impl AppState {
         );
     }
 
+    fn start_mfg(&mut self) -> Result<()> {
+        let (root, http) = (self.root.clone(), self.http.clone());
+        self.start("Downloading the DLSS frame generation mod (MB)", move |progress| {
+            core::extras::get_mfg(&root, &*http, &progress)?;
+            Ok(Job::MfgUnlocker)
+        })
+    }
+    /// Turning on DLSS frame generation is enough on RTX 20 and 30: the mod it needs comes by itself, tried once per run.
+    fn fetch_needed_mfg(&mut self) {
+        if self.smoke
+            || self.mfg_tried
+            || !self.cfg.meta.setup_done
+            || self.task.is_some()
+            || self.launch.is_some()
+            || !self.writable()
+            || !core::extras::needs_mfg(&self.cfg, self.hw.gpu.as_deref())
+        {
+            return;
+        }
+        self.mfg_tried = true;
+        if !core::extras::mfg_installed(&self.root)
+            && let Err(e) = self.start_mfg()
+        {
+            self.log(&format!("DLSS frame generation mod: {e:#}"));
+        }
+    }
     fn fetch_releases(&mut self) {
         if self.smoke || self.releases_job.is_some() {
             return;
@@ -1226,6 +1254,7 @@ impl AppState {
     pub fn poll(&mut self) -> Result<Action> {
         self.cleanup.poll();
         self.background_jobs();
+        self.fetch_needed_mfg();
         if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
             self.flush()?;
         }
@@ -1257,7 +1286,7 @@ impl AppState {
                 None,
             ),
             Job::MfgUnlocker => self.toast(
-                "MFG unlocker installed · MFG Unlocker is on Graphics, Advanced".into(),
+                "DLSS frame generation mod installed · Ready for the next start of the game".into(),
                 None,
             ),
             Job::Steam => {
@@ -1757,11 +1786,7 @@ impl AppState {
                 self.fetch_releases();
             }
             MFG_GET if self.writable() => {
-                let http = self.http.clone();
-                self.start("Downloading MFG unlocker (MB)", move |progress| {
-                    core::extras::get_mfg(&root, &*http, &progress)?;
-                    Ok(Job::MfgUnlocker)
-                })?
+                self.start_mfg()?
             }
             VERSION_CHECK => self.fetch_releases(),
             VERSION_PAGE => return Ok(Action::Draft(RELEASES.into())),
