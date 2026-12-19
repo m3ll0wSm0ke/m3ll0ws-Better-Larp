@@ -563,7 +563,7 @@ impl AppState {
             (STEAM, steam.to_string(), false),
         ];
         if !self.version.is_empty() {
-            chips.push((VERSIONS, format!("Version {}", self.version), false));
+            chips.push((VERSIONS, format!("Version {}", core::brand::shown(&self.version)), false));
         }
         if let Some(clean) = self.cleanup.label(true) {
             let armed = self.cleanup.armed();
@@ -1514,7 +1514,7 @@ impl AppState {
         for (n, (i, entry)) in rows.iter().enumerate() {
             let r = Rect::new(x + 48., y + 168. + n as f32 * 70., 1184., 60.);
             boxy(p, r, PANEL.with_alpha(235));
-            label(p, &entry.version, r.x + 18., r.y + 26., 17., if entry.current { CYAN } else { WHITE });
+            label(p, &core::brand::shown(&entry.version), r.x + 18., r.y + 26., 17., if entry.current { CYAN } else { WHITE });
             let place = match (entry.current, entry.stored.is_some(), entry.online.is_some()) {
                 (true, ..) => "Installed now",
                 (_, true, _) => "Kept on this PC · works offline",
