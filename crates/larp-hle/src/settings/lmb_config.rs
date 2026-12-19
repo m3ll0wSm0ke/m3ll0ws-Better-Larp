@@ -1877,7 +1877,7 @@ const GRAPHICS_PRESET_TABLE: [GraphicsPreset; 5] = [
         frame_rate: 0,
         upscaler: "dlss-rr",
         upscaler_mode: "balanced",
-        frame_generation: "2x",
+        frame_generation: "off",
         reflex: "boost",
         low_memory: "auto",
         ui_half: "default",
@@ -3082,7 +3082,7 @@ vignette = true
                 "series-x",
                 0,
                 "upscaler = \"dlss-rr\"\nupscaler_mode = \"balanced\"\nrr_mode = \"balanced\"\nframe_generator = \"dlss\"\n\
-                 frame_generation = \"2x\"\nreflex = \"boost\"\nlow_memory = \"auto\"\nui_half = \"default\"\nstream_budget = 0\ncard_budget = 0\n",
+                 frame_generation = \"off\"\nreflex = \"boost\"\nlow_memory = \"auto\"\nui_half = \"default\"\nstream_budget = 0\ncard_budget = 0\n",
                 high_end.as_str(),
             ),
         ] {
