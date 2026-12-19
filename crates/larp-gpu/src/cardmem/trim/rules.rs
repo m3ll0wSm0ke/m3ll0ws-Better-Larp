@@ -48,12 +48,13 @@ impl Tier {
     }
 
     /// Entry percentage threshold of effective budget.
+    /// Lowered Warm/Critical for 8 GB cards under PCIe pressure (VODKA-inspired).
     pub(crate) const fn entry(self) -> u64 {
         match self {
             Tier::Calm => 0,
-            Tier::Steady => 70,
-            Tier::Warm => 80,
-            Tier::Critical => 88,
+            Tier::Steady => 68,
+            Tier::Warm => 75,
+            Tier::Critical => 84,
             Tier::Over => 100,
         }
     }
@@ -84,10 +85,10 @@ impl Tier {
                 every: 2,
             },
             Tier::Critical => Pass {
-                idle_ms: 5_000,
-                idle_frames: 150,
-                most: 32,
-                most_bytes: 256 * MB,
+                idle_ms: 3_000,
+                idle_frames: 90,
+                most: 48,
+                most_bytes: 384 * MB,
                 every: 1,
             },
             Tier::Over => Pass {

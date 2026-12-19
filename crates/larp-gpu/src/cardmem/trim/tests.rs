@@ -167,7 +167,7 @@ fn five_tier_age_curve_and_downward_hysteresis() {
     assert_eq!(Tier::Calm.pass().idle_ms, 300_000);
     assert_eq!(Tier::Steady.pass().idle_ms, 60_000);
     assert_eq!(Tier::Warm.pass().idle_ms, 20_000);
-    assert_eq!(Tier::Critical.pass().idle_ms, 5_000);
+    assert_eq!(Tier::Critical.pass().idle_ms, 3_000);
     assert_eq!(Tier::Over.pass().idle_ms, 2_000);
 
     let budget = 10 * GIB;
@@ -177,17 +177,17 @@ fn five_tier_age_curve_and_downward_hysteresis() {
         budget,
     };
 
-    // Upward transitions at exact thresholds 70 / 80 / 88 / 100%.
-    assert_eq!(rules::tier(&load_pct(69), Tier::Calm), Tier::Calm);
-    assert_eq!(rules::tier(&load_pct(70), Tier::Calm), Tier::Steady);
-    assert_eq!(rules::tier(&load_pct(79), Tier::Steady), Tier::Steady);
-    assert_eq!(rules::tier(&load_pct(80), Tier::Steady), Tier::Warm);
-    assert_eq!(rules::tier(&load_pct(87), Tier::Warm), Tier::Warm);
-    assert_eq!(rules::tier(&load_pct(88), Tier::Warm), Tier::Critical);
+    // Upward transitions at exact thresholds 68 / 75 / 84 / 100%.
+    assert_eq!(rules::tier(&load_pct(67), Tier::Calm), Tier::Calm);
+    assert_eq!(rules::tier(&load_pct(68), Tier::Calm), Tier::Steady);
+    assert_eq!(rules::tier(&load_pct(74), Tier::Steady), Tier::Steady);
+    assert_eq!(rules::tier(&load_pct(75), Tier::Steady), Tier::Warm);
+    assert_eq!(rules::tier(&load_pct(83), Tier::Warm), Tier::Warm);
+    assert_eq!(rules::tier(&load_pct(84), Tier::Warm), Tier::Critical);
     assert_eq!(rules::tier(&load_pct(99), Tier::Critical), Tier::Critical);
     assert_eq!(rules::tier(&load_pct(100), Tier::Critical), Tier::Over);
     // Sudden upward jump from Calm straight to Critical / Over.
-    assert_eq!(rules::tier(&load_pct(90), Tier::Calm), Tier::Critical);
+    assert_eq!(rules::tier(&load_pct(86), Tier::Calm), Tier::Critical);
     assert_eq!(rules::tier(&load_pct(102), Tier::Calm), Tier::Over);
 
     // Downward hysteresis (GAP = 4%): Over stays Over while used > target (93.75% for 10 GiB).
@@ -195,25 +195,25 @@ fn five_tier_age_curve_and_downward_hysteresis() {
     assert_eq!(rules::tier(&Load { used: target + 1, kept: 0, budget }, Tier::Over), Tier::Over);
     assert_eq!(rules::tier(&Load { used: target, kept: 0, budget }, Tier::Over), Tier::Critical);
 
-    // Critical (88%) holds down through 88 - GAP = 84%, drops at 83%.
-    assert_eq!(rules::tier(&load_pct(88 - GAP), Tier::Critical), Tier::Critical);
-    assert_eq!(rules::tier(&load_pct(88 - GAP - 1), Tier::Critical), Tier::Warm);
+    // Critical (84%) holds down through 84 - GAP = 80%, drops at 79%.
+    assert_eq!(rules::tier(&load_pct(84 - GAP), Tier::Critical), Tier::Critical);
+    assert_eq!(rules::tier(&load_pct(84 - GAP - 1), Tier::Critical), Tier::Warm);
 
-    // Warm (80%) holds down through 76%, drops at 75%.
-    assert_eq!(rules::tier(&load_pct(80 - GAP), Tier::Warm), Tier::Warm);
-    assert_eq!(rules::tier(&load_pct(80 - GAP - 1), Tier::Warm), Tier::Steady);
+    // Warm (75%) holds down through 71%, drops at 70%.
+    assert_eq!(rules::tier(&load_pct(75 - GAP), Tier::Warm), Tier::Warm);
+    assert_eq!(rules::tier(&load_pct(75 - GAP - 1), Tier::Warm), Tier::Steady);
 
-    // Steady (70%) holds down through 66%, drops at 65%.
-    assert_eq!(rules::tier(&load_pct(70 - GAP), Tier::Steady), Tier::Steady);
-    assert_eq!(rules::tier(&load_pct(70 - GAP - 1), Tier::Steady), Tier::Calm);
+    // Steady (68%) holds down through 64%, drops at 63%.
+    assert_eq!(rules::tier(&load_pct(68 - GAP), Tier::Steady), Tier::Steady);
+    assert_eq!(rules::tier(&load_pct(68 - GAP - 1), Tier::Steady), Tier::Calm);
 }
 
 #[test]
 fn byte_goal_stops_eviction_without_dumping_working_set() {
-    // 10 GiB budget at 85.25% while held in Critical (target line = 84%): goal ~= 128 MiB.
+    // 10 GiB budget at ~81.25% while held in Critical (target line = 80%): goal ~= 128 MiB.
     let budget = 10 * GIB;
-    let target_84 = (u128::from(budget) * 84 / 100) as u64;
-    let load = Load { used: target_84 + 128 * MIB, kept: 0, budget };
+    let target_80 = (u128::from(budget) * 80 / 100) as u64;
+    let load = Load { used: target_80 + 128 * MIB, kept: 0, budget };
     let g = rules::goal(&load, Tier::Critical);
     assert_eq!(g, 128 * MIB);
 
