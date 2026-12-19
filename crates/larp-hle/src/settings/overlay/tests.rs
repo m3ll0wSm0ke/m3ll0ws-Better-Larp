@@ -936,17 +936,10 @@ mod presets {
         }
 
         fn relaunched(&self) -> State {
-            self.relaunched_ignoring(&[])
-        }
-
-        fn relaunched_ignoring(&self, unknown: &[&str]) -> State {
-            let mut saved = LmbDocument::parse(&self.saved());
+            let saved = LmbDocument::parse(&self.saved());
             let known = |key: &str| self.state.opts.iter().any(|opt| opt.def.key == key);
             let ignored: Vec<String> = read_game_settings(&saved).into_iter().map(|(key, _)| key).filter(|key| !known(key)).collect();
-            assert_eq!(ignored, unknown);
-            for key in &ignored {
-                saved.remove("graphics.game", key);
-            }
+            assert_eq!(ignored, Vec::<String>::new(), "keys the menu does not know");
             reloaded(&scratch(&format!("{}-relaunched", self.name)).join("settings.ini"), &saved.serialize())
         }
 
@@ -1059,8 +1052,7 @@ mod presets {
                 let mut backend = Launched::with(&format!("preset-reload-{choice}"), &start);
                 assert!(backend.commit_preset(choice).is_ok());
                 assert_eq!(backend.saved(), after(&start, &[choice]));
-                let low_end_only: &[&str] = if choice == 1 { &["shadow_quality"] } else { &[] };
-                let relaunched = backend.relaunched_ignoring(low_end_only);
+                let relaunched = backend.relaunched();
                 let next_start: Vec<_> = relaunched.opts.iter().map(|opt| (opt.def.key, opt.wanted)).collect();
                 assert_eq!(backend.wanted(), next_start, "{}", GRAPHICS_PRESETS[usize::from(choice)]);
                 assert_eq!(backend.preset(), Some(choice));

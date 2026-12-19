@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod graphics_presets;
 pub mod lmb_config;
 mod look;
 mod menu;
