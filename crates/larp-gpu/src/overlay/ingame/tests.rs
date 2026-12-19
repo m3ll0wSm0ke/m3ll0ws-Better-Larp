@@ -52,6 +52,8 @@ fn bench_mode_is_set_by_bench_runs_only_and_the_hint_switch_only_hides_the_hint(
         vars(&[("LARP_OVERLAY_HINT", "1")]),
         vars(&[("LARP_INPUT_SCRIPT_ANCHOR", "a"), ("LARP_UPSCALER", "dlss")]),
         vars(&[("LARP_BENCHMARK", "1")]),
+        // A script that is only followed live is somebody steering a game they watch.
+        vars(&[("LARP_INPUT_SCRIPT", "empty.txt"), ("LARP_INPUT_SCRIPT_LIVE", "steps.txt")]),
     ] {
         assert!(!bench_mode(play.clone()), "{play:?}");
     }

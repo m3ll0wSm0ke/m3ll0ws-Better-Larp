@@ -102,8 +102,13 @@ static PRESENT: PresentSamples = PresentSamples {
 
 /// The environment variables that put the overlay in bench mode: nothing is
 /// drawn, neither menu opens and the pad chord never delays Start.
+///
+/// A script that is only followed live (`LARP_INPUT_SCRIPT_LIVE`, a person or a test driver
+/// steering a running game) leaves the overlay and its menus alone: somebody is watching.
 pub fn bench_mode(vars: impl IntoIterator<Item = (String, String)>) -> bool {
-    vars.into_iter().any(|(k, _)| k.starts_with("LARP_BENCH_") || k == "LARP_INPUT_SCRIPT")
+    let vars: Vec<(String, String)> = vars.into_iter().collect();
+    let live = vars.iter().any(|(k, _)| k == "LARP_INPUT_SCRIPT_LIVE");
+    vars.iter().any(|(k, _)| k.starts_with("LARP_BENCH_") || (k == "LARP_INPUT_SCRIPT" && !live))
 }
 
 /// Whether `LARP_OVERLAY_HINT=0` hides the boot hint for this run.
