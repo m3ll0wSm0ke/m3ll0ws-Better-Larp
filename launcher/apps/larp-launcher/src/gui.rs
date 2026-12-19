@@ -109,6 +109,7 @@ const OLD_CACHE: u32 = 82;
 const VERSIONS: u32 = 83;
 const VERSION_CHECK: u32 = 84;
 const VERSION_PAGE: u32 = 85;
+const MFG_GET: u32 = 86;
 const VERSION: u32 = 1000;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
@@ -216,6 +217,7 @@ enum Job {
     OldCache(u64),
     Imported(saves::ImportResult),
     Backup(Option<PathBuf>),
+    MfgUnlocker,
 }
 struct Task {
     worker: std::thread::JoinHandle<Result<Job>>,
@@ -1254,6 +1256,10 @@ impl AppState {
                 ),
                 None,
             ),
+            Job::MfgUnlocker => self.toast(
+                "MFG unlocker installed · MFG Unlocker is on Graphics, Advanced".into(),
+                None,
+            ),
             Job::Steam => {
                 self.check_steam();
                 self.first_steam = false;
@@ -1749,6 +1755,13 @@ impl AppState {
                 self.list_versions();
                 self.goto(Versions);
                 self.fetch_releases();
+            }
+            MFG_GET if self.writable() => {
+                let http = self.http.clone();
+                self.start("Downloading MFG unlocker (MB)", move |progress| {
+                    core::extras::get_mfg(&root, &*http, &progress)?;
+                    Ok(Job::MfgUnlocker)
+                })?
             }
             VERSION_CHECK => self.fetch_releases(),
             VERSION_PAGE => return Ok(Action::Draft(RELEASES.into())),

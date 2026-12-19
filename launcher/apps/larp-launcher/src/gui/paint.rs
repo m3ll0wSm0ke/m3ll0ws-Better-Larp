@@ -1207,6 +1207,15 @@ impl AppState {
             "Update or roll back",
             self.update.is_some(),
         );
+        if self.nvidia() && !core::extras::mfg_installed(&self.root) {
+            self.button(
+                p,
+                MFG_GET,
+                Rect::new(x + 616., y + 104., 300., 46.),
+                "Download MFG unlocker",
+                false,
+            );
+        }
         let cache = self.cache_dir().display().to_string();
         let overrides = self.cfg.overrides.len();
         let steam = if self.installed {

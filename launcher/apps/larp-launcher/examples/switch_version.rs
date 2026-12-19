@@ -1,8 +1,9 @@
 //! Switches an install to another version without the window, for checking release packages.
 //! Run: cargo run --release --example switch_version -- <install folder> <version> [--online]
+//! With `--mfg` in place of the version it downloads the MFG unlocker instead.
 use anyhow::{Context, Result};
 use larp_launcher::{
-    brand, discover,
+    brand, discover, extras,
     updater::{self, HttpClient, WinHttpClient},
     versions,
 };
@@ -12,6 +13,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = std::path::absolute(args.first().context("install folder")?)?;
     let wanted = args.get(1).context("version")?;
+    if wanted == "--mfg" {
+        extras::get_mfg(&root, &WinHttpClient, &AtomicUsize::new(0))?;
+        println!("MFG unlocker installed: {}", extras::mfg_installed(&root));
+        return Ok(());
+    }
     let online = if args.iter().any(|a| a == "--online") {
         updater::parse_release_list(&WinHttpClient.get_bytes(brand::LIST_API, 8 << 20)?)?
     } else {
