@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod frame_log;
 pub mod framewaits;
 pub mod framewarp;
 pub mod nr;
