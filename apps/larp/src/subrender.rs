@@ -1590,14 +1590,14 @@ fn boost_capped(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "false" | "off" | "no"))
 }
 
+/// Off unless asked for: the split threads can read stale constants, seen as flickering sand.
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_lighting_split(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+}
+
+fn parse_lighting_split(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "on" | "yes"))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -3828,6 +3828,16 @@ mod tests {
         assert_eq!(blend.0[8], (-0.25_f32).exp());
         assert_eq!(blend.0[9], (-1.0_f32).exp());
         assert_eq!(&blend.0[10..], &[0.0; 2]);
+    }
+
+    #[test]
+    fn lighting_split_defaults_off_and_accepts_explicit_opt_in() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!parse_lighting_split(raw), "{raw:?}");
+        }
+        for raw in ["1", " on ", "true", "yes"] {
+            assert!(parse_lighting_split(Some(raw)), "{raw}");
+        }
     }
 
     #[test]

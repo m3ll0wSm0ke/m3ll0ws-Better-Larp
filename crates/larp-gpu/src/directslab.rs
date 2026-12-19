@@ -1,6 +1,7 @@
 //! Sub-allocator for small CPU-visible VRAM (`GPU_UPLOAD` or verified NVAPI CVV) buffers.
 //!
-//! `LARP_FED_DIRECT=under16g` (and `auto`, the default) enables packing on
+//! Off by default: slabs can stay pinned by exported addresses and fill the
+//! video memory of smaller cards. `LARP_FED_DIRECT=under16g` (or `auto`) enables packing on
 //! adapters with less than 16 GiB of dedicated memory that advertise D3D12
 //! `GPU_UPLOAD` or have verified local-VRAM NVAPI CVV (`nvapi_cvv = on` /
 //! `LARP_CVV=1` on Win10 / pre-24H2 Win11 ReBAR RTX 30/40/50). Use `1` or `all`
@@ -368,7 +369,8 @@ impl Policy {
         ) {
             Some("0" | "off" | "false" | "no") => Self::Off,
             Some("1" | "on" | "true" | "yes" | "all") => Self::All,
-            _ => Self::Under16Gib,
+            Some(_) => Self::Under16Gib,
+            None => Self::Off,
         }
     }
 
@@ -714,7 +716,7 @@ mod tests {
                         (Some("all"), [true; 6]),
                         (Some(" UnDeR16G "), [true, true, true, false, false, false]),
                         (Some("auto"), [true, true, true, false, false, false]),
-                        (None, [true, true, true, false, false, false]),
+                        (None, [false; 6]),
                     ];
                     for (mode, enabled) in modes {
                         let policy = Policy::parse(mode.map(OsStr::new));
@@ -741,15 +743,13 @@ mod tests {
         for word in [" 1 ", " ON ", " TrUe ", " YeS ", " ALL "] {
             assert_eq!(Policy::parse(Some(OsStr::new(word))), Policy::All);
         }
-        assert_eq!(Policy::parse(None), Policy::Under16Gib);
-        for word in [" UnDeR16G ", " AuTo ", " "] {
+        assert_eq!(Policy::parse(None), Policy::Off);
+        assert_eq!(Policy::parse(Some(OsStr::new(" "))), Policy::Off);
+        for word in [" UnDeR16G ", " AuTo "] {
             assert_eq!(Policy::parse(Some(OsStr::new(word))), Policy::Under16Gib);
         }
         let default_policy = Policy::parse(None);
-        for gib in [8u64, 12] {
-            assert!(default_policy.enabled_for(Some(gib << 30), || true), "{gib} GiB should default on");
-        }
-        for gib in [16u64, 24, 32] {
+        for gib in [8u64, 12, 16, 24, 32] {
             assert!(!default_policy.enabled_for(Some(gib << 30), || true), "{gib} GiB should default off");
         }
         let capped = Policy::Under16Gib;
@@ -774,7 +774,7 @@ mod tests {
                 "{gib} GiB unverified CVV must not unlock directslab"
             );
         }
-        // >= 16 GiB stays off under default Under16Gib policy even with verified CVV, unless LARP_FED_DIRECT=1.
+        // >= 16 GiB stays off under the Under16Gib policy even with verified CVV, unless LARP_FED_DIRECT=1.
         assert!(!under16.enabled_for(Some(16 << 30), || card_mapped_supported(false, true)));
         assert!(Policy::All.enabled_for(Some(16 << 30), || card_mapped_supported(false, true)));
     }

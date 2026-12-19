@@ -1260,7 +1260,7 @@ dlc_old = 1
         assert_eq!(cfg.graphics.game["texture_quality"], "ultra");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(cfg.controls.first_person && !cfg.graphics.game.contains_key("first_person"));
-        assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(!cfg.controls.ds_speaker);
         assert!(!cfg.controls.ds_police_radio);
         assert!(cfg.controls.keyboard_driving);
@@ -1286,8 +1286,9 @@ dlc_old = 1
     #[test]
     fn migration_preserves_only_explicit_shortcut_choices() -> Result<()> {
         for (legacy, expected) in [
-            ("", "stick_clicks"),
-            ("pad_first_person = default", "stick_clicks"),
+            ("", "off"),
+            ("pad_first_person = default", "off"),
+            ("pad_first_person = stick_clicks", "stick_clicks"),
             ("pad_first_person = Off", "off"),
             ("pad_first_person = steam_grip", "steam_grip"),
         ] {

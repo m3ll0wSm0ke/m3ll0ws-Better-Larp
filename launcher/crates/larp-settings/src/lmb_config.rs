@@ -283,7 +283,7 @@ impl Default for ControlsConfig {
             native_aim: true,
             menu_mouse: true,
             first_person: false,
-            pad_first_person: "stick_clicks".into(),
+            pad_first_person: "off".into(),
             ds_haptics: true,
             ds_haptics_gain: 0,
             ds_triggers: true,
@@ -2105,13 +2105,13 @@ my_list = [\"a\", \"b\"]\n";
         let cfg = LmbConfig::default();
         assert!(cfg.controls.ds_touchpad_map);
         assert!(!cfg.controls.first_person);
-        assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(cfg.ui.pad_chord);
         let text = cfg.serialize();
         for line in [
             "ds_touchpad_map = true",
             "first_person = false",
-            "pad_first_person = \"stick_clicks\"",
+            "pad_first_person = \"off\"",
             "pad_chord = true",
         ] {
             assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
@@ -2157,7 +2157,7 @@ my_list = [\"a\", \"b\"]\n";
         assert_eq!(default.display.hdr_brightness_override(), None);
         assert!(!default.serialize().contains("hdr_brightness"));
         assert_eq!(default.graphics.sharpen_mode, "nis");
-        assert_eq!(default.controls.pad_first_person, "stick_clicks");
+        assert_eq!(default.controls.pad_first_person, "off");
 
         for (input, expected) in [
             ("0.1", 0.25),
