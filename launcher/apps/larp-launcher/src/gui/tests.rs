@@ -1068,6 +1068,19 @@ fn launching_hides_on_window_ready_and_restores_on_exit() -> Result<()> {
 }
 
 #[test]
+fn launching_stays_while_the_last_step_has_only_just_finished() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let _ = launch(&mut a);
+    // Finished cache step, no window_ready, game window not proven: do not hide yet.
+    write_logs(d.path(), "prewarm-progress.json", r#"{"phase":"loading_cache","done":5,"total":5,"pid":0}"#)?;
+    assert_eq!(poll_now(&mut a)?, Action::None);
+    assert!(a.launch.as_ref().is_some_and(|l| !l.hidden));
+    assert!(!larp_launcher::launch::process_has_visible_window(0));
+    Ok(())
+}
+
+#[test]
 fn cancel_stops_the_supervisor() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;

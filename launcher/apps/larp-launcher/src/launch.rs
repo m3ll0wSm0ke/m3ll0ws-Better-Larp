@@ -28,6 +28,52 @@ pub fn read_prewarm_progress(root: &Path) -> Option<PrewarmProgress> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// True when process `pid` owns a visible, game-sized top-level window. Used as a fallback when the
+/// engine never writes `window_ready`: the Launching dialog must not outlive a running game.
+#[cfg(windows)]
+pub fn process_has_visible_window(pid: u32) -> bool {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, RECT},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+            },
+        },
+        core::BOOL,
+    };
+    struct Search {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, param: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(param.0 as *mut Search) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        if owner == search.pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
+                && r.right - r.left >= 320
+                && r.bottom - r.top >= 240
+            {
+                search.found = true;
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    if pid == 0 {
+        return false;
+    }
+    let mut search = Search { pid, found: false };
+    // EnumWindows reports an error when the callback stops it early; the flag is what counts.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize)) };
+    search.found
+}
+#[cfg(not(windows))]
+pub fn process_has_visible_window(_pid: u32) -> bool {
+    false
+}
+
 fn same_installation(root: &Path, image: Option<&Path>) -> Result<bool> {
     let Some(path) = image.and_then(|p| p.canonicalize().ok()) else {
         eprintln!("warning: running game image could not be identified");

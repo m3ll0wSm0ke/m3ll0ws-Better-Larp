@@ -26,6 +26,7 @@ pub(crate) struct Launch {
     pub next_read: Instant,
     pub hidden: bool,
     pub canceled: bool,
+    pub progress_changed: Instant,
 }
 
 impl Launch {
@@ -37,6 +38,7 @@ impl Launch {
             next_read: Instant::now(),
             hidden: false,
             canceled: false,
+            progress_changed: Instant::now(),
         }
     }
     pub fn fraction(&self) -> Option<f32> {
