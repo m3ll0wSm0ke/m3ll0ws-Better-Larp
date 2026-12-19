@@ -389,8 +389,9 @@ unsafe extern "system" fn ui_fade_set(obj: usize, channel: u32, duration: f32) {
 unsafe extern "system" fn update(component: *mut u8) {
     let original =
         unsafe { std::mem::transmute::<usize, Lifecycle>(ORIGINAL_UPDATE.load(Ordering::Acquire)) };
-    unsafe { original(component) };
+    // Before the title's update: a close inside it must have the last word.
     SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
+    unsafe { original(component) };
     super::sync_menu_fg_pause();
     let provider = component.wrapping_add(COMPONENT_PROVIDER) as usize;
     if !larp_gpu::frame::window_focused() {

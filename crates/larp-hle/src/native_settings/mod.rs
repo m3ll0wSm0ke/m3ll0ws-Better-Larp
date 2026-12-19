@@ -28,11 +28,37 @@ pub(crate) fn flush_staged_reset() {
 /// Frontend menus, and opaque Settings while restoring FG immediately when Live
 /// Preview is active or gameplay resumes.
 pub(crate) fn sync_menu_fg_pause() {
-    use larp_ingame_ui::GamePauseState;
-    let pause = crate::mousehook::pause_state();
-    let in_menu = matches!(pause, GamePauseState::NativePauseMenu | GamePauseState::Frontend)
-        || settings_open();
-    larp_gpu::slfg::set_menu_fg_pause(in_menu && !preview_active());
+    larp_gpu::slfg::set_menu_fg_pause(menu_pauses_fg(
+        crate::mousehook::pause_state(),
+        settings_open(),
+        preview_active(),
+    ));
+}
+
+/// Gameplay always runs frame generation: a Settings flag left set after the
+/// screen closed must not keep it paused for the rest of the session.
+fn menu_pauses_fg(pause: larp_ingame_ui::GamePauseState, settings: bool, preview: bool) -> bool {
+    use larp_ingame_ui::GamePauseState::{Cutscene, Frontend, Loading, NativePauseMenu, Playing};
+    !preview
+        && match pause {
+            NativePauseMenu | Frontend => true,
+            Loading => settings,
+            Playing | Cutscene => false,
+        }
+}
+
+#[cfg(test)]
+#[test]
+fn a_stale_settings_flag_never_pauses_frame_generation_in_gameplay() {
+    use larp_ingame_ui::GamePauseState::{Frontend, Loading, NativePauseMenu, Playing};
+    assert!(!menu_pauses_fg(Playing, true, false), "stale flag after closing Settings");
+    assert!(!menu_pauses_fg(Playing, false, false));
+    for menu in [NativePauseMenu, Frontend] {
+        assert!(menu_pauses_fg(menu, false, false));
+        assert!(!menu_pauses_fg(menu, true, true), "Live Preview shows the scene");
+    }
+    assert!(menu_pauses_fg(Loading, true, false));
+    assert!(!menu_pauses_fg(Loading, false, false));
 }
 
 use larp_loader::{LoadedImage, detour};
