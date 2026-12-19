@@ -158,16 +158,41 @@ pub fn mfg_loaded() -> bool {
 
 /// Whether MFG Unlocker is asked for: `LARP_MFG_UNLOCKER=1`/`true`/`on` (the
 /// environment's, or the settings menu's start option) or
-/// `LARP_MFG_UNLOCKER_DLL`.
+/// `LARP_MFG_UNLOCKER_DLL`; under auto, an installed unlocker on the cards
+/// that cannot run DLSS frame generation without it ([`auto_needs_unlocker`]).
 fn mfg_asked() -> bool {
     mfg_asked_with(
         std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()),
         larp_hle::mfg::mode(),
+        || {
+            let var = |name: &str| std::env::var(name).unwrap_or_default();
+            auto_needs_unlocker(&var("LARP_FRAME_GENERATION"), &var("LARP_FRAME_GENERATOR"), &var("LARP_FG_BACKEND"))
+                && larp_hle::mfg::arch() == larp_hle::mfg::Arch::AmpereTuring
+                // A `winmm.dll` beside larp.exe may be any proxy, so auto does not count it.
+                && mfg_candidates().iter().any(|p| {
+                    p.parent().and_then(|d| d.file_name()).is_some_and(|d| d != "bin") && p.is_file()
+                })
+        },
     )
 }
 
-fn mfg_asked_with(explicit_dll: bool, mode: larp_hle::mfg::Mode) -> bool {
-    explicit_dll || mode == larp_hle::mfg::Mode::On
+fn mfg_asked_with(explicit_dll: bool, mode: larp_hle::mfg::Mode, auto: impl FnOnce() -> bool) -> bool {
+    use larp_hle::mfg::Mode;
+    explicit_dll
+        || match mode {
+            Mode::On => true,
+            Mode::Off => false,
+            Mode::Auto => auto(),
+        }
+}
+
+/// Whether the start settings ask for DLSS frame generation through Streamline, the only way the
+/// unlocker works. The values are the variables' own.
+fn auto_needs_unlocker(generation: &str, generator: &str, backend: &str) -> bool {
+    let is = |v: &str, names: &[&str]| names.iter().any(|n| v.trim().eq_ignore_ascii_case(n));
+    !is(generation, &["", "off", "0", "1", "1x", "default", "false"])
+        && is(generator, &["", "dlss", "default"])
+        && !is(backend, &["ngx", "skodar"])
 }
 
 static SKODAR_AT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1102,13 +1127,22 @@ mod fg_choice_tests {
     }
 
     #[test]
-    fn only_an_explicit_request_loads_an_external_unlocker() {
+    fn an_external_unlocker_loads_when_asked_for_or_when_auto_needs_it() {
         use larp_hle::mfg::Mode;
-        assert!(!mfg_asked_with(false, Mode::Auto));
-        assert!(!mfg_asked_with(false, Mode::Off));
-        assert!(mfg_asked_with(false, Mode::On));
-        assert!(mfg_asked_with(true, Mode::Auto));
-        assert!(mfg_asked_with(true, Mode::Off));
+        let (yes, no) = (|| true, || false);
+        assert!(!mfg_asked_with(false, Mode::Auto, no));
+        assert!(mfg_asked_with(false, Mode::Auto, yes));
+        assert!(!mfg_asked_with(false, Mode::Off, yes));
+        assert!(mfg_asked_with(false, Mode::On, no));
+        assert!(mfg_asked_with(true, Mode::Auto, no));
+        assert!(mfg_asked_with(true, Mode::Off, no));
+        assert!(auto_needs_unlocker("2x", "dlss", "streamline"));
+        assert!(auto_needs_unlocker("2x", "", ""));
+        assert!(!auto_needs_unlocker("off", "dlss", "streamline"));
+        assert!(!auto_needs_unlocker("", "dlss", "streamline"));
+        assert!(!auto_needs_unlocker("2x", "fsr", "streamline"));
+        assert!(!auto_needs_unlocker("2x", "skodar", ""));
+        assert!(!auto_needs_unlocker("2x", "dlss", "ngx"));
     }
 
     #[test]
