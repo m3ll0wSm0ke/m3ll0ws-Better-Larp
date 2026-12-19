@@ -8,7 +8,7 @@
 //!   `true`/`false`/`on`/`off`/`1`/`0` booleans, and preserves unknown keys and sections
 //!   losslessly.
 
-use crate::Map;
+use crate::{Map, graphics_presets};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -695,116 +695,9 @@ impl LmbConfig {
             return Ok(());
         }
 
-        const HIGH_END_GAME: &[(&str, &str)] = &[
-            ("particle_quality", "ultra"),
-            ("subsurface_scatter_quality", "ultra"),
-            ("tessellation", "ultra"),
-            ("texture_quality", "ultra"),
-            ("volumetrics_quality", "ultra"),
-            ("water_quality", "high"),
-            ("async_compute_enabled", "off"),
-            ("damage_models_enabled", "on"),
-            ("decal_quality", "ultra"),
-            ("deepsurface_quality", "ultra"),
-            ("fur_display_quality", "ultra"),
-            ("hair_gpu_memory_budget", "ultra"),
-            ("hair_simulation_quality", "ultra"),
-            ("tex_lod_scale_global", "4"),
-            ("tex_lod_scale_mat_high", "1"),
-            ("tex_lod_scale_mat_med", "2"),
-            ("tex_lod_scale_mat_low", "2"),
-            ("tex_lod_scale_buildings", "2"),
-            ("tex_lod_scale_objects", "2"),
-            ("tex_lod_scale_hd", "4"),
-            ("tex_lod_scale_orphan_hd", "4"),
-            ("tex_lod_scale_lod", "8"),
-            ("tex_lod_scale_slod1", "16"),
-            ("tex_lod_scale_slod2", "32"),
-            ("tex_lod_scale_slod3", "64"),
-            ("tex_lod_scale_slod4", "128"),
-            ("small_cull_threshold", "4"),
-            ("max_tex_upgrades_per_frame", "40"),
-            ("texture_streaming_quality", "ultra"),
-            ("ped_max_texture_quality", "ultra"),
-            ("ped_prop_max_texture_quality", "ultra"),
-            ("pom_quality", "ultra"),
-            ("shadow_alpha_shadow_quality", "ultra"),
-            ("shadow_grass_shadows", "ultra"),
-            ("shadow_long_shadows", "on"),
-            ("shadow_particle_shadows", "on"),
-            ("ssro_sample_count", "8"),
-            ("vehicle_lod_bias", "-0.5"),
-            ("vehicle_max_texture_quality", "ultra"),
-            ("vehicle_hd_count", "8"),
-            ("volumetrics_lighting_quality", "ultra"),
-            ("volumetrics_raymarch_resolution_unclamped", "on"),
-            ("water_lighting_quality", "ultra"),
-            ("water_simulation_quality", "ultra"),
-            ("water_surface_wave_sim_quality", "ultra"),
-            ("water_tessellation_quality", "ultra"),
-            ("weapon_max_texture_quality", "ultra"),
-            ("vrs_enabled", "off"),
-            ("timecycle_quality", "ultra"),
-            ("manual_mip_bias", "0"),
-            ("bvh_quality", "ultra+"),
-            ("directional_shadow_quality", "ultra"),
-            ("local_shadow_quality", "ultra"),
-            ("shadow_soft_shadows", "ultra"),
-        ];
-        const PS5_PRO_GAME: &[(&str, &str)] = &[
-            ("lighting_quality", "high"),
-            ("particle_quality", "high"),
-            ("subsurface_scatter_quality", "high"),
-            ("tessellation", "high"),
-            ("texture_quality", "high"),
-            ("volumetrics_quality", "medium"),
-            ("water_quality", "high"),
-            ("async_compute_enabled", "off"),
-            ("damage_models_enabled", "on"),
-            ("decal_quality", "high"),
-            ("decoration_resolution_shift", "0"),
-            ("deepsurface_quality", "high"),
-            ("fur_display_quality", "high"),
-            ("hair_gpu_memory_budget", "high"),
-            ("hair_simulation_quality", "high"),
-            ("texture_streaming_quality", "medium"),
-            ("ped_max_texture_quality", "high"),
-            ("ped_prop_max_texture_quality", "high"),
-            ("pom_quality", "high"),
-            ("shadow_alpha_shadow_quality", "high"),
-            ("shadow_alpha_tinted_shadows", "on"),
-            ("shadow_grass_shadows", "high"),
-            ("shadow_long_shadows", "on"),
-            ("shadow_particle_shadows", "on"),
-            ("vehicle_max_texture_quality", "ultra"),
-            ("vehicle_hd_count", "2"),
-            ("volumetrics_lighting_quality", "medium"),
-            ("volumetrics_raymarch_resolution_unclamped", "on"),
-            ("water_lighting_quality", "high"),
-            ("water_simulation_quality", "high"),
-            ("water_surface_wave_sim_quality", "high"),
-            ("weapon_max_texture_quality", "medium"),
-            ("map_msaa", "on"),
-            ("vrs_enabled", "off"),
-            ("timecycle_quality", "medium"),
-            ("bvh_quality", "ultra"),
-            ("rt_directional_shadows", "low"),
-            ("rt_lod_light_shadows", "on"),
-            ("rt_dynamic_shadows", "on"),
-            ("global_illumination_quality", "high"),
-            ("reflection_quality", "high"),
-            ("mirror_quality", "high"),
-            ("directional_shadow_quality", "high"),
-            ("local_shadow_quality", "high"),
-            ("shadow_soft_shadows", "high"),
-            ("directional_screen_space_shadow_quality", "2"),
-        ];
         // Reset only preset-owned keys. Visual preferences such as motion blur
         // share this table with the preset's quality overrides.
-        for &(key, _) in HIGH_END_GAME.iter().chain(PS5_PRO_GAME) {
-            self.graphics.game.remove(key);
-        }
-        for key in ["shadow_quality", "sync_interval", "alpha_transmission"] {
+        for key in graphics_presets::owned_game_keys() {
             self.graphics.game.remove(key);
         }
         self.graphics.tree_tessellation_enabled = false;
@@ -820,76 +713,22 @@ impl LmbConfig {
         self.graphics.dlss_preset = "default".into();
         self.graphics.vram_limit = "off".into();
 
-        match profile {
-            "low-end" => {
-                self.meta.console = "series-s".into();
-                self.display.frame_rate = 30;
-                self.graphics.upscaler = "dlss".into();
-                self.graphics.upscaler_mode = "perf".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "off".into();
-                self.graphics.reflex = "on".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "off".into();
-            }
-            "series-s" => {
-                self.meta.console = "series-s".into();
-                self.display.frame_rate = 0;
-                self.graphics.upscaler = "dlss".into();
-                self.graphics.upscaler_mode = "balanced".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "off".into();
-                self.graphics.reflex = "on".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-            }
-            "series-x" => {
-                self.meta.console = "series-x".into();
-                self.display.frame_rate = 0;
-                self.graphics.upscaler = "dlss".into();
-                self.graphics.upscaler_mode = "quality".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "off".into();
-                self.graphics.reflex = "boost".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-            }
-            "ps5-pro" => {
-                self.meta.console = "series-x".into();
-                self.display.frame_rate = 0;
-                self.graphics.upscaler = "dlss-rr".into();
-                self.graphics.upscaler_mode = "balanced".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "off".into();
-                self.graphics.reflex = "boost".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-                self.graphics.game.extend(
-                    PS5_PRO_GAME
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-            }
-            "high-end" => {
-                self.meta.console = "series-x".into();
-                self.display.frame_rate = 0;
-                self.graphics.upscaler = "dlss-rr".into();
-                self.graphics.upscaler_mode = "balanced".into();
-                self.graphics.frame_generator = "dlss".into();
-                self.graphics.frame_generation = "off".into();
-                self.graphics.reflex = "boost".into();
-                self.graphics.low_memory = "auto".into();
-                self.graphics.ui_half = "default".into();
-                // NOTE: Deliberately omits sync_interval = 2 (conflicts with FG 2x)
-                // and omits clamped alpha_transmission = ultra!
-                self.graphics.game.extend(
-                    HIGH_END_GAME
-                        .iter()
-                        .map(|&(key, value)| (key.into(), value.into())),
-                );
-            }
-            _ => unreachable!(),
-        }
+        let preset = graphics_presets::GRAPHICS_PRESET_TABLE
+            .iter()
+            .find(|p| p.name == profile)
+            .ok_or_else(|| anyhow::anyhow!("No preset table for {profile}"))?;
+        self.meta.console = preset.console.into();
+        self.display.frame_rate = preset.frame_rate;
+        self.graphics.upscaler = preset.upscaler.into();
+        self.graphics.upscaler_mode = preset.upscaler_mode.into();
+        self.graphics.frame_generator = "dlss".into();
+        self.graphics.frame_generation = "off".into();
+        self.graphics.reflex = preset.reflex.into();
+        self.graphics.low_memory = "auto".into();
+        self.graphics.ui_half = preset.ui_half.into();
+        self.graphics
+            .game
+            .extend(preset.game.iter().map(|&(key, value)| (key.into(), value.into())));
         self.dedup_canonical_game_keys();
         Ok(())
     }

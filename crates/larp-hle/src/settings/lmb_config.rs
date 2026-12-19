@@ -12,6 +12,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::graphics_presets;
+
 /// Canonical section ordering for deterministic TOML output.
 pub const CANONICAL_SECTIONS: &[&str] = &[
     "meta",
@@ -1735,61 +1737,6 @@ pub(super) fn graphics_preset_choice(doc: &LmbDocument) -> u8 {
     name.and_then(|name| GRAPHICS_PRESETS.iter().position(|preset| *preset == name)).map_or(0, |index| index as u8)
 }
 
-struct GraphicsPreset {
-    name: &'static str,
-    console: &'static str,
-    frame_rate: i64,
-    upscaler: &'static str,
-    upscaler_mode: &'static str,
-    frame_generation: &'static str,
-    reflex: &'static str,
-    low_memory: &'static str,
-    ui_half: &'static str,
-    stream_budget: i64,
-    card_budget: i64,
-    game: &'static [(&'static str, &'static str)],
-}
-
-const HIGH_END_GAME: &[(&str, &str)] = &[
-    ("particle_quality", "ultra"),
-    ("subsurface_scatter_quality", "ultra"),
-    ("tessellation", "ultra"),
-    ("texture_quality", "ultra"),
-    ("volumetrics_quality", "ultra"),
-    ("water_quality", "high"),
-    ("decal_quality", "ultra"),
-    ("deepsurface_quality", "high"),
-    ("fur_display_quality", "ultra"),
-    ("hair_gpu_memory_budget", "ultra"),
-    ("hair_simulation_quality", "ultra"),
-    ("texture_streaming_quality", "ultra"),
-    ("ped_max_texture_quality", "ultra"),
-    ("ped_prop_max_texture_quality", "ultra"),
-    ("pom_quality", "ultra"),
-    ("shadow_alpha_shadow_quality", "ultra"),
-    ("shadow_grass_shadows", "ultra"),
-    ("shadow_long_shadows", "on"),
-    ("shadow_particle_shadows", "on"),
-    ("ssro_sample_count", "8"),
-    ("vehicle_lod_bias", "-0.5"),
-    ("vehicle_max_texture_quality", "ultra"),
-    ("vehicle_hd_count", "8"),
-    ("volumetrics_lighting_quality", "ultra"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
-    ("water_lighting_quality", "ultra"),
-    ("water_simulation_quality", "ultra"),
-    ("water_surface_wave_sim_quality", "ultra"),
-    ("water_tessellation_quality", "ultra"),
-    ("weapon_max_texture_quality", "ultra"),
-    ("timecycle_quality", "ultra"),
-    ("bvh_quality", "ultra+"),
-    ("directional_shadow_quality", "ultra"),
-    ("local_shadow_quality", "ultra"),
-    ("shadow_soft_shadows", "ultra"),
-];
-
-const PRESET_GAME_RESETS: [&str; 3] = ["shadow_quality", "sync_interval", "alpha_transmission"];
-
 const PRESET_CANONICAL_GAME_KEYS: [&str; 8] = [
     "frame_rate",
     "upscaler",
@@ -1814,81 +1761,8 @@ const PRESET_START_KEYS: [&str; 10] = [
     "weather_fix",
 ];
 
-const GRAPHICS_PRESET_TABLE: [GraphicsPreset; 5] = [
-    GraphicsPreset {
-        name: "low-end",
-        console: "series-s",
-        frame_rate: 30,
-        upscaler: "dlss",
-        upscaler_mode: "perf",
-        frame_generation: "off",
-        reflex: "on",
-        low_memory: "on",
-        ui_half: "half",
-        stream_budget: 4096,
-        card_budget: 512,
-        game: &[("texture_quality", "medium"), ("shadow_quality", "low"), ("volumetrics_quality", "low")],
-    },
-    GraphicsPreset {
-        name: "series-s",
-        console: "series-s",
-        frame_rate: 0,
-        upscaler: "dlss",
-        upscaler_mode: "balanced",
-        frame_generation: "off",
-        reflex: "on",
-        low_memory: "auto",
-        ui_half: "default",
-        stream_budget: 0,
-        card_budget: 0,
-        game: &[("texture_quality", "high")],
-    },
-    GraphicsPreset {
-        name: "series-x",
-        console: "series-x",
-        frame_rate: 0,
-        upscaler: "dlss",
-        upscaler_mode: "quality",
-        frame_generation: "off",
-        reflex: "on",
-        low_memory: "auto",
-        ui_half: "default",
-        stream_budget: 0,
-        card_budget: 0,
-        game: &[("texture_quality", "high")],
-    },
-    GraphicsPreset {
-        name: "ps5-pro",
-        console: "series-x",
-        frame_rate: 0,
-        upscaler: "dlss-rr",
-        upscaler_mode: "quality",
-        frame_generation: "off",
-        reflex: "boost",
-        low_memory: "auto",
-        ui_half: "default",
-        stream_budget: 0,
-        card_budget: 0,
-        game: &[("texture_quality", "ultra"), ("bvh_quality", "high")],
-    },
-    GraphicsPreset {
-        name: "high-end",
-        console: "series-x",
-        frame_rate: 0,
-        upscaler: "dlss-rr",
-        upscaler_mode: "balanced",
-        frame_generation: "off",
-        reflex: "boost",
-        low_memory: "auto",
-        ui_half: "default",
-        stream_budget: 0,
-        card_budget: 0,
-        game: HIGH_END_GAME,
-    },
-];
-
 fn preset_game_resets() -> impl Iterator<Item = &'static str> {
-    HIGH_END_GAME.iter().map(|&(key, _)| key).chain(PRESET_GAME_RESETS).chain(PRESET_CANONICAL_GAME_KEYS)
+    graphics_presets::owned_game_keys().chain(PRESET_CANONICAL_GAME_KEYS)
 }
 
 pub(super) fn graphics_preset_game_keys() -> impl Iterator<Item = &'static str> {
@@ -1918,14 +1792,14 @@ pub(super) fn apply_graphics_preset(doc: &mut LmbDocument, profile: &str) -> boo
     };
     let text = |value: &str| LmbValue::Str(value.to_owned());
     doc.set("meta", "profile", text(name));
-    let Some(preset) = GRAPHICS_PRESET_TABLE.iter().find(|preset| preset.name == name) else {
+    let Some(preset) = graphics_presets::GRAPHICS_PRESET_TABLE.iter().find(|preset| preset.name == name) else {
         return true;
     };
     for key in preset_game_resets() {
         doc.remove("graphics.game", key);
     }
     doc.set("meta", "console", text(preset.console));
-    doc.set("display", "frame_rate", LmbValue::Int(preset.frame_rate));
+    doc.set("display", "frame_rate", LmbValue::Int(i64::from(preset.frame_rate)));
     doc.set("graphics", "upscaler", text(preset.upscaler));
     doc.set("graphics", "upscaler_mode", text(preset.upscaler_mode));
     if preset.upscaler == "dlss-rr" {
@@ -1937,12 +1811,12 @@ pub(super) fn apply_graphics_preset(doc: &mut LmbDocument, profile: &str) -> boo
         doc.set("graphics", "rr_mode", text(kept.as_deref().unwrap_or("balanced")));
     }
     doc.set("graphics", "frame_generator", text("dlss"));
-    doc.set("graphics", "frame_generation", text(preset.frame_generation));
+    doc.set("graphics", "frame_generation", text("off"));
     doc.set("graphics", "reflex", text(preset.reflex));
-    doc.set("graphics", "low_memory", text(preset.low_memory));
+    doc.set("graphics", "low_memory", text("auto"));
     doc.set("graphics", "ui_half", text(preset.ui_half));
-    doc.set("graphics", "stream_budget", LmbValue::Int(preset.stream_budget));
-    doc.set("graphics", "card_budget", LmbValue::Int(preset.card_budget));
+    doc.set("graphics", "stream_budget", LmbValue::Int(0));
+    doc.set("graphics", "card_budget", LmbValue::Int(0));
     doc.set("graphics", "tree_tessellation_enabled", LmbValue::Bool(false));
     doc.set("graphics", "rt_ultra", text("off"));
     doc.set("graphics", "rt_gi_ultra", LmbValue::Bool(false));
@@ -2994,6 +2868,8 @@ vignette = true
         );
     }
 
+    use super::graphics_presets::{HIGH_END_GAME, PS5_PRO_GAME};
+
     const PRESET_SEEDS: [(&str, &str); 2] = [
         (include_str!("preset_parity/seed_s.toml"), include_str!("preset_parity/launcher_s.txt")),
         (include_str!("preset_parity/seed_x.toml"), include_str!("preset_parity/launcher_x.txt")),
@@ -3035,7 +2911,7 @@ vignette = true
                 .flat_map(|profile| preset_changes(seed, profile))
                 .collect();
             let theirs: Vec<&str> = launcher.lines().collect();
-            assert_eq!(theirs.len(), if seed.contains("console = \"series-s\"") { 295 } else { 292 });
+            assert_eq!(theirs.len(), if seed.contains("console = \"series-s\"") { 328 } else { 325 });
             assert_eq!(ours, theirs);
         }
     }
@@ -3044,15 +2920,16 @@ vignette = true
     fn every_graphics_preset_writes_its_launcher_fields_into_an_empty_file() {
         let shared = "tree_tessellation_enabled = false\nrt_ultra = \"off\"\nrt_gi_ultra = false\nrr_rt_blend = \"default\"\n\
                       hair_tile_shadows = true\naniso_16 = true\nweather_fix = true\ndlss_preset = \"default\"\nvram_limit = \"off\"\n";
-        let high_end: String = HIGH_END_GAME.iter().map(|(key, value)| format!("{key} = \"{value}\"\n")).collect();
+        let lines = |game: &[(&str, &str)]| -> String { game.iter().map(|(key, value)| format!("{key} = \"{value}\"\n")).collect() };
+        let (high_end, ps5_pro) = (lines(HIGH_END_GAME), lines(PS5_PRO_GAME));
         for (profile, console, frame_rate, graphics, game) in [
             (
                 "low-end",
                 "series-s",
                 30,
                 "upscaler = \"dlss\"\nupscaler_mode = \"perf\"\nframe_generator = \"dlss\"\nframe_generation = \"off\"\nreflex = \"on\"\n\
-                 low_memory = \"on\"\nui_half = \"half\"\nstream_budget = 4096\ncard_budget = 512\n",
-                "texture_quality = \"medium\"\nshadow_quality = \"low\"\nvolumetrics_quality = \"low\"\n",
+                 low_memory = \"auto\"\nui_half = \"off\"\nstream_budget = 0\ncard_budget = 0\n",
+                "",
             ),
             (
                 "series-s",
@@ -3060,23 +2937,23 @@ vignette = true
                 0,
                 "upscaler = \"dlss\"\nupscaler_mode = \"balanced\"\nframe_generator = \"dlss\"\nframe_generation = \"off\"\nreflex = \"on\"\n\
                  low_memory = \"auto\"\nui_half = \"default\"\nstream_budget = 0\ncard_budget = 0\n",
-                "texture_quality = \"high\"\n",
+                "",
             ),
             (
                 "series-x",
                 "series-x",
                 0,
-                "upscaler = \"dlss\"\nupscaler_mode = \"quality\"\nframe_generator = \"dlss\"\nframe_generation = \"off\"\nreflex = \"on\"\n\
+                "upscaler = \"dlss\"\nupscaler_mode = \"quality\"\nframe_generator = \"dlss\"\nframe_generation = \"off\"\nreflex = \"boost\"\n\
                  low_memory = \"auto\"\nui_half = \"default\"\nstream_budget = 0\ncard_budget = 0\n",
-                "texture_quality = \"high\"\n",
+                "",
             ),
             (
                 "ps5-pro",
                 "series-x",
                 0,
-                "upscaler = \"dlss-rr\"\nupscaler_mode = \"quality\"\nrr_mode = \"balanced\"\nframe_generator = \"dlss\"\n\
+                "upscaler = \"dlss-rr\"\nupscaler_mode = \"balanced\"\nrr_mode = \"balanced\"\nframe_generator = \"dlss\"\n\
                  frame_generation = \"off\"\nreflex = \"boost\"\nlow_memory = \"auto\"\nui_half = \"default\"\nstream_budget = 0\ncard_budget = 0\n",
-                "texture_quality = \"ultra\"\nbvh_quality = \"high\"\n",
+                ps5_pro.as_str(),
             ),
             (
                 "high-end",
@@ -3095,7 +2972,7 @@ vignette = true
             assert!(apply_graphics_preset(&mut doc, profile));
             assert_eq!(entries(&LmbDocument::parse(&doc.serialize())), entries(&expected), "{profile}");
         }
-        assert_eq!(HIGH_END_GAME.len(), 35);
+        assert_eq!((HIGH_END_GAME.len(), PS5_PRO_GAME.len()), (54, 46));
         assert!(HIGH_END_GAME.iter().all(|(key, _)| !matches!(*key, "sync_interval" | "alpha_transmission")));
     }
 
@@ -3118,7 +2995,6 @@ vignette = true
                 ("hdr_vignette", "s:0.50".to_owned()),
                 ("motion_blur", "s:on".to_owned()),
                 ("motion_blur_scale", "s:0.5".to_owned()),
-                ("texture_quality", "s:high".to_owned()),
             ]
         );
         let saved = entries(&doc);
