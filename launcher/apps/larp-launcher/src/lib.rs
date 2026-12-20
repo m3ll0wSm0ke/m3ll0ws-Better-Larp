@@ -298,6 +298,18 @@ pub mod steam_shortcut;
 
 mod nvidia;
 
+/// The launcher's own name from 1.0 on (owner, 2026-12-20). Releases also carry `larp-launcher.exe`, the same program,
+/// so older launchers can update to them and older shortcuts keep working.
+pub const LAUNCHER_EXE: &str = "Better-Larp-Launcher.exe";
+/// The launcher's name before 1.0.
+pub const OLD_LAUNCHER_EXE: &str = "larp-launcher.exe";
+
+/// The launcher to start in `root`: `Better-Larp-Launcher.exe` when it is there, else `larp-launcher.exe`.
+pub fn launcher_exe(root: &Path) -> PathBuf {
+    let new = root.join(LAUNCHER_EXE);
+    if new.is_file() { new } else { root.join(OLD_LAUNCHER_EXE) }
+}
+
 /// Return the active launcher executable path under `root`, supporting renamed binaries
 /// (e.g. `Play GTA VI.exe`) while falling back to `root/larp-launcher.exe` when running
 /// from a test harness outside `root`.
@@ -311,7 +323,12 @@ pub fn current_launcher_exe(root: &Path) -> PathBuf {
         && let (Ok(canon_root), Ok(canon_cur)) = (root.canonicalize(), cur.canonicalize())
         && canon_cur.parent() == Some(canon_root.as_path())
     {
-        return root.join(cur.file_name().unwrap());
+        // Started as larp-launcher.exe (an old shortcut) in a 1.0 install: the new name is the one to point at.
+        let name = cur.file_name().unwrap();
+        if name.eq_ignore_ascii_case(OLD_LAUNCHER_EXE) && root.join(LAUNCHER_EXE).is_file() {
+            return root.join(LAUNCHER_EXE);
+        }
+        return root.join(name);
     }
-    root.join("larp-launcher.exe")
+    launcher_exe(root)
 }

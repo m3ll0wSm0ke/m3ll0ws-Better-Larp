@@ -2353,7 +2353,7 @@ mod tests {
         status.fg = FgHealth::Active;
         status.fg_factor = 4;
         status.fg_name = "Skodar";
-        status.specs = Line::format(format_args!("RTX 5090 | drv 621.01 | v0.7.0 | 3840x2160 | DLSS + Skodar 4x"));
+        status.specs = Line::format(format_args!("RTX 5090 | drv 621.01 | Better 1.0 | 3840x2160 | DLSS + Skodar 4x"));
 
         let stats = PerfStats {
             samples: 60,

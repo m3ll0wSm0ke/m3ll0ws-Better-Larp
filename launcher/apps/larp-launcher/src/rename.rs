@@ -45,6 +45,7 @@ fn plain(path: &Path) -> bool {
 }
 
 pub fn batch(parent_pid: u32, old: &Path, new: &Path, shortcuts: &Path) -> String {
+    let exe = crate::launcher_exe(old).file_name().map_or_else(|| crate::OLD_LAUNCHER_EXE.into(), |n| n.to_string_lossy().into_owned());
     let (old, new, shortcuts) = (old.display(), new.display(), shortcuts.display());
     [
         "@echo off".to_string(),
@@ -64,10 +65,10 @@ pub fn batch(parent_pid: u32, old: &Path, new: &Path, shortcuts: &Path) -> Strin
         "goto try".into(),
         ":moved".into(),
         format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{shortcuts}\" -Old \"%OLD%\" -New \"%NEW%\" >nul 2>&1"),
-        "start \"\" /D \"%NEW%\" \"%NEW%\\larp-launcher.exe\"".into(),
+        format!("start \"\" /D \"%NEW%\" \"%NEW%\\{exe}\""),
         "goto done".into(),
         ":failed".into(),
-        "start \"\" /D \"%OLD%\" \"%OLD%\\larp-launcher.exe\"".into(),
+        format!("start \"\" /D \"%OLD%\" \"%OLD%\\{exe}\""),
         ":done".into(),
         format!("del \"{shortcuts}\" >nul 2>&1"),
         "(goto) 2>nul & del \"%~f0\"".into(),

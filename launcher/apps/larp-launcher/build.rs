@@ -6,7 +6,7 @@ use std::{
 
 const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="0.7.0.0" processorArchitecture="amd64" name="m3ll0w.BetterLarpLauncher" type="win32"/>
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="m3ll0w.BetterLarpLauncher" type="win32"/>
   <description>m3ll0w's Better Larp Launcher</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -42,11 +42,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "m3ll0w\0"
       VALUE "FileDescription", "m3ll0w's Better Larp Launcher\0"
-      VALUE "FileVersion", "0.7.0.0\0"
+      VALUE "FileVersion", "1.0.0.0\0"
       VALUE "InternalName", "larp-launcher\0"
       VALUE "OriginalFilename", "larp-launcher.exe\0"
       VALUE "ProductName", "m3ll0w's Better Larp\0"
-      VALUE "ProductVersion", "0.7.0\0"
+      VALUE "ProductVersion", "1.0\0"
     END
   END
   BLOCK "VarFileInfo"

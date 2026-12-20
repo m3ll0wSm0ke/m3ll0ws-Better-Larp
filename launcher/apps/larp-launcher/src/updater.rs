@@ -239,7 +239,7 @@ fn winhttp_get(
         }
         full_path.push(0);
 
-        let ua: Vec<u16> = "Better-Larp-Launcher/0.7.0\0".encode_utf16().collect();
+        let ua: Vec<u16> = "Better-Larp-Launcher/1.0\0".encode_utf16().collect();
         let h_session = p_open(
             ua.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -701,7 +701,8 @@ pub fn apply_staged_update(
         for (rel, hash) in &installed {
             let path = inside(root, rel)?;
             let known = names.contains(&rel.to_string_lossy().replace('\\', "/").to_lowercase());
-            let launcher = rel.as_os_str().eq_ignore_ascii_case("larp-launcher.exe");
+            let launcher = rel.as_os_str().eq_ignore_ascii_case(crate::OLD_LAUNCHER_EXE)
+                || rel.as_os_str().eq_ignore_ascii_case(crate::LAUNCHER_EXE);
             // Only untouched files of the old release go; anything changed is not ours to delete. Pictures always stay:
             // the player may have had the same one before it was shipped.
             if !known && !launcher && !is_artwork_path(rel) && path.is_file() && file_sha(&path)? == *hash {

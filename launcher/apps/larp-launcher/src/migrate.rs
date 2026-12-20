@@ -838,7 +838,7 @@ fn migrate_from_legacy_locked(
                         if b {
                             report.tree_tess_carryover = true;
                             report.warnings.push(
-                                "Detected carried-over tree_tessellation_enabled = true from v0.6 settings.ini; disabling it is strongly recommended for v0.7.0."
+                                "Detected carried-over tree_tessellation_enabled = true from v0.6 settings.ini; turning it off is strongly recommended."
                                     .into(),
                             );
                         }
@@ -1094,7 +1094,7 @@ pub fn check_and_quarantine_shader_replace(
     let manifest_path = sr_dir.join("MANIFEST.json");
     let reason: Option<String> = if !manifest_path.is_file() {
         Some(format!(
-            "Found {} .dxil shader override(s) without a v0.7.0 MANIFEST.json (likely left over from an older release).",
+            "Found {} .dxil shader override(s) without a current MANIFEST.json (likely left over from an older release).",
             dxil_files.len()
         ))
     } else {
