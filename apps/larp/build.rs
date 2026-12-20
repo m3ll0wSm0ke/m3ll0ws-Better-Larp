@@ -41,7 +41,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         // The settings for the multiplayer mod's menu (`src/menu_api.rs`).
-        for name in ["LarpMenuVersion", "LarpMenuClaim", "LarpMenuAsked", "LarpSettingLine", "LarpSettingChange", "LarpNeuralStatus", "LarpOpenAchievements"] {
+        for name in ["LarpMenuVersion", "LarpMenuClaim", "LarpMenuAsked", "LarpSettingLine", "LarpSettingChange", "LarpNeuralStatus", "LarpOpenAchievements", "LarpMenuHoldInput"] {
             println!("cargo:rustc-link-arg-bins=/EXPORT:{name}");
         }
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_early`,

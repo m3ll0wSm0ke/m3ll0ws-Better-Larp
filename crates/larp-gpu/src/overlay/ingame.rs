@@ -366,6 +366,35 @@ pub fn claim_menu(on: bool) {
     }
 }
 
+/// When a mod's menu last said it was open (ms + 1; 0: never or closed).
+static HELD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A mod says each frame that its menu is open: the title gets pads at rest and no keys while it holds (owner,
+/// 2026-12-20: the character walked and the pause menu opened under the mod's menu). It lapses by itself.
+pub fn hold_input(on: bool) {
+    HELD_AT.store(if on { (now() * 1000.0) as u64 + 1 } else { 0 }, Release);
+}
+
+/// Whether a mod's menu holds the input now.
+pub fn input_held() -> bool {
+    held_still(HELD_AT.load(Acquire), (now() * 1000.0) as u64)
+}
+
+/// A mod's menu says so every frame: a hold not said again for this long has lapsed (the mod stopped, a crash).
+const HOLD_MS: u64 = 400;
+
+fn held_still(at: u64, now_ms: u64) -> bool {
+    at != 0 && now_ms.saturating_sub(at - 1) < HOLD_MS
+}
+
+#[cfg(test)]
+#[test]
+fn a_mods_menu_holds_the_input_only_while_it_keeps_saying_so() {
+    assert!(!held_still(0, 5_000), "never said");
+    assert!(held_still(5_001, 5_000) && held_still(5_001, 5_399), "said this frame, or just now");
+    assert!(!held_still(5_001, 5_400), "lapsed");
+}
+
 /// Whether F10 or Start+Select asked for the one menu since the last call.
 pub fn take_menu_asked() -> bool {
     MENU_ASKED.swap(false, Acquire)
