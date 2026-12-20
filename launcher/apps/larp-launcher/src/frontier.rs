@@ -1052,15 +1052,11 @@ pub fn evaluate_guardrails(
             out.push(Guardrail {
                 id: "dlss_nr.missing_dll".into(),
                 severity: GuardrailSeverity::Warning,
-                title: "nvngx_dlssnr.dll not found".into(),
-                detail: if hw.arch_name() == "blackwell" {
-                    "Put NVIDIA's nvngx_dlssnr.dll into bin/dlssnr to use DLSS 5. It is NVIDIA's file and not part of this download.".into()
-                } else {
-                    format!(
-                        "RTX 20, 30 and 40 cards need the openNR build (310.9.16) of nvngx_dlssnr.dll: put it into {}. It is not part of this download.",
-                        nvidia::OPEN_NR_DIR
-                    )
-                },
+                title: "The DLSS 5 file is not here yet".into(),
+                detail: format!(
+                    "The launcher downloads nvngx_dlssnr.dll (184 MB) by itself. You can play meanwhile: DLSS 5 starts when it is there. Without internet, put it into {}.",
+                    if hw.arch_name() == "blackwell" { "bin/dlssnr" } else { nvidia::OPEN_NR_DIR }
+                ),
                 fixes: vec![GuardrailFix {
                     label: "Turn off DLSS 5 NR".into(),
                     action: GuardrailFixAction::DisableDlssNr,
@@ -1552,7 +1548,7 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
             )),
             Some(_) => {}
             None if !out.contains_key("LARP_DLSS_NR_PATH") => {
-                warnings.push("DLSS 5 is on, but nvngx_dlssnr.dll was not found.".into());
+                warnings.push("DLSS 5 is on, but its file is not here yet: it starts when the launcher has downloaded it.".into());
             }
             None => {}
         }

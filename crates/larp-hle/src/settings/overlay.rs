@@ -121,6 +121,12 @@ fn link(id: SettingId) -> Link {
             values: &["", "1"],
             takes: Takes::Start,
         },
+        SettingId::DlssNrStrength => Link::Kept {
+            key: NR_STRENGTH, var: None, values: &["25", "50", "75", "100"], takes: Takes::Now,
+        },
+        SettingId::DlssNrScale => Link::Kept {
+            key: "dlss_nr_scale", var: None, values: &["", "25", "50", "75", "100"], takes: Takes::Now,
+        },
         SettingId::HdrPaperWhite => Link::Opt {
             key: "hdr_game_nits",
             picks: &["80", "100", "120", "150", "180", "200", "220", "250", "300", "350", "400", "450", "500"],
@@ -299,6 +305,11 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
                 SettingId::PerfHud => larp_gpu::overlay::ingame::set_hud_mode(v),
                 SettingId::Vsync => larp_gpu::set_vsync(v == value::ON),
                 SettingId::DlssPreset => larp_gpu::dlss::set_sr_preset(kept),
+                SettingId::DlssNr => larp_gpu::nr::set_on(v == value::ON),
+                SettingId::DlssNrStrength => {
+                    larp_gpu::nr::ask(0, Some(kept.parse::<f64>().map_err(|_| HostError::Rejected)? / 100.0));
+                }
+                SettingId::DlssNrScale => larp_gpu::nr::ask_scale(kept),
                 SettingId::ControlPreset => {
                     use crate::modules::gameinput::mouse::{Profile, set_profile};
                     set_profile(Profile::parse(kept).ok_or(HostError::Rejected)?).map_err(|_| HostError::Io)?;
@@ -468,6 +479,8 @@ fn shown(s: &State, id: SettingId) -> Option<u8> {
             }
             match kept.as_deref() {
                 Some(text) if key == HDR_BRIGHTNESS => brightness_index(text).and_then(index),
+                // The launcher's slider knows more steps than the menu.
+                Some(text) if key == NR_STRENGTH => nearest_numeric_pick(values, text).and_then(index),
                 Some(text) => {
                     let text = if key == "fg_backend" { text.trim() } else { env_alias(key, text.trim()) };
                     kept_index(key, values, text).and_then(index)
@@ -563,6 +576,7 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
             "0" | "off" | "false" | "no" => "",
             _ => kept,
         },
+        "dlss_nr_scale" if kept.eq_ignore_ascii_case("auto") => "",
         "hdr" | "dlss_nr" => match kept.to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => "1",
             "0" | "off" | "false" | "no" => "",
@@ -626,14 +640,18 @@ fn boot_from(s: &State) -> Settings {
     })
 }
 
+const NR_STRENGTH: &str = "dlss_nr_intensity";
+
 fn vignette_live() -> bool {
     larp_gpu::tonemap::vignette_switchable_at_runtime()
 }
 
 fn kept_timing(id: SettingId, takes: Takes) -> Takes {
-    if id == SettingId::Vignette && vignette_live() {
-        Takes::Now
-    } else { takes }
+    match id {
+        SettingId::Vignette if vignette_live() => Takes::Now,
+        SettingId::DlssNr if larp_gpu::nr::switchable() => Takes::Now,
+        _ => takes,
+    }
 }
 
 fn timing(s: &State, id: SettingId) -> Takes {

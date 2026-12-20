@@ -591,6 +591,30 @@ fn dlss5_is_an_advanced_row_and_its_kept_setting_round_trips() {
 }
 
 #[test]
+fn dlss5_strength_and_resolution_take_at_once_and_are_kept() {
+    let path = scratch("dlss5-tuning").join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(boot_from(&s).get(SettingId::DlssNrStrength), 3, "100%");
+    assert_eq!(boot_from(&s).get(SettingId::DlssNrScale), 0, "auto");
+    for (pick, percent) in ["25", "50", "75", "100"].into_iter().enumerate() {
+        assert_eq!(change(&mut s, SettingId::DlssNrStrength, pick as u8), Ok(Takes::Now));
+        assert_eq!(change(&mut s, SettingId::DlssNrScale, pick as u8 + 1), Ok(Takes::Now));
+        let file = kept(&path, "menu_style.ini");
+        assert!(file.lines().any(|l| l.trim() == format!("dlss_nr_intensity = {percent}")), "{file}");
+        assert!(file.lines().any(|l| l.trim() == format!("dlss_nr_scale = {percent}")), "{file}");
+        let again = boot_from(&fresh(path.clone()));
+        assert_eq!(again.get(SettingId::DlssNrStrength), pick as u8);
+        assert_eq!(again.get(SettingId::DlssNrScale), pick as u8 + 1);
+    }
+    // The launcher's slider goes in steps of 5: the menu shows the nearest.
+    for (saved, shown_as) in [("5", 0), ("40", 1), ("65", 2), ("95", 3)] {
+        menu::write_value(&mut s, "dlss_nr_intensity", Some(saved)).unwrap();
+        s.menu.edited.remove("dlss_nr_intensity");
+        assert_eq!(super::shown(&s, SettingId::DlssNrStrength), Some(shown_as), "{saved}");
+    }
+}
+
+#[test]
 fn v070_2560x1080_preset_m_dlss_rr_paper_white_and_lmb_unlock_semantics() {
     // 1. 2560x1080 is in the supported resolution whitelist.
     let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution setting");

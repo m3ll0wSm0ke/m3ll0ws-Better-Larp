@@ -93,6 +93,8 @@ pub enum SettingId {
     PadChord,
     FrameWarp,
     DlssNr,
+    DlssNrStrength,
+    DlssNrScale,
     HdrPaperWhite,
     KbmEnabled,
     KeyboardDriving,
@@ -113,7 +115,7 @@ pub enum SettingId {
     DsHaptics,
 }
 
-pub const SETTING_COUNT: usize = 41;
+pub const SETTING_COUNT: usize = 43;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -140,6 +142,8 @@ impl SettingId {
         SettingId::PadChord,
         SettingId::FrameWarp,
         SettingId::DlssNr,
+        SettingId::DlssNrStrength,
+        SettingId::DlssNrScale,
         SettingId::HdrPaperWhite,
         SettingId::KbmEnabled,
         SettingId::KeyboardDriving,
@@ -597,8 +601,38 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Experimental: relights upscaled frames with NVIDIA DLSS 5.",
-            "Needs DLSS or RR and a supported driver; falls back if absent.",
+            "Experimental: relights the picture. Any RTX card, with DLSS on.",
+            "The launcher downloads its file. Costs many frames.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::DlssNrStrength,
+        label: "DLSS 5 Strength",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: true,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["25%", "50%", "75%", "100%"],
+        default: 3,
+        blurb: [
+            "How much of DLSS 5's relighting is mixed into the picture.",
+            "Does not change the cost.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::DlssNrScale,
+        label: "DLSS 5 Resolution",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: true,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Auto", "25%", "50%", "75%", "100%"],
+        default: 0,
+        blurb: [
+            "The size DLSS 5 works at, RTX 20 to 40. Smaller is faster.",
+            "Auto: 50% on cards with less than 12 GB.",
         ],
     },
     SettingSpec {

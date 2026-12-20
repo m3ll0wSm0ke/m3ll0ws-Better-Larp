@@ -49,6 +49,10 @@ pub trait HttpClient {
     ) -> Result<Vec<u8>> {
         self.get_bytes(url, max_bytes)
     }
+    /// `len` bytes of the file from `start` on.
+    fn get_range(&self, _url: &str, _start: u64, _len: usize) -> Result<Vec<u8>> {
+        bail!("This client reads whole files only")
+    }
 }
 
 /// Zero-dependency HTTP client backed by dynamic `winhttp.dll` FFI on Windows.
@@ -66,11 +70,25 @@ impl HttpClient for WinHttpClient {
     ) -> Result<Vec<u8>> {
         #[cfg(windows)]
         {
-            winhttp_get(url, max_bytes, progress)
+            winhttp_get(url, max_bytes, progress, None)
         }
         #[cfg(not(windows))]
         {
             let _ = (url, max_bytes, progress);
+            bail!("WinHTTP transport is only available on Windows")
+        }
+    }
+    fn get_range(&self, url: &str, start: u64, len: usize) -> Result<Vec<u8>> {
+        ensure!(len > 0, "Empty range");
+        #[cfg(windows)]
+        {
+            let part = winhttp_get(url, len, &Default::default(), Some((start, start + len as u64 - 1)))?;
+            ensure!(part.len() == len, "The download stopped early");
+            Ok(part)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (url, start);
             bail!("WinHTTP transport is only available on Windows")
         }
     }
@@ -81,6 +99,7 @@ fn winhttp_get(
     url: &str,
     max_bytes: usize,
     progress: &std::sync::atomic::AtomicUsize,
+    range: Option<(u64, u64)>,
 ) -> Result<Vec<u8>> {
     use std::ffi::c_void;
     use windows::{
@@ -250,8 +269,14 @@ fn winhttp_get(
         ensure!(!h_req.is_null(), "WinHttpOpenRequest failed");
         let _g_req = HandleGuard(h_req, p_close);
 
+        // A redirect takes the header along.
+        let headers: Vec<u16> = range.map_or_else(Vec::new, |(from, to)| {
+            format!("Range: bytes={from}-{to}\0").encode_utf16().collect()
+        });
+        let (header, header_len) =
+            if headers.is_empty() { (std::ptr::null(), 0) } else { (headers.as_ptr(), headers.len() as u32 - 1) };
         ensure!(
-            p_send(h_req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0,
+            p_send(h_req, header, header_len, std::ptr::null(), 0, 0, 0) != 0,
             "WinHttpSendRequest failed"
         );
         ensure!(
@@ -272,7 +297,8 @@ fn winhttp_get(
             ) != 0,
             "WinHttpQueryHeaders failed"
         );
-        ensure!(status == 200, "Unexpected HTTP status {status}");
+        let expected = if range.is_some() { 206 } else { 200 };
+        ensure!(status == expected, "Unexpected HTTP status {status}");
 
         let mut out = Vec::new();
         loop {

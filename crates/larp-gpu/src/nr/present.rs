@@ -29,7 +29,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -66,7 +66,8 @@ const GIVE_UP_AFTER: u32 = 8;
 // Zero is off, one is waiting for the runtime check. Values above one
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+// Zero until it is known.
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -211,22 +212,43 @@ fn session_error(reason: &str, e: io::Error) {
     give_up(format!("{reason} ({detail})"));
 }
 
-/// Whether this path does the work in this run: DLSS 5 is asked for, the card is an RTX 20, 30 or 40 and an openNR file
-/// is there. `nr.rs` leaves the upscaler's output alone then.
+/// Whether the openNR file was found: it is never looked for from a dispatch.
+static FOUND: AtomicBool = AtomicBool::new(false);
+
+/// Whether this path does the work in this run: the card is an RTX 20, 30 or 40 and an openNR file is there. `nr.rs`
+/// leaves the upscaler's output alone then, with DLSS 5 on or off.
 pub(super) fn chosen() -> bool {
-    static CHOSEN: OnceLock<bool> = OnceLock::new();
-    if !super::wanted() {
-        return false;
+    static FIRST: Once = Once::new();
+    if !FIRST.is_completed() {
+        FIRST.call_once(|| {
+            look();
+            follow();
+        });
     }
-    *CHOSEN.get_or_init(|| {
-        let yes = runtime::installed();
-        if yes {
-            let _ = EPOCH.compare_exchange(0, PENDING, Relaxed, Relaxed);
-            ask_scale(std::env::var("LARP_DLSS_NR_SCALE").ok().as_deref());
-            tracing::info!(scale = scale(), "DLSS neural rendering: the openNR build is used, at the present");
-        }
-        yes
-    })
+    FOUND.load(Relaxed)
+}
+
+/// Looks for the file until it is there: at the first question, when DLSS 5 is switched on and while a menu shows its state.
+pub(super) fn look() {
+    if FOUND.load(Relaxed) || !runtime::installed() {
+        return;
+    }
+    if ASKED_SCALE.load(Relaxed) == 0 {
+        ask_scale(std::env::var("LARP_DLSS_NR_SCALE").ok().as_deref());
+    }
+    if !FOUND.swap(true, Relaxed) {
+        tracing::info!(scale = scale(), "DLSS neural rendering: the openNR build is used, at the present");
+    }
+}
+
+/// Puts the activation where the switch is.
+pub(super) fn follow() {
+    if !super::switched_on() {
+        EPOCH.store(0, Relaxed);
+        ACTIVE_SCALE.store(0, Relaxed);
+    } else if FOUND.load(Relaxed) {
+        let _ = EPOCH.compare_exchange(0, PENDING, Relaxed, Relaxed);
+    }
 }
 
 fn asked() -> bool {
@@ -244,7 +266,7 @@ pub(crate) fn epoch() -> u64 {
 
 /// The model's working scale, each side as a part of the picture's: percent, the nearest of [`SCALES`]. Not said or "auto":
 /// half of each side on a card with less than 11 GB to give (the model and its textures grow with it), else all of it.
-fn ask_scale(asked: Option<&str>) {
+pub(super) fn ask_scale(asked: Option<&str>) {
     let budget = crate::cardmem::figures().map_or(0, |f| f.system);
     ASKED_SCALE.store(scale_for(asked, budget).to_bits(), Relaxed);
 }
@@ -271,7 +293,10 @@ fn nearest_scale(v: f32) -> f32 {
 }
 
 fn scale() -> f32 {
-    f32::from_bits(ASKED_SCALE.load(Relaxed))
+    match ASKED_SCALE.load(Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits),
+    }
 }
 
 /// Keep using the current feature while a sequence of scale edits settles.
@@ -1919,6 +1944,199 @@ mod tests {
                 .unwrap();
             assert!(worst <= 2, "at {scale}: off by up to {worst} of 255");
         }
+    }
+
+    /// The real model on this machine's card, without a game. Needs `LARP_NR_TEST_PROGRAM` (a `bin` folder that holds
+    /// `dlss-nr-compat`) and `LARP_DLSS_PATH`; `LARP_NR_TEST_PICTURE` (1920x1080, raw RGBA) and `LARP_NR_TEST_OUT` are
+    /// optional. Run alone: `--ignored the_real_model`.
+    #[test]
+    #[ignore]
+    fn the_real_model_draws() {
+        const SIZE: [u32; 2] = [1920, 1080];
+        let program = PathBuf::from(std::env::var_os("LARP_NR_TEST_PROGRAM").expect("LARP_NR_TEST_PROGRAM"));
+        let host = crate::host::host().expect("a D3D12 device");
+        println!("{}", crate::dlss::prepare().expect("NGX"));
+        let session = runtime::open_for_test(&host.device, &program).expect("the model opens");
+        let pass = Pass::new(&host.device).unwrap();
+        let pixels = std::env::var_os("LARP_NR_TEST_PICTURE").map_or_else(
+            || {
+                (0..SIZE[1])
+                    .flat_map(|y| (0..SIZE[0]).flat_map(move |x| [(x * 255 / 1920) as u8, (y * 255 / 1080) as u8, ((x / 40 + y / 40) % 2 * 120) as u8, 255]))
+                    .collect()
+            },
+            |p| fs::read(p).unwrap(),
+        );
+        let bytes_len = (SIZE[0] * 4 * SIZE[1]) as usize;
+        assert_eq!(pixels.len(), bytes_len);
+        let buffer = |kind: D3D12_HEAP_TYPE, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes_len as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an upload buffer of that size.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), at.cast::<u8>(), bytes_len);
+            up.Unmap(0, None);
+        }
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let picture = texture(host, SIZE, PROXY_FORMAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        // Nothing moves, and everything is equally far: committed textures start as zeros.
+        let inputs = crate::dlssfg::NrInputs {
+            depth: texture(host, [1280, 720], DXGI_FORMAT(41), D3D12_RESOURCE_FLAG_NONE, read).unwrap(),
+            vectors: texture(host, [1280, 720], DXGI_FORMAT(34), D3D12_RESOURCE_FLAG_NONE, read).unwrap(),
+            render: [1280, 720],
+            vectors_size: [1280, 720],
+            vectors_scale: [1.0, 1.0],
+            reset: false,
+            depth_inverted: true,
+            serial: 1,
+            hold: Box::new(()),
+        };
+        // SAFETY: live objects of this device; each list is waited for before anything is read or dropped.
+        let queue: ID3D12CommandQueue = unsafe {
+            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+        }
+        .unwrap();
+        let run = |record: &mut dyn FnMut(&ID3D12GraphicsCommandList)| unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            record(&list);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let start = Instant::now();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            host.device.GetDeviceRemovedReason().unwrap();
+            start.elapsed()
+        };
+        let at_texture = |t: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the call that records the copy.
+            pResource: unsafe { std::mem::transmute_copy(t) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let at_buffer = |b: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(b) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: PROXY_FORMAT,
+                        Width: SIZE[0],
+                        Height: SIZE[1],
+                        Depth: 1,
+                        RowPitch: SIZE[0] * 4,
+                    },
+                },
+            },
+        };
+        run(&mut |list| unsafe {
+            list.CopyTextureRegion(&at_texture(&picture), 0, 0, 0, &at_buffer(&up), None);
+            list.ResourceBarrier(&[transition(&picture, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+        });
+        let mut changes = Vec::new();
+        for (scale, intensity) in [(1.0, 1.0), (0.75, 1.0), (0.5, 1.0), (0.25, 1.0), (0.5, 0.75), (0.5, 0.5), (0.5, 0.25), (0.5, 0.0)] {
+            let tuning = Tuning {
+                preset: 2,
+                style: 0,
+                intensity,
+                local_structure: 0.5,
+                local_tone: 0.5,
+                skin_structure: 0.5,
+                auto_mask: true,
+            };
+            let work = work_size(SIZE, scale);
+            let textures = Textures {
+                proxy: texture(host, work, PROXY_FORMAT, uav, PROXY_REST).unwrap(),
+                model: texture(host, work, PROXY_FORMAT, uav, OUTPUT_REST).unwrap(),
+                resolved: Arc::new(HostTexture::own(
+                    texture(host, SIZE, PROXY_FORMAT, uav, D3D12_RESOURCE_STATE_COMMON).unwrap(),
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                )),
+            };
+            let before = crate::cardmem::fresh_figures().map_or(0, |f| f.used);
+            let mut feature = runtime::Feature::prepare(&session, |map| configure_creation(map, work, &tuning)).expect("a map");
+            let mut result = 0;
+            run(&mut |list| result = feature.create(list));
+            assert!(succeeded(result) && feature.created(), "{}", feature_creation_error(result));
+            let memory = crate::cardmem::fresh_figures().map_or(0, |f| f.used).saturating_sub(before) >> 20;
+            let resolved = &textures.resolved.texture;
+            let constants = Constants { same_size: u32::from(work == SIZE), src: SIZE, work, white: 150.0, max_ratio: MAX_RATIO, ..Default::default() };
+            let mut times = Vec::new();
+            for turn in 0..24 {
+                let frame = Frame { textures: &textures, inputs: &inputs, size: work, reset: turn == 0 };
+                let view = Some((&picture, PROXY_FORMAT));
+                let took = run(&mut |list| unsafe {
+                    list.ResourceBarrier(&[transition(&textures.proxy, PROXY_REST, OUTPUT_REST)]);
+                    pass.dispatch(list, 0, [view, None, None], (&textures.proxy, PROXY_FORMAT), &constants, work);
+                    list.ResourceBarrier(&[transition(&textures.proxy, OUTPUT_REST, PROXY_REST)]);
+                    result = feature.evaluate(list, |map| set_evaluation(map, &frame, &tuning));
+                    list.ResourceBarrier(&[
+                        transition(&textures.model, OUTPUT_REST, read),
+                        transition(resolved, D3D12_RESOURCE_STATE_COMMON, OUTPUT_REST),
+                    ]);
+                    let views = [view, Some((&textures.proxy, PROXY_FORMAT)), Some((&textures.model, PROXY_FORMAT))];
+                    pass.dispatch(list, 4, views, (resolved, PROXY_FORMAT), &Constants { mode: 1, ..constants }, SIZE);
+                    list.ResourceBarrier(&[
+                        transition(&textures.model, read, OUTPUT_REST),
+                        transition(resolved, OUTPUT_REST, D3D12_RESOURCE_STATE_COMMON),
+                    ]);
+                });
+                assert!(succeeded(result), "evaluation {turn}: {result:#x}");
+                times.push(took);
+            }
+            run(&mut |list| unsafe {
+                list.ResourceBarrier(&[transition(resolved, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyTextureRegion(&at_buffer(&back), 0, 0, 0, &at_texture(resolved), None);
+                list.ResourceBarrier(&[transition(resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            });
+            // SAFETY: a readback buffer of that size; its list has run.
+            let got = unsafe {
+                let mut at = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut at)).unwrap();
+                let got = std::slice::from_raw_parts(at.cast::<u8>(), bytes_len).to_vec();
+                back.Unmap(0, None);
+                got
+            };
+            if let Some(out) = std::env::var_os("LARP_NR_TEST_OUT") {
+                let name = format!("size{:.0}_strength{:.0}.rgba", scale * 100.0, intensity * 100.0);
+                fs::write(PathBuf::from(out).join(name), &got).unwrap();
+            }
+            let change = got.iter().zip(&pixels).map(|(g, p)| u64::from(g.abs_diff(*p))).sum::<u64>() as f64 / bytes_len as f64;
+            let light = got.iter().map(|v| u64::from(*v)).sum::<u64>() / bytes_len as u64;
+            times.sort();
+            println!(
+                "size {:.0}%, strength {:.0}%: {:.1} ms a frame, {memory} MB, the picture changed by {change:.2} of 255 (mean {light})",
+                scale * 100.0,
+                intensity * 100.0,
+                times[times.len() / 2].as_secs_f64() * 1000.0
+            );
+            assert!(light > 70, "the picture went dark");
+            changes.push(change);
+        }
+        assert!(changes[0] > 0.3 && changes[2] > 0.3, "the model changes nothing");
+        assert!(changes[2] > changes[5] && changes[5] > changes[7], "the strength does nothing");
     }
 
     #[test]
