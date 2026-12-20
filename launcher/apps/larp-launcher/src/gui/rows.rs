@@ -394,7 +394,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "dlss_nr",
         title: "DLSS 5 Neural Rendering (Exp.)",
-        help: "Experimental. Relights the upscaled picture. Needs DLSS, a supported card and driver, and NVIDIA's nvngx_dlssnr.dll. Costs speed.",
+        help: "Experimental, any RTX card. Relights the picture. Needs DLSS, driver 610.88 or newer and the file nvngx_dlssnr.dll. Costs many frames.",
         section: Section::Advanced,
         kind: Kind::Toggle,
         get: |c| flag(c.graphics.dlss_nr),
@@ -413,6 +413,15 @@ pub(crate) const ROWS: &[Row] = &[
         },
         get: |c| c.graphics.dlss_nr_intensity.to_string(),
         set: |c, v| c.graphics.dlss_nr_intensity = num(v),
+    },
+    Row {
+        key: "dlss_nr_scale",
+        title: "DLSS 5 working size",
+        help: "RTX 20 to 40: how large DLSS 5 works. Smaller costs less; the picture keeps its own detail. Auto: 50% under 12 GB.",
+        section: Section::Advanced,
+        kind: Kind::Choice(&[("auto", "Auto"), ("100", "100%"), ("75", "75%"), ("50", "50%"), ("25", "25%")]),
+        get: |c| c.graphics.dlss_nr_scale.clone(),
+        set: |c, v| c.graphics.dlss_nr_scale = v.into(),
     },
     Row {
         key: "frame_warp",

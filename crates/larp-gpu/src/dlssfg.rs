@@ -1081,6 +1081,9 @@ struct Inputs {
     vectors_at_output: bool,
     camera: Option<Camera>,
     late_input: Option<framewarp::Input>,
+    /// Which dispatch they are of, counted while neural rendering reads them at the present (`crate::nr::present`).
+    serial: u64,
+    nr_epoch: u64,
 }
 
 static COPIES: Mutex<VecDeque<Arc<InputCopies>>> = Mutex::new(VecDeque::new());
@@ -1140,7 +1143,56 @@ fn carry_reset<T>(
     }
 }
 
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// What neural rendering at the present reads of the frame the title presents next.
+pub(crate) struct NrInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    /// The parts of the two textures the frame uses.
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) serial: u64,
+    /// The share of the copies: kept until the list that names them has run.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+/// The inputs of the last frame submitted, left for the generator or warp that takes them at the same present; taken where
+/// none will, so a reset is not counted twice.
+pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
+    let mut submitted = held(&SUBMITTED);
+    let inputs = submitted.as_ref().and_then(Option::as_ref).filter(|i| i.nr_epoch == epoch).map(|i| NrInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        render: i.render,
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        serial: i.serial,
+        hold: Box::new(i.copies.clone()),
+    });
+    if !others_want_inputs() {
+        *submitted = None;
+    }
+    inputs
+}
+
+/// Neural rendering is off: its copies go unless something else uses them.
+pub(crate) fn release_nr_inputs() {
+    if !others_want_inputs() {
+        forget_inputs();
+    }
+}
+
 fn wants_inputs() -> bool {
+    others_want_inputs() || crate::nr::present::epoch() != 0
+}
+
+fn others_want_inputs() -> bool {
     generated_each() != 0
         || ((native_armed() || crate::slfg::live() || (skodar_asked() && crate::skodar::ready())) && asked() != 0)
         || crate::xefg::presents()
@@ -1340,6 +1392,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
         late_input: framewarp::sample(),
+        serial: SERIAL.fetch_add(1, Relaxed) + 1,
+        nr_epoch: crate::nr::present::epoch(),
     };
     pending_input(title_list, Some(inputs));
 }
@@ -6009,6 +6063,8 @@ mod xefg_keep_tests {
             vectors_at_output: false,
             camera: None,
             late_input: None,
+            serial: 1,
+            nr_epoch: 0,
         }
     }
 

@@ -14735,6 +14735,26 @@ impl Host {
         }
     }
 
+    /// [`Host::run_own`] for a list that reads the picture the title presents and what its lists made for it, on either
+    /// host queue, and writes only textures of ours (`crate::nr::present`): the graphics queue goes behind every compute
+    /// flight in the air first, and every later compute submission goes behind this one ([`Host::graphics_send`]).
+    pub(crate) fn run_own_over_picture(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> OwnRun {
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        self.run_own(list, fence, value)
+    }
+
+    /// The card in use, not the one the title is shown.
+    pub(crate) fn nr_adapter(&self) -> Option<windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> {
+        // SAFETY: a live adapter.
+        unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()
+    }
+
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: a plain query.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -22895,6 +22915,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             self.resize_presenter(p, width, height, format, frame)?;
         }
+        // DLSS 5 on RTX 20 to 40 (`crate::nr::present`): every reader from here on takes the picture it gives.
+        let enhanced = crate::nr::present::present(self, shown, [own.0, own.1], format, frame);
+        let shown = enhanced.as_deref().unwrap_or(shown);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let shots = read_now(frame);
@@ -22944,6 +22967,7 @@ impl Host {
         }
         self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg))
     }
+
 
     #[inline(never)]
     fn present_plain(

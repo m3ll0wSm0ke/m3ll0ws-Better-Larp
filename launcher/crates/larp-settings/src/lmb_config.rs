@@ -176,6 +176,8 @@ pub struct GraphicsConfig {
     pub dlss_nr_structure: u32,
     pub dlss_nr_tone: u32,
     pub dlss_nr_skin: u32,
+    /// Percent of each side DLSS 5 works at on RTX 20 to 40, or "auto".
+    pub dlss_nr_scale: String,
     pub rt_ultra: String,
     pub rt_gi_ultra: bool,
     pub depth_of_field: bool,
@@ -220,6 +222,7 @@ impl Default for GraphicsConfig {
             dlss_nr_structure: 50,
             dlss_nr_tone: 50,
             dlss_nr_skin: 50,
+            dlss_nr_scale: "auto".into(),
             rt_ultra: "off".into(),
             rt_gi_ultra: false,
             depth_of_field: true,
@@ -504,6 +507,7 @@ impl LmbConfig {
         );
         write_u32(&mut out, "dlss_nr_tone", copy.graphics.dlss_nr_tone);
         write_u32(&mut out, "dlss_nr_skin", copy.graphics.dlss_nr_skin);
+        write_str(&mut out, "dlss_nr_scale", &copy.graphics.dlss_nr_scale);
         write_str(&mut out, "rt_ultra", &copy.graphics.rt_ultra);
         write_bool(&mut out, "rt_gi_ultra", copy.graphics.rt_gi_ultra);
         write_bool(&mut out, "depth_of_field", copy.graphics.depth_of_field);
@@ -1053,6 +1057,11 @@ impl LmbConfig {
                     if let Some(n) = as_u32(&val) {
                         self.graphics.dlss_nr_skin = n;
                     }
+                }
+                "dlss_nr_scale" => {
+                    let v = as_string(&val).trim().trim_end_matches('%').to_owned();
+                    self.graphics.dlss_nr_scale =
+                        if matches!(v.as_str(), "100" | "75" | "50" | "25") { v } else { "auto".into() };
                 }
                 "rt_ultra" => self.graphics.rt_ultra = as_string(&val).to_ascii_lowercase(),
                 "rt_gi_ultra" => {

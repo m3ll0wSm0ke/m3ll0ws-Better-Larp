@@ -11,6 +11,34 @@ fn find_in_dirs(root: &Path, dirs: &[&str], leaf: &str) -> Result<Option<PathBuf
     Ok(None)
 }
 
+/// Where the openNR build of the DLSS 5 model belongs: the one that runs on RTX 20, 30 and 40 cards too. The engine loads
+/// it itself and only this one build (`crates/larp-gpu/src/nr/present`); no other NVIDIA search path gets the folder.
+pub const OPEN_NR_DIR: &str = "bin/dlss-nr-compat";
+const OPEN_NR_SHA256: &str = "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed";
+
+pub fn open_nr(root: &Path) -> Option<PathBuf> {
+    Some(root.join(OPEN_NR_DIR).join("nvngx_dlssnr.dll")).filter(|p| p.is_file())
+}
+
+/// Whether the file is that build, by its SHA-256 (a quarter of a gigabyte: only asked at a launch).
+pub fn is_open_nr(path: &Path) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut hash = Sha256::new();
+    let mut part = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&part[..n]),
+            Err(_) => return false,
+        }
+    }
+    let text: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    text == OPEN_NR_SHA256
+}
+
 fn fg_active(fg: &str) -> bool {
     matches!(
         fg.trim().to_ascii_lowercase().as_str(),
@@ -73,7 +101,12 @@ pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Resul
         let sub = format!("bin/dlssnr/{build}");
         if let Some(nr) = find_in_dirs(root, &[&sub, "bin/dlssnr", "bin/dlss"], "nvngx_dlssnr.dll")?
         {
-            verify(&nr, true).context("invalid nvngx_dlssnr.dll")?;
+            if let Err(e) = verify(&nr, true) {
+                if is_open_nr(&nr) {
+                    anyhow::bail!("this nvngx_dlssnr.dll is the openNR build: move it from {} to {OPEN_NR_DIR}", nr.display());
+                }
+                return Err(e.context("invalid nvngx_dlssnr.dll"));
+            }
         }
     }
     Ok(())

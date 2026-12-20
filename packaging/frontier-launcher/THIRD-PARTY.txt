@@ -39,3 +39,8 @@ No game files are part of this package: you must supply your own GDK title direc
 
 RenoDX (https://github.com/clshortfuse/renodx), MIT License, Copyright (c) 2023-2026 Carlos Lopez (clshortfuse) and
 RenoDX Contributors: the tone mapping methodology (RenoDRT) and grading conventions used by the HDR shaders.
+
+DLSS 5 on RTX 20, 30 and 40 cards (crates\larp-gpu\src\nr\present in the source) is ported from VODKA
+(https://github.com/skuza-oss/vodka, commit da4549a), GPL-3.0: by bangforyourbuck-sudo and somacoder, from work by Git-Uzair
+and morphberry, HDR by Giuseppe Barchetta, resolution scaling by Jx275. It loads the openNR build of the model by clshortfuse
+(Carlos Lopez), which the player supplies: neither that file nor NVIDIA's nvngx_dlssnr.dll is part of this package.

@@ -686,6 +686,12 @@ pub(crate) fn figures() -> Option<Figures> {
     figures
 }
 
+/// The card's memory asked of the system now, not the last look: after a large allocation.
+pub(crate) fn fresh_figures() -> Option<Figures> {
+    let [_, used, ..] = crate::host::host()?.video_memory()?;
+    figures().map(|f| Figures { used, ..f })
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
