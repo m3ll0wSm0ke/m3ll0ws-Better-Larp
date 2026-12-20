@@ -927,7 +927,7 @@ pub(crate) fn play_session(
     // Carries the session of a join code until the game has closed.
     let mut _tunnel = None;
     if let Some(req) = multiplayer {
-        ensure!(use_v07, "Multiplayer needs version 0.7.0 or newer");
+        ensure!(use_v07, "Multiplayer needs a newer version of m3ll0w's Better Larp");
         let (req, tunnel) = crate::multiplayer::reach(root, req)?;
         _tunnel = tunnel;
         let title = PathBuf::from(&argv[1]);

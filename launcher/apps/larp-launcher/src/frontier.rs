@@ -1123,7 +1123,7 @@ pub fn evaluate_guardrails(
             id: "graphics.tree_tessellation".into(),
             severity: GuardrailSeverity::Warning,
             title: "Tree Tessellation is enabled".into(),
-            detail: "Tree Tessellation causes severe GPU overhead on foliage and is disabled by default in v0.7.0.".into(),
+            detail: "Tree Tessellation causes severe GPU overhead on foliage and is off by default.".into(),
             fixes: vec![GuardrailFix {
                 label: "Disable Tree Tessellation".into(),
                 action: GuardrailFixAction::DisableTreeTessellation,

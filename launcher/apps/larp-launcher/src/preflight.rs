@@ -313,7 +313,7 @@ pub fn run_health_checks(
                     title: format!("Outdated NVIDIA driver ({ver})"),
                     severity: HealthSeverity::Warning,
                     detail: format!(
-                        "NVIDIA driver {ver} is older than recommended 621.01 for v0.7.0. Update to avoid Device Removed crashes and DLSS/RT bugs."
+                        "NVIDIA driver {ver} is older than the recommended 621.01. Update to avoid Device Removed crashes and DLSS/RT bugs."
                     ),
                     action: Some("Update NVIDIA driver to 621.01+".into()),
                 });
@@ -323,7 +323,7 @@ pub fn run_health_checks(
                     id: "driver.nvidia".into(),
                     title: format!("NVIDIA driver {ver}"),
                     severity: HealthSeverity::Ok,
-                    detail: format!("Driver {ver} meets v0.7.0 recommendation (>= 621.01)."),
+                    detail: format!("Driver {ver} meets the recommendation (621.01 or newer)."),
                     action: None,
                 });
             }

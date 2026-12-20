@@ -1116,7 +1116,7 @@ impl Ingame {
             format_specs_strip(
                 &gpu_name,
                 driver.as_deref(),
-                env!("CARGO_PKG_VERSION"),
+                release_shown(),
                 target.width,
                 target.height,
                 upscaler,
@@ -1185,6 +1185,51 @@ pub fn hud_specs_enabled() -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The release as people know it, from `version.json` beside the engine: "Better 1.0" for `1.0.0`, "Better 0.9.9" for
+/// `0.7.0-better.9.9` (the launcher's `brand::shown`), the engine's own number when there is none (owner 2026-12-20:
+/// "Better 1.0", not 0.7.0, anywhere).
+pub fn release_shown() -> &'static str {
+    static SHOWN: OnceLock<String> = OnceLock::new();
+    SHOWN.get_or_init(|| {
+        let id = std::env::current_exe()
+            .ok()
+            .and_then(|e| std::fs::read_to_string(e.with_file_name("version.json")).ok())
+            .and_then(|t| version_field(&t));
+        match id {
+            Some(id) => format!("Better {}", shown_version(&id)),
+            None => format!("v{}", env!("CARGO_PKG_VERSION")),
+        }
+    })
+}
+
+/// The `"version": "…"` of a version.json, without a JSON library.
+fn version_field(text: &str) -> Option<String> {
+    let after = &text[text.find("\"version\"")? + 9..];
+    let start = after.find('"')? + 1;
+    let len = after[start..].find('"')?;
+    Some(after[start..start + len].to_owned()).filter(|v| !v.is_empty() && v.len() < 40)
+}
+
+fn shown_version(id: &str) -> String {
+    let plain = id.trim().trim_start_matches(['v', 'V']);
+    if let Some(own) = plain.strip_prefix("0.7.0-better.") {
+        return if own.contains('.') { format!("0.{own}") } else { format!("0.{own}.0") };
+    }
+    match plain.strip_suffix(".0") {
+        Some(short) if short.matches('.').count() == 1 => short.into(),
+        _ => plain.into(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_release_is_shown_by_its_own_number() {
+    for (id, shown) in [("1.0.0", "1.0"), ("v1.0.0", "1.0"), ("1.0.1", "1.0.1"), ("0.7.0-better.9.9", "0.9.9"), ("0.7.0-better.4", "0.4.0")] {
+        assert_eq!(shown_version(id), shown, "{id}");
+    }
+    assert_eq!(version_field("{\n  \"version\": \"1.0.0\",\n  \"compat_version\": \"v0.7.0\"}").as_deref(), Some("1.0.0"));
+}
+
 pub fn format_specs_strip(
     gpu: &str,
     driver: Option<&str>,
@@ -1208,7 +1253,7 @@ pub fn format_specs_strip(
         let _ = write!(line, " | drv {drv}");
     }
     if !build.trim().is_empty() {
-        let _ = write!(line, " | v{build}");
+        let _ = write!(line, " | {build}");
     }
     let _ = write!(line, " | {width}x{height}");
     let up = if upscaler.is_empty() { "Native" } else { upscaler };

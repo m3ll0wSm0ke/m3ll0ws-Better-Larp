@@ -1043,7 +1043,7 @@ fn specs_strip_formats_gpu_driver_version_resolution_and_fg() {
     let strip = super::format_specs_strip(
         "NVIDIA GeForce RTX 5090",
         Some("621.01"),
-        "0.7.0",
+        "Better 1.0",
         3840,
         2160,
         "DLSS",
@@ -1053,12 +1053,12 @@ fn specs_strip_formats_gpu_driver_version_resolution_and_fg() {
     );
     assert_eq!(
         strip.as_str(),
-        "NVIDIA GeForce RTX 5090 | drv 621.01 | v0.7.0 | 3840x2160 | DLSS + Skodar 4x"
+        "NVIDIA GeForce RTX 5090 | drv 621.01 | Better 1.0 | 3840x2160 | DLSS + Skodar 4x"
     );
     let plain = super::format_specs_strip(
         "RTX 4090",
         None,
-        "0.7.0",
+        "Better 1.0",
         2560,
         1080,
         "DLSS RR",
@@ -1066,7 +1066,7 @@ fn specs_strip_formats_gpu_driver_version_resolution_and_fg() {
         1,
         "",
     );
-    assert_eq!(plain.as_str(), "RTX 4090 | v0.7.0 | 2560x1080 | DLSS RR");
+    assert_eq!(plain.as_str(), "RTX 4090 | Better 1.0 | 2560x1080 | DLSS RR");
 }
 
 #[test]

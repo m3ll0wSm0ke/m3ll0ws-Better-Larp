@@ -207,7 +207,7 @@ fn run() -> Result<()> {
         }
         // Back to the launcher, unless an unfinished switch still needs recovering.
         if !root.join(".launcher-update").try_exists()? {
-            std::process::Command::new(root.join("larp-launcher.exe"))
+            std::process::Command::new(larp_launcher::launcher_exe(root))
                 .current_dir(root)
                 .spawn()?;
         }
