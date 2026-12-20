@@ -212,6 +212,21 @@ set sv_hostname \"Private session\"
 set sv_maxclients 8
 # Never on a public server list.
 set sv_master 0
+# Who may hurt whom: on, opt-in (each player decides: /pvp, /passive), teams or off.
+set vimp_pvp \"opt-in\"
+# Where players start (x,y,z,heading): a beach.
+set vimp_spawn \"-2283.9,-5936.5,2.9,0\"
+# From multiplayer\\resources. Put a # before a line to leave that part out.
+ensure sessionmanager
+ensure spawnmanager
+ensure basic-gamemode
+ensure hardcap
+ensure chat
+ensure playerlist
+ensure playernames
+ensure playerblips
+ensure voice
+ensure pvp
 ";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,6 +276,10 @@ impl Host {
         cmd.arg("--cfg")
             .arg(&cfg)
             .args(["--bind", &format!("{on}:{port}")]);
+        let resources = root.join("multiplayer").join("resources");
+        if resources.is_dir() {
+            cmd.arg("--resources").arg(&resources);
+        }
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = own_process(root, &mut cmd)
             .env("VIMP_SERVER_PASSWORD", password)
@@ -455,6 +474,20 @@ mod tests {
         assert!(!format!("{r:?}").contains("secret"));
     }
 
+    #[cfg(windows)]
+    fn copy_kit(from: &Path, to: &Path) -> Result<()> {
+        fs::create_dir_all(to)?;
+        for e in fs::read_dir(from)? {
+            let (e, name) = e.map(|e| (e.path(), e.file_name()))?;
+            if e.is_dir() {
+                copy_kit(&e, &to.join(name))?;
+            } else {
+                fs::copy(&e, to.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn passwords_are_random_and_readable() -> Result<()> {
         let (a, b) = (new_password()?, new_password()?);
@@ -470,10 +503,8 @@ mod tests {
     fn hosting_needs_the_password_and_ends_with_the_launcher() -> Result<()> {
         let root = PathBuf::from(std::env::var("LMB_TEST_ROOT")?).join("host");
         let vimp = PathBuf::from(std::env::var("LMB_TEST_VIMP")?);
-        fs::create_dir_all(root.join("multiplayer"))?;
-        for f in ["vimp.exe", "vimp-server.exe"] {
-            fs::copy(vimp.join(f), root.join("multiplayer").join(f))?;
-        }
+        let _ = fs::remove_dir_all(&root);
+        copy_kit(&vimp, &root.join("multiplayer"))?;
         let here = std::net::Ipv4Addr::LOCALHOST;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
         let mut host = Host::start(&root, here, port, "SECRETWORD")?;
@@ -508,6 +539,16 @@ mod tests {
         let _ = right.kill();
         right.wait()?;
         joined.with_context(log)?;
+        if vimp.join("resources").is_dir() {
+            // The list in brackets after "features:" names them all anyway: only what comes before it counts.
+            let all = log();
+            let on = all.lines().filter_map(|l| l.split_once("features:")).next_back();
+            let on = on.and_then(|(_, l)| l.split('(').next()).unwrap_or_default();
+            for part in ["chat", "playerlist", "playernames", "playerblips"] {
+                assert!(on.contains(part), "{part} is off: {all}");
+            }
+            assert!(all.contains("10 resource(s)"), "{all}");
+        }
         assert!(log().contains("masterlist: off") && !log().contains("SECRETWORD"), "{}", log());
         // A server that asks for no password (here: an empty one) is stopped, not left open.
         let free = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -592,10 +633,7 @@ mod tests {
         w("data/1234ABCD/settings.ini", "a = b")?;
         w("bin/mods/UNBOUND.asi", "their mod")?;
         let vimp = PathBuf::from(std::env::var("LMB_TEST_VIMP")?);
-        fs::create_dir_all(root.join("multiplayer"))?;
-        for f in ["vimp.exe", "vimp.asi", "ViceHook.dll", "client.sha256"] {
-            fs::copy(vimp.join(f), root.join("multiplayer").join(f))?;
-        }
+        copy_kit(&vimp, &root.join("multiplayer"))?;
         let hw = serde_json::to_string(&crate::discover::Hardware { vendor: Some(0x1002), ..Default::default() })?;
         let saw = || fs::read_to_string(root.join("engine-saw.txt")).unwrap_or_default();
 
