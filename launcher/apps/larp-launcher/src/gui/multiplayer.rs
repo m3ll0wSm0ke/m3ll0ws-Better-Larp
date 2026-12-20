@@ -1,6 +1,6 @@
 //! The Multiplayer page: join a friend, host a game.
 use super::*;
-use larp_launcher::multiplayer::{self as session, Host, Prefs, Request};
+use larp_launcher::multiplayer::{self as session, Code, Host, Prefs, Request};
 
 pub(super) const FIELD: u32 = 88; // name, address, password: 88 to 90
 pub(super) const JOIN: u32 = 91;
@@ -8,6 +8,7 @@ pub(super) const HOST: u32 = 92;
 pub(super) const OWN: u32 = 93;
 pub(super) const INVITE: u32 = 94;
 pub(super) const INVITE_LAST: u32 = 95;
+pub(super) const CODE: u32 = 96;
 
 const NAME: usize = 0;
 const ADDRESS: usize = 1;
@@ -31,7 +32,7 @@ impl Multi {
     }
     pub fn push(&mut self, c: char) {
         let Some(i) = self.typing else { return };
-        let room = [24, 160, 64][i];
+        let room = [24, 600, 64][i];
         if !c.is_control() && self.fields[i].chars().count() < room {
             self.fields[i].push(c);
         }
@@ -59,7 +60,7 @@ impl AppState {
             self.multi.loaded = true;
         }
     }
-    /// Ends typing. An invite ("address password") fills both fields; name and address are remembered.
+    /// Ends typing. An invite (a join code, or "address password") fills both fields; name and address are remembered.
     pub(super) fn commit_session_field(&mut self) {
         let Some(i) = self.multi.typing.take() else {
             return;
@@ -68,11 +69,16 @@ impl AppState {
         if i != PASSWORD {
             f[i] = f[i].trim().to_string();
         }
-        if i == ADDRESS
-            && let Some((address, password)) = f[i].clone().split_once(char::is_whitespace)
-        {
-            f[ADDRESS] = address.into();
-            f[PASSWORD] = password.trim().into();
+        if i == ADDRESS {
+            if let Some((code, password)) = session::invite(&f[i]) {
+                f[ADDRESS] = code;
+                if !password.is_empty() {
+                    f[PASSWORD] = password;
+                }
+            } else if let Some((address, password)) = f[i].clone().split_once(char::is_whitespace) {
+                f[ADDRESS] = address.into();
+                f[PASSWORD] = password.trim().into();
+            }
         }
         let p = Prefs {
             name: f[NAME].clone(),
@@ -143,10 +149,22 @@ impl AppState {
                 } else {
                     std::net::Ipv4Addr::UNSPECIFIED
                 };
-                let host = Host::start(&self.root, on, session::PORT, &session::new_password()?)?;
+                let mut host = Host::start(&self.root, on, session::PORT, &session::new_password()?)?;
+                if !cfg!(test) {
+                    host.share();
+                }
                 self.multi.addresses = session::addresses();
                 self.multi.host = Some(host);
                 Ok(Action::None)
+            }
+            CODE => {
+                let h = self.multi.host.as_ref().context("The server is not running")?;
+                let invite = h.invite().with_context(|| match h.code() {
+                    Code::Offline => "No internet connection, so there is no join code".into(),
+                    Code::Failed(why) => format!("No join code: {why}"),
+                    _ => "The join code is not ready yet".into(),
+                })?;
+                Ok(Action::Copy(invite))
             }
             _ => {
                 let h = self.multi.host.as_ref().context("The server is not running")?;

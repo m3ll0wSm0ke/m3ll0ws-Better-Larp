@@ -49,6 +49,10 @@ impl std::fmt::Debug for Request {
 impl Request {
     pub fn new(server: &str, name: &str, password: &str) -> Result<Self> {
         let (server, name) = (server.trim(), name.trim());
+        ensure!(
+            !is_code(server) || invite(server).is_some_and(|(code, _)| code == server),
+            "The join code is not complete. Ask your friend to copy it again."
+        );
         ensure!(valid_server(server), "Enter the host's address, such as 192.168.1.20 or 100.64.0.5:7788");
         let count = name.chars().count();
         ensure!(
@@ -74,6 +78,27 @@ impl Request {
     pub fn env(&self) -> [(&'static str, &str); 3] {
         [(SERVER, &self.server), (NAME, &self.name), (PASSWORD, &self.password)]
     }
+}
+
+/// Join codes start with this; then 52 letters and digits naming the host, a dash and the password.
+const CODE: &str = "MP-";
+const CODE_LEN: usize = 55;
+
+fn is_code(s: &str) -> bool {
+    s.get(..CODE.len()).is_some_and(|p| p.eq_ignore_ascii_case(CODE))
+}
+
+/// The join code in what a friend sent, also with words around it: the host's part and the password.
+pub fn invite(text: &str) -> Option<(String, String)> {
+    let word = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').find(|w| is_code(w) && w.len() >= CODE_LEN)?;
+    let (host, rest) = word.split_at(CODE_LEN);
+    let password = match rest.strip_prefix('-') {
+        Some(p) => p,
+        None if rest.is_empty() => "",
+        None => return None,
+    };
+    let host = host[CODE.len()..].to_ascii_lowercase();
+    host.bytes().all(|b| b.is_ascii_alphanumeric()).then(|| (format!("{CODE}{host}"), password.into()))
 }
 
 fn valid_server(s: &str) -> bool {
@@ -229,6 +254,124 @@ ensure voice
 ensure pvp
 ";
 
+/// The program that carries a session between two PCs, for join codes.
+pub fn tunnel_program(root: &Path) -> PathBuf {
+    root.join("multiplayer").join("vimp-tunnel.exe")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Code {
+    /// Connecting to the internet.
+    #[default]
+    Waiting,
+    Ready(String),
+    Offline,
+    Failed(String),
+}
+
+/// Ends with this process, also when it crashes.
+pub struct Tunnel {
+    child: std::process::Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Tunnel {
+    fn start(root: &Path, log: &str, args: &[&std::ffi::OsStr]) -> Result<(Self, std::process::ChildStdout)> {
+        let exe = tunnel_program(root);
+        ensure!(exe.is_file(), "Join codes are not installed (multiplayer\\vimp-tunnel.exe is missing)");
+        fs::create_dir_all(root.join("logs"))?;
+        let mut cmd = std::process::Command::new(exe);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = own_process(root, cmd.args(args))
+            .stdout(std::process::Stdio::piped())
+            .stderr(fs::File::create(root.join(log))?)
+            .spawn()
+            .context("Cannot start the join code program")?;
+        let out = child.stdout.take().context("no output")?;
+        #[cfg(windows)]
+        let _job = match end_with_us(&child) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        };
+        let tunnel = Self {
+            child,
+            #[cfg(windows)]
+            _job,
+        };
+        Ok((tunnel, out))
+    }
+
+    fn host(root: &Path, port: u16) -> Result<(Self, Arc<Mutex<Code>>)> {
+        let key = root.join("multiplayer").join("server").join("join.key");
+        let port = port.to_string();
+        let args = ["host".as_ref(), "--port".as_ref(), port.as_ref(), "--key".as_ref(), key.as_os_str()];
+        let (tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &args)?;
+        let code = Arc::new(Mutex::new(Code::Waiting));
+        let shared = code.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut mine = String::new();
+            let mut now = Code::Waiting;
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                match line.trim().split_once(' ').unwrap_or((line.trim(), "")) {
+                    ("code", c) => mine = c.into(),
+                    ("online", _) => now = Code::Ready(mine.clone()),
+                    ("offline", _) => now = Code::Offline,
+                    ("error", why) => now = Code::Failed(why.into()),
+                    _ => {}
+                }
+                *shared.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+            }
+            if !matches!(now, Code::Failed(_)) {
+                *shared.lock().unwrap_or_else(|e| e.into_inner()) = Code::Failed("it stopped".into());
+            }
+        });
+        Ok((tunnel, code))
+    }
+
+    /// Finds the host of a join code. The address the game can use, for as long as the returned tunnel lives.
+    fn join(root: &Path, code: &str) -> Result<(Self, String)> {
+        use std::io::BufRead;
+        let (tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &["join".as_ref(), code.as_ref()])?;
+        // It answers within a minute, or ends; either way there is a line or the end of the output.
+        let mut lines = std::io::BufReader::new(out);
+        let mut line = String::new();
+        lines.read_line(&mut line)?;
+        match line.trim().split_once(' ') {
+            Some(("ready", address)) if valid_server(address) => {
+                // It says little more, but must never wait for a reader.
+                std::thread::spawn(move || std::io::copy(&mut lines, &mut std::io::sink()));
+                Ok((tunnel, address.into()))
+            }
+            Some(("error", why)) if why.contains("no game found") => {
+                bail!("No game found with this join code. Is your friend still hosting, and is this the newest code?")
+            }
+            Some(("error", why)) => bail!("The join code did not work: {why}"),
+            _ => bail!("The join code program stopped. See logs/multiplayer-join.log."),
+        }
+    }
+}
+
+/// `req` as the game can use it. For a join code that takes a tunnel, which must live as long as the game.
+pub fn reach(root: &Path, req: &Request) -> Result<(Request, Option<Tunnel>)> {
+    if !is_code(&req.server) {
+        return Ok((req.clone(), None));
+    }
+    let (tunnel, server) = Tunnel::join(root, &req.server)?;
+    Ok((Request { server, ..req.clone() }, Some(tunnel)))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostStatus {
     pub online: bool,
@@ -248,6 +391,8 @@ pub struct Host {
     pub password: String,
     status: Arc<Mutex<HostStatus>>,
     stop: Arc<AtomicBool>,
+    tunnel: Option<Tunnel>,
+    code: Arc<Mutex<Code>>,
 }
 
 impl Host {
@@ -330,7 +475,33 @@ impl Host {
             password: password.into(),
             status,
             stop,
+            tunnel: None,
+            code: Arc::default(),
         })
+    }
+
+    /// Gets a join code for this server. Without one, friends in the same network can still join.
+    pub fn share(&mut self) {
+        match Tunnel::host(&self.root, self.port) {
+            Ok((tunnel, code)) => (self.tunnel, self.code) = (Some(tunnel), code),
+            Err(e) => self.set_code(Code::Failed(format!("{e:#}"))),
+        }
+    }
+
+    pub fn code(&self) -> Code {
+        self.code.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_code(&self, code: Code) {
+        *self.code.lock().unwrap_or_else(|e| e.into_inner()) = code;
+    }
+
+    /// What to send to friends.
+    pub fn invite(&self) -> Option<String> {
+        match self.code() {
+            Code::Ready(code) => Some(format!("{code}-{}", self.password)),
+            _ => None,
+        }
     }
 
     pub fn status(&self) -> HostStatus {
@@ -472,6 +643,64 @@ mod tests {
         let r = Request::new(" host ", " Jay ", "secret").unwrap();
         assert_eq!((r.server.as_str(), r.name.as_str()), ("host", "Jay"));
         assert!(!format!("{r:?}").contains("secret"));
+    }
+
+    #[test]
+    fn join_codes() {
+        let host = format!("MP-{}", "abcdefghjkmnpqrstuwxyz1345".repeat(2));
+        let whole = format!("{host}-HUNTER2222");
+        let both = Some((host.clone(), "HUNTER2222".to_string()));
+        for text in [whole.clone(), format!(" {whole}\r\n"), format!("join me: {whole}."), format!("\"{whole}\" quick!")] {
+            assert_eq!(invite(&text), both, "{text}");
+        }
+        assert_eq!(invite(&host), Some((host.clone(), String::new())));
+        assert_eq!(invite(&host.to_uppercase()), Some((host.clone(), String::new())));
+        for bad in ["", "MP-", "MP-abc-PASS", &host[..54], &format!("{host}x"), "100.64.0.5:7788 HUNTER2222", "é"] {
+            assert_eq!(invite(bad), None, "{bad}");
+        }
+        assert!(Request::new(&host, "Jay", "x").is_ok());
+        for bad in ["MP-abc", &host[..54], &whole] {
+            let why = format!("{:#}", Request::new(bad, "Jay", "x").unwrap_err());
+            assert!(why.contains("not complete"), "{why}");
+        }
+    }
+
+    /// Over the real internet, both ends on this PC. Needs `LMB_TEST_VIMP` and `LMB_TEST_ROOT`, as the hosting test.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the built multiplayer mod and the internet"]
+    fn friends_join_with_a_code() -> Result<()> {
+        let vimp = PathBuf::from(std::env::var("LMB_TEST_VIMP")?);
+        let root = PathBuf::from(std::env::var("LMB_TEST_ROOT")?).join("code");
+        let _ = fs::remove_dir_all(&root);
+        copy_kit(&vimp, &root.join("multiplayer"))?;
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD")?;
+        host.share();
+        let start = Instant::now();
+        while host.invite().is_none() || !host.status().online {
+            ensure!(!matches!(host.code(), Code::Failed(_)), "{:?}", host.code());
+            ensure!(host.ended().is_none() && start.elapsed() < Duration::from_secs(60), "{:?}", host.code());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (code, password) = invite(&host.invite().unwrap()).context("the host's own invite")?;
+        let (req, tunnel) = reach(&root, &Request::new(&code, "Friend", &password)?)?;
+        ensure!(tunnel.is_some() && req.server.starts_with("127.0.0.1:") && req.server != format!("127.0.0.1:{port}"));
+        let bot = |password: &str| {
+            let mut cmd = std::process::Command::new(root.join("multiplayer").join("vimp-bot.exe"));
+            cmd.args(["--server", &req.server, "--count", "1", "--seconds", "4", "--password", password]).output()
+        };
+        let said = bot("SECRETWORD")?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
+        assert!(said.contains("welcome"), "{said}");
+        let said = bot("WRONG")?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
+        assert!(!said.contains("welcome"), "{said}");
+        drop(tunnel);
+        drop(host);
+        let log = fs::read_to_string(root.join("logs/multiplayer-join.log"))?;
+        assert!(!log.contains("SECRETWORD") && !log.contains("MP-"), "{log}");
+        Ok(())
     }
 
     #[cfg(windows)]

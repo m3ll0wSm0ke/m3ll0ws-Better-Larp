@@ -1732,7 +1732,7 @@ impl AppState {
                 Shader | Saves | Snapshots | Versions | Overlay => Tools,
                 _ => Home,
             }),
-            multiplayer::FIELD..=multiplayer::INVITE_LAST => return self.session_action(id),
+            multiplayer::FIELD..=multiplayer::CODE => return self.session_action(id),
             PLAY | DONE => {
                 ensure!(!self.busy(), "Wait for the current operation");
                 if self.page == Setup(3) {

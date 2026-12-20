@@ -1618,7 +1618,20 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     let saved = fs::read_to_string(a.root.join("multiplayer/launcher.json"))?;
     assert!(saved.contains("100.64.0.5:7788") && saved.contains("Jay"), "{saved}");
     assert!(!saved.contains("HUNTER"), "{saved}");
+    // A join code, pasted with the words around it.
     let r = a.take_session().context("no session")?;
+    let host = format!("MP-{}", "abcdefghjkmnpqrstuwxyz1345".repeat(2));
+    for _ in 0.."100.64.0.5:7788".len() {
+        click(&mut a, multiplayer::FIELD + 1)?;
+        a.input(Input::Key(8))?;
+    }
+    type_into(&mut a, 1, &format!("come play: {host}-OTHERWORD2"))?;
+    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::Play);
+    frame(&mut a)?;
+    shot(&a, "multiplayer_code.png")?;
+    let by_code = a.take_session().context("no session")?;
+    assert_eq!((&by_code.server, by_code.password.as_str()), (&host, "OTHERWORD2"));
+    assert!(!fs::read_to_string(a.root.join("multiplayer/launcher.json"))?.contains("OTHERWORD"));
     assert_eq!(
         (r.server.as_str(), r.name.as_str(), r.password.as_str()),
         ("100.64.0.5:7788", "Jay", "HUNTER2222")
@@ -1666,9 +1679,13 @@ fn multiplayer_page_hosts() -> Result<()> {
         ("Over Tailscale", [100, 64, 0, 5].into()),
         ("Same network", [192, 168, 1, 20].into()),
     ];
+    assert!(click(&mut a, multiplayer::CODE).is_err(), "no code yet");
+    let host = format!("MP-{}", "abcdefghjkmnpqrstuwxyz1345".repeat(2));
+    a.multi.host.as_ref().unwrap().set_code(core::multiplayer::Code::Ready(host.clone()));
     frame(&mut a)?;
     shot(&a, "multiplayer_host.png")?;
     let password = a.multi.host.as_ref().unwrap().password.clone();
+    assert_eq!(click(&mut a, multiplayer::CODE)?, Action::Copy(format!("{host}-{password}")));
     let invite = format!("100.64.0.5:7788 {password}");
     assert_eq!(click(&mut a, multiplayer::INVITE)?, Action::Copy(invite));
     assert_eq!(click(&mut a, multiplayer::OWN)?, Action::Play);
