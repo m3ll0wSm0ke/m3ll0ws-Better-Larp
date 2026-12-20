@@ -531,8 +531,11 @@ fn prepare(
 
         let hw = hardware()?;
         let runtime_exes = preflight::runtime_exe_paths(root);
-        let _ = preflight::ensure_gpu_preference(&runtime_exes);
-        let _ = preflight::ensure_game_bar_registration(&runtime_exes);
+        // Not from tests: the Game Bar entry has one fixed name, so a test would point the player's at a temp folder.
+        if !cfg!(test) {
+            let _ = preflight::ensure_gpu_preference(&runtime_exes);
+            let _ = preflight::ensure_game_bar_registration(&runtime_exes);
+        }
         let _ = preflight::run_health_checks(root, &cfg, &hw, None);
 
         let host = frontier::Host::probe(root, cfg.effective_console() == "series-s", hw.clone());
@@ -880,6 +883,18 @@ pub fn play_with_options(
     profile: Option<&str>,
     force_v3: bool,
 ) -> Result<i32> {
+    let multiplayer = crate::multiplayer::Request::from_env()?;
+    play_session(root, facts, profile, force_v3, multiplayer.as_ref())
+}
+
+/// Starts the game and waits for it to close, on a server if `multiplayer` names one.
+pub(crate) fn play_session(
+    root: &Path,
+    facts: Option<&str>,
+    profile: Option<&str>,
+    force_v3: bool,
+    multiplayer: Option<&crate::multiplayer::Request>,
+) -> Result<i32> {
     let plan = prepare(root, profile, force_v3, || {
         play_hardware(facts, || {
             #[cfg(windows)]
@@ -897,18 +912,33 @@ pub fn play_with_options(
         base,
         r,
         use_v07,
-        argv,
-        vars,
+        mut argv,
+        mut vars,
         env,
         game,
         screen,
-        warnings,
+        mut warnings,
         memory,
         _lock,
         #[cfg(windows)]
         _mutex,
     } = plan;
     let root = base.as_path();
+    if let Some(req) = multiplayer {
+        ensure!(use_v07, "Multiplayer needs version 0.7.0 or newer");
+        let title = PathBuf::from(&argv[1]);
+        let session = crate::multiplayer::prepare(root, &title, &vars, req)?;
+        ensure!(
+            session.vars.keys().all(|k| !env.contains_key(k)),
+            "An override in lmb.toml would move the session's data folder. Remove it to play multiplayer."
+        );
+        vars.extend(session.vars);
+        // After the `--` every start ends with: these are the game's own.
+        argv.extend(session.title_args);
+    } else if let Some(problem) = crate::multiplayer::recover(root) {
+        launcher_log(root, &problem);
+        warnings.push(problem);
+    }
     if !use_v07 && r.legacy {
         seed_settings(root, &title_id, &r.version, &game, &vars, screen.as_deref())?;
     }
@@ -1087,7 +1117,7 @@ mod win {
         let mut env = std::collections::BTreeMap::new();
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy().to_ascii_uppercase();
-            if !k.starts_with("LARP_") {
+            if !k.starts_with("LARP_") && !k.starts_with(crate::multiplayer::PREFIX) {
                 env.insert(k, v);
             }
         }

@@ -284,6 +284,7 @@ pub mod art;
 pub mod discover;
 pub mod launch;
 pub mod migrate;
+pub mod multiplayer;
 pub mod nv_heap;
 pub mod preflight;
 pub mod report;
