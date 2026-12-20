@@ -1138,9 +1138,9 @@ fn handoff(
     hw: &discover::Hardware,
     session: Option<&core::multiplayer::Request>,
 ) -> Result<std::process::Child> {
-    use core::multiplayer::{NAME, PASSWORD, SERVER};
+    use core::multiplayer::{MODS, NAME, PASSWORD, SERVER};
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    for k in [SERVER, NAME, PASSWORD] {
+    for k in [SERVER, NAME, PASSWORD, MODS] {
         cmd.env_remove(k);
     }
     if let Some(s) = session {

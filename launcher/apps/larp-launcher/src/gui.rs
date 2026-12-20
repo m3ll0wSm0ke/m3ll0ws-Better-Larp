@@ -1294,6 +1294,10 @@ impl AppState {
     pub fn poll(&mut self) -> Result<Action> {
         self.cleanup.poll();
         self.poll_host();
+        match self.poll_join()? {
+            Action::None => {}
+            action => return Ok(action),
+        }
         self.background_jobs();
         self.fetch_needed_mfg();
         if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
@@ -1732,7 +1736,9 @@ impl AppState {
                 Shader | Saves | Snapshots | Versions | Overlay => Tools,
                 _ => Home,
             }),
-            multiplayer::FIELD..=multiplayer::CODE => return self.session_action(id),
+            multiplayer::FIELD..=multiplayer::DECLINE | multiplayer::MOD..=multiplayer::MOD_LAST => {
+                return self.session_action(id);
+            }
             PLAY | DONE => {
                 ensure!(!self.busy(), "Wait for the current operation");
                 if self.page == Setup(3) {
@@ -2075,6 +2081,7 @@ impl AppState {
     }
     pub fn polling(&self) -> bool {
         self.busy()
+            || self.multi.working()
             || self.probe.is_some()
             || self.pending.is_some()
             || self.health_job.is_some()
