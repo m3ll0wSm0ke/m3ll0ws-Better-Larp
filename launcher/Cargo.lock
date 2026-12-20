@@ -402,6 +402,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "fs2",
+ "getrandom 0.4.4",
  "image",
  "larp-settings",
  "larp-ui",

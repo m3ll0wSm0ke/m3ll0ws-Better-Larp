@@ -285,6 +285,62 @@ thread_local! {
 fn send(event: Event) {
     QUEUE.with_borrow_mut(|q| q.push_back(event));
 }
+struct OpenedClipboard;
+impl OpenedClipboard {
+    fn new(hwnd: HWND) -> windows::core::Result<Self> {
+        unsafe { windows::Win32::System::DataExchange::OpenClipboard(Some(hwnd))? };
+        Ok(Self)
+    }
+}
+impl Drop for OpenedClipboard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
+}
+const UNICODE_TEXT: u32 = 13;
+fn clipboard(hwnd: HWND) -> Option<String> {
+    use windows::Win32::{
+        Foundation::HGLOBAL,
+        System::{DataExchange::GetClipboardData, Memory::*},
+    };
+    let _open = OpenedClipboard::new(hwnd).ok()?;
+    unsafe {
+        let memory = HGLOBAL(GetClipboardData(UNICODE_TEXT).ok()?.0);
+        let text = GlobalLock(memory).cast::<u16>();
+        if text.is_null() {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(text, GlobalSize(memory) / 2);
+        let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+        let out = String::from_utf16_lossy(&units[..end]);
+        let _ = GlobalUnlock(memory);
+        Some(out)
+    }
+}
+fn copy(hwnd: HWND, text: &str) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{GlobalFree, HANDLE},
+        System::{DataExchange::*, Memory::*},
+    };
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let _open = OpenedClipboard::new(hwnd)?;
+    unsafe {
+        EmptyClipboard()?;
+        let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)?;
+        let to = GlobalLock(memory).cast::<u16>();
+        if !to.is_null() {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), to, units.len());
+            let _ = GlobalUnlock(memory);
+        }
+        if to.is_null() || SetClipboardData(UNICODE_TEXT, Some(HANDLE(memory.0))).is_err() {
+            let _ = GlobalFree(Some(memory));
+            anyhow::bail!("Could not copy");
+        }
+    }
+    Ok(())
+}
 fn character(unit: u16) {
     HIGH.with(|pending| {
         if (0xd800..=0xdbff).contains(&unit) {
@@ -360,6 +416,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 HIGH.with(|p| p.set(None));
                 send(Event::Clear(false));
                 DefWindowProcW(hwnd, msg, w, l)
+            }
+            WM_CHAR if w.0 == 0x16 => {
+                // Ctrl+V: typed into the open field.
+                let text = clipboard(hwnd).unwrap_or_default();
+                for ch in text.trim().chars().filter(|c| !c.is_control()).take(256) {
+                    send(Event::Input(Input::Char(ch)));
+                }
+                LRESULT(0)
             }
             WM_CHAR => {
                 character(w.0 as u16);
@@ -814,10 +878,15 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
             },
+            Action::Copy(text) => {
+                copy(hwnd, &text)?;
+                a.toast("Invite copied · Send it only to friends".into(), None);
+            }
             Action::Play => {
+                let session = a.take_session();
                 ensure!(!a.busy(), "Wait for the current operation");
                 a.preflight()?;
-                let child = handoff(a.root(), &a.hw).context(crate::GameStart)?;
+                let child = handoff(a.root(), &a.hw, session.as_ref()).context(crate::GameStart)?;
                 a.begin_launch(Box::new(child));
             }
             Action::Quit => {
@@ -1064,9 +1133,20 @@ fn interact(root: &Path) -> Result<()> {
     drop(state);
     Ok(())
 }
-fn handoff(root: &Path, hw: &discover::Hardware) -> Result<std::process::Child> {
-    let exe = std::env::current_exe()?;
-    Ok(std::process::Command::new(exe)
+fn handoff(
+    root: &Path,
+    hw: &discover::Hardware,
+    session: Option<&core::multiplayer::Request>,
+) -> Result<std::process::Child> {
+    use core::multiplayer::{NAME, PASSWORD, SERVER};
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    for k in [SERVER, NAME, PASSWORD] {
+        cmd.env_remove(k);
+    }
+    if let Some(s) = session {
+        cmd.envs(s.env());
+    }
+    Ok(cmd
         .args(["--play", "--hardware"])
         .arg(serde_json::to_string(hw)?)
         .env("LMB_LAUNCHER_PARENT", "1")

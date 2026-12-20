@@ -27,6 +27,7 @@ use std::{
 mod desktop;
 mod launching;
 mod legacy_cache;
+mod multiplayer;
 mod paint;
 mod rows;
 pub mod smoke;
@@ -43,19 +44,21 @@ pub(crate) const PRESETS: [(&str, &str, &str); 5] = [
     ("ps5-pro", "PS5 Pro", "Balanced RR · frame gen off"),
     ("high-end", "High-End PC", "RR · frame gen off"),
 ];
-const TABS: [&str; 5] = [
+const TABS: [&str; 6] = [
     "Home",
     "Graphics",
     "Display & HDR",
     "Controls & Audio",
     "Tools",
+    "Multiplayer",
 ];
-const PAGES: [Page; 5] = [
+const PAGES: [Page; 6] = [
     Page::Home,
     Page::Graphics,
     Page::Display,
     Page::Controls,
     Page::Tools,
+    Page::Multiplayer,
 ];
 const PLAY: u32 = 1;
 const NEXT: u32 = 2;
@@ -143,6 +146,7 @@ pub(crate) enum Page {
     Snapshots,
     Versions,
     Overlay,
+    Multiplayer,
     Launching,
     Crash,
 }
@@ -159,6 +163,7 @@ impl Page {
             | Page::Snapshots
             | Page::Versions
             | Page::Overlay => Some(4),
+            Page::Multiplayer => Some(5),
             _ => None,
         }
     }
@@ -185,6 +190,7 @@ pub enum Action {
     Reveal(PathBuf),
     Open(PathBuf),
     Draft(String),
+    Copy(String),
     DeveloperMode,
     Hide,
     Restore,
@@ -320,6 +326,7 @@ pub struct AppState {
     cleanup: legacy_cache::Cleanup,
     after: Option<u32>,
     launch: Option<Launch>,
+    multi: multiplayer::Multi,
     launch_error: Option<String>,
     crash: Option<preflight::CrashDiagnosis>,
     pub hits: HitMap,
@@ -522,6 +529,7 @@ impl AppState {
             cleanup: Default::default(),
             after: None,
             launch: None,
+            multi: Default::default(),
             launch_error: None,
             crash: None,
             hits: HitMap::default(),
@@ -1171,9 +1179,13 @@ impl AppState {
         if let Err(e) = self.commit_edits(false) {
             self.log(&format!("Could not keep typed value: {e:#}"));
         }
+        self.commit_session_field();
         self.reset_focus();
         self.cleanup.disarm();
         self.page = page;
+        if page == Page::Multiplayer {
+            self.load_session_fields();
+        }
         self.typing = None;
         self.save_error = None;
         self.close_steam = false;
@@ -1195,6 +1207,7 @@ impl AppState {
             Page::Launching => CANCEL,
             Page::Crash => CRASH,
             Page::Snapshots | Page::Versions => BACK,
+            Page::Multiplayer => multiplayer::JOIN,
         };
         self.springs.remove(&900);
         self.until = 0.;
@@ -1209,7 +1222,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
     }
     fn start(
         &mut self,
@@ -1280,6 +1293,7 @@ impl AppState {
     }
     pub fn poll(&mut self) -> Result<Action> {
         self.cleanup.poll();
+        self.poll_host();
         self.background_jobs();
         self.fetch_needed_mfg();
         if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
@@ -1452,13 +1466,18 @@ impl AppState {
     }
     fn finish_launch(&mut self, code: i32, started: i64, canceled: bool) {
         self.reload_cfg();
+        let after = if std::mem::take(&mut self.multi.playing) {
+            Page::Multiplayer
+        } else {
+            Page::Home
+        };
         match launching::outcome(&self.root, code, started, canceled) {
             Outcome::Success => {
-                self.goto(Page::Home);
+                self.goto(after);
                 self.toast("Game closed · Settings reloaded".into(), None);
             }
             Outcome::Canceled => {
-                self.goto(Page::Home);
+                self.goto(after);
                 self.toast("Launch canceled".into(), None);
             }
             Outcome::Failed(reason) => {
@@ -1680,7 +1699,7 @@ impl AppState {
             return Ok(Action::None);
         }
         match id {
-            NAV..=24 => self.goto(PAGES[(id - NAV) as usize]),
+            NAV..=25 => self.goto(PAGES[(id - NAV) as usize]),
             GAME if !self.writable() => bail!("Read only"),
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
@@ -1713,6 +1732,7 @@ impl AppState {
                 Shader | Saves | Snapshots | Versions | Overlay => Tools,
                 _ => Home,
             }),
+            multiplayer::FIELD..=multiplayer::INVITE_LAST => return self.session_action(id),
             PLAY | DONE => {
                 ensure!(!self.busy(), "Wait for the current operation");
                 if self.page == Setup(3) {
@@ -2079,6 +2099,8 @@ impl AppState {
         if let Err(e) = self.commit_edits(false).and_then(|_| self.flush()) {
             self.log(&format!("Close: unsaved changes dropped: {e:#}"));
         }
+        self.commit_session_field();
+        self.multi.host = None;
         self.closing();
     }
     pub fn preflight(&mut self) -> Result<()> {
@@ -2200,6 +2222,10 @@ impl AppState {
             Input::Up(x, y) => {
                 let h = hit(x, y);
                 let pressed = h.filter(|h| Some((h.node, h.part)) == self.down.take());
+                let open = self.multi.typing.map(|i| multiplayer::FIELD + i as u32);
+                if open.is_some() && pressed.map(|h| h.node) != open {
+                    self.commit_session_field();
+                }
                 if typing_id.is_some() && pressed.is_none_or(|h| Some(h.node) != typing_id) {
                     self.commit_edits(false)?;
                 }
@@ -2225,6 +2251,10 @@ impl AppState {
             }
             Input::Search => return Ok(Action::None),
             Input::Char(c) => {
+                if self.multi.typing.is_some() {
+                    self.multi.push(c);
+                    return Ok(Action::None);
+                }
                 if let Some((i, s)) = &mut self.typing {
                     let digits = matches!(ROWS[*i].kind, Kind::FrameRate);
                     if digits {
@@ -2259,7 +2289,8 @@ impl AppState {
                         if !self.external {
                             self.flush()?;
                         }
-                        self.goto(PAGES[(i + if b == 256 { 4 } else { 1 }) % 5]);
+                        let step = if b == 256 { PAGES.len() - 1 } else { 1 };
+                        self.goto(PAGES[(i + step) % PAGES.len()]);
                     }
                     return Ok(Action::None);
                 }
@@ -2267,6 +2298,9 @@ impl AppState {
             },
             Input::Key(k) => k,
         };
+        if self.session_key(key) {
+            return Ok(Action::None);
+        }
         if let Some((i, s)) = &mut self.typing {
             match key {
                 8 => {

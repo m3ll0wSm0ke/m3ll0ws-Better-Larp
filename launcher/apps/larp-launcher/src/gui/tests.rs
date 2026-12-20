@@ -156,14 +156,14 @@ fn write_logs(root: &Path, name: &str, body: &str) -> Result<()> {
 }
 
 #[test]
-fn five_tabs_with_tools_highlight_on_every_sub_view() -> Result<()> {
+fn every_tab_with_tools_highlight_on_every_sub_view() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(TABS.len(), 5);
-    for i in 0..5 {
+    assert_eq!(TABS.len(), 6);
+    for i in 0..6 {
         assert!(!parts(&a, NAV + i).is_empty(), "tab {i} missing");
     }
-    assert!(parts(&a, NAV + 5).is_empty());
+    assert!(parts(&a, NAV + 6).is_empty());
     assert!(tab_active(&a, 0) && !tab_active(&a, 4));
     for (id, page) in [
         (NAV + 4, Page::Tools),
@@ -1580,5 +1580,102 @@ fn verified_runtime_edits_and_preflight() -> Result<()> {
     drop(lock);
     fs::remove_file(root.join("title.exe"))?;
     assert!(a.preflight().is_err() && a.page == Page::Setup(1));
+    Ok(())
+}
+
+fn type_into(a: &mut AppState, field: u32, text: &str) -> Result<()> {
+    click(a, multiplayer::FIELD + field)?;
+    for c in text.chars() {
+        a.input(Input::Char(c))?;
+    }
+    frame(a)
+}
+
+fn shot(a: &AppState, name: &str) -> Result<()> {
+    if let Some(out) = std::env::var_os("LMB_SHOT") {
+        larp_ui::soft::write_png(&a.software(), &PathBuf::from(out).join(name))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn multiplayer_page_joins_with_an_invite() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    click(&mut a, NAV + 5)?;
+    frame(&mut a)?;
+    assert!(parts(&a, multiplayer::JOIN).is_empty(), "not installed: nothing to press");
+    fs::create_dir_all(a.root.join("multiplayer"))?;
+    fs::write(a.root.join("multiplayer/vimp.exe"), b"fixture")?;
+    frame(&mut a)?;
+    assert!(click(&mut a, multiplayer::JOIN).is_err(), "no name and address yet");
+    type_into(&mut a, 0, "Jay")?;
+    // Typing an invite, then straight to Join: both fields are filled, and the password is on no disk.
+    type_into(&mut a, 1, "100.64.0.5:7788 HUNTER2222")?;
+    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::Play);
+    frame(&mut a)?;
+    shot(&a, "multiplayer_join.png")?;
+    let saved = fs::read_to_string(a.root.join("multiplayer/launcher.json"))?;
+    assert!(saved.contains("100.64.0.5:7788") && saved.contains("Jay"), "{saved}");
+    assert!(!saved.contains("HUNTER"), "{saved}");
+    let r = a.take_session().context("no session")?;
+    assert_eq!(
+        (r.server.as_str(), r.name.as_str(), r.password.as_str()),
+        ("100.64.0.5:7788", "Jay", "HUNTER2222")
+    );
+    // The next plain PLAY is not a session.
+    click(&mut a, NAV)?;
+    frame(&mut a)?;
+    assert_eq!(click(&mut a, PLAY)?, Action::Play);
+    assert!(a.take_session().is_none());
+    // Escape leaves a field, not the page; what was typed stays.
+    click(&mut a, NAV + 5)?;
+    frame(&mut a)?;
+    type_into(&mut a, 0, "x")?;
+    a.input(Input::Key(27))?;
+    assert_eq!(a.page, Page::Multiplayer);
+    assert_eq!((a.multi.typing, a.multi.shown(0).as_str()), (None, "Jayx"));
+    Ok(())
+}
+
+/// The page while a real server runs. Needs `LMB_TEST_VIMP`, as multiplayer.rs's own tests.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs the built multiplayer mod"]
+fn multiplayer_page_hosts() -> Result<()> {
+    let vimp = PathBuf::from(std::env::var("LMB_TEST_VIMP")?);
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    fs::create_dir_all(a.root.join("multiplayer"))?;
+    for f in ["vimp.exe", "vimp-server.exe"] {
+        fs::copy(vimp.join(f), a.root.join("multiplayer").join(f))?;
+    }
+    click(&mut a, NAV + 5)?;
+    frame(&mut a)?;
+    type_into(&mut a, 0, "Jay")?;
+    click(&mut a, multiplayer::HOST)?;
+    let start = Instant::now();
+    while !a.multi.host.as_ref().is_some_and(|h| h.status().online) {
+        a.poll()?;
+        ensure!(a.multi.hosting(), "{}", a.message);
+        ensure!(start.elapsed() < Duration::from_secs(20), "the server never answered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Pictures show made-up addresses, never this PC's.
+    a.multi.addresses = vec![
+        ("Over Tailscale", [100, 64, 0, 5].into()),
+        ("Same network", [192, 168, 1, 20].into()),
+    ];
+    frame(&mut a)?;
+    shot(&a, "multiplayer_host.png")?;
+    let password = a.multi.host.as_ref().unwrap().password.clone();
+    let invite = format!("100.64.0.5:7788 {password}");
+    assert_eq!(click(&mut a, multiplayer::INVITE)?, Action::Copy(invite));
+    assert_eq!(click(&mut a, multiplayer::OWN)?, Action::Play);
+    let r = a.take_session().context("no session")?;
+    assert_eq!((r.server.as_str(), &r.password), ("127.0.0.1:7788", &password));
+    frame(&mut a)?;
+    click(&mut a, multiplayer::HOST)?;
+    assert!(!a.multi.hosting());
     Ok(())
 }
