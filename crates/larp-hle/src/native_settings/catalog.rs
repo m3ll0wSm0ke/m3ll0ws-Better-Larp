@@ -187,7 +187,8 @@ impl NativeRow {
         match self.id {
             NativeRowId::LivePreview => preview_enabled && matches!(group, Group::Display | Group::Presets),
             NativeRowId::GraphicsPreset => self.group == group,
-            NativeRowId::Setting(id) => self.group == group && id.listed(),
+            // DLSS 5 stays out of the game's own pause menu, whose pool of rows is fixed.
+            NativeRowId::Setting(id) => self.group == group && id.listed() && id != SettingId::DlssNr,
         }
     }
 

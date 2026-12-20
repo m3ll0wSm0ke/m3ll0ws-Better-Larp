@@ -173,7 +173,8 @@ impl SettingId {
     }
 }
 
-pub const UNLISTED: [SettingId; 1] = [SettingId::DlssNr];
+/// Settings kept out of every menu: none now (DLSS 5 was, until the owner asked for it on 2026-12-20).
+pub const UNLISTED: [SettingId; 0] = [];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -1156,8 +1157,10 @@ mod tests {
     }
 
     #[test]
-    fn dlss5_neural_rendering_is_listed_on_no_tab_in_either_view() {
-        assert_eq!(UNLISTED, [SettingId::DlssNr]);
+    fn dlss5_neural_rendering_is_listed_with_the_advanced_upscaling_settings() {
+        assert!(UNLISTED.is_empty());
+        assert!(!Rows::for_tab(Tab::Upscaling, false).as_slice().contains(&SettingId::DlssNr));
+        assert!(Rows::for_tab(Tab::Upscaling, true).as_slice().contains(&SettingId::DlssNr));
         for tab in Tab::ALL {
             for advanced in [false, true] {
                 let expected: Vec<SettingId> = CATALOG
@@ -1168,11 +1171,10 @@ mod tests {
                     })
                     .filter(|s| advanced || !s.advanced)
                     .map(|s| s.id)
-                    .filter(|&id| id != SettingId::DlssNr)
                     .collect();
                 assert_eq!(Rows::for_tab(tab, advanced).as_slice(), expected.as_slice(), "{tab:?} {advanced}");
             }
         }
-        assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq([SettingId::DlssNr]));
+        assert!(SettingId::ALL.into_iter().all(SettingId::listed));
     }
 }

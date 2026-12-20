@@ -17,6 +17,7 @@ mod hud_virtual;
 mod inspect;
 mod jobpool;
 mod letterbox;
+mod menu_api;
 mod mips;
 mod mods;
 #[cfg(windows)]

@@ -1,0 +1,98 @@
+//! What `larp.exe` exports for a mod that draws the one in-game menu: the same settings as F10's, read and
+//! changed through the overlay, so `lmb.toml` stays their only home.
+//!
+//! Text is UTF-8 with a terminating zero, cut to the buffer; each such function returns the length the
+//! whole text has (0: nothing). Any thread may call them; a panic never crosses into the mod.
+
+use std::panic::catch_unwind;
+
+use larp_gpu::overlay::ingame;
+use larp_gpu::overlay::ingame::When;
+
+/// Raised when a function changes its meaning; new functions do not raise it.
+const VERSION: u32 = 1;
+
+fn put(text: &str, to: *mut u8, room: u32) -> u32 {
+    let room = room as usize;
+    if !to.is_null() && room > 0 {
+        let mut n = text.len().min(room - 1);
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        // SAFETY: the caller gives `room` writable bytes at `to`, and n < room.
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), to, n);
+            to.add(n).write(0);
+        }
+    }
+    text.len() as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpMenuVersion() -> u32 {
+    VERSION
+}
+
+/// Called each frame with 1 while the mod draws the one menu; 0 gives F10 back at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpMenuClaim(on: u32) {
+    let _ = catch_unwind(|| ingame::claim_menu(on != 0));
+}
+
+/// 1 when F10 or Start+Select was pressed since the last call.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpMenuAsked() -> u32 {
+    catch_unwind(|| u32::from(ingame::take_menu_asked())).unwrap_or(0)
+}
+
+/// Setting `index` as a line of tab-separated fields (`ingame::setting_line`).
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpSettingLine(index: u32, to: *mut u8, room: u32) -> u32 {
+    catch_unwind(|| ingame::setting_line(index as usize).map_or(0, |line| put(&line, to, room))).unwrap_or(0)
+}
+
+/// Applies and saves a setting: 0 live, 1 the picture restarts, 2 at the next start, -1 refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpSettingChange(index: u32, value: u32) -> i32 {
+    let Ok(value) = u8::try_from(value) else { return -1 };
+    match catch_unwind(|| ingame::change_setting(index as usize, value)) {
+        Ok(Some(When::Now)) => 0,
+        Ok(Some(When::Reset)) => 1,
+        Ok(Some(When::Start)) => 2,
+        _ => -1,
+    }
+}
+
+/// What DLSS 5 neural rendering does now, in words.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpNeuralStatus(to: *mut u8, room: u32) -> u32 {
+    catch_unwind(|| put(&larp_gpu::nr::status(), to, room)).unwrap_or(0)
+}
+
+/// Opens the engine's own panel on its achievements, which no other menu shows.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpOpenAchievements() {
+    let _ = catch_unwind(ingame::request_open_achievements);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cut_between_letters_and_always_ended() {
+        let mut b = [9u8; 4];
+        assert_eq!(put("ab\u{e9}z", b.as_mut_ptr(), 4), 5);
+        assert_eq!(&b, b"ab\0\x09");
+        assert_eq!(put("ab", std::ptr::null_mut(), 0), 2);
+        assert_eq!(put("a", b.as_mut_ptr(), 4), 1);
+        assert_eq!(&b[..2], b"a\0");
+    }
+
+    #[test]
+    fn a_setting_that_is_not_there_is_refused() {
+        assert_eq!(LarpSettingChange(9999, 0), -1);
+        assert_eq!(LarpSettingChange(0, 300), -1);
+        assert_eq!(LarpSettingLine(9999, std::ptr::null_mut(), 0), 0);
+    }
+}

@@ -352,6 +352,8 @@ pub struct OverlayShell {
     ach_filter: AchievementFilter,
     ach_scroll_px: f32,
     ach_scroll_manual: bool,
+    menu_elsewhere: bool,
+    menu_asked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,6 +415,8 @@ impl OverlayShell {
             ach_filter: AchievementFilter::All,
             ach_scroll_px: 0.0,
             ach_scroll_manual: false,
+            menu_elsewhere: false,
+            menu_asked: false,
         }
     }
 
@@ -463,6 +467,41 @@ impl OverlayShell {
         let t = t.max(self.now);
         self.now = t;
         self.ach_toast.push(notice);
+    }
+
+    /// While a mod draws the one menu, F10 and Start+Select ask for it instead of opening the sheet.
+    pub fn set_menu_elsewhere(&mut self, on: bool, t: f64) {
+        if on == self.menu_elsewhere {
+            return;
+        }
+        self.menu_elsewhere = on;
+        self.menu_asked = false;
+        if on {
+            self.close(t);
+        }
+    }
+
+    /// Whether the menu was asked for since the last call.
+    pub fn take_menu_asked(&mut self) -> bool {
+        std::mem::take(&mut self.menu_asked)
+    }
+
+    /// A change made in another menu: the sheet's own way of applying and saving, without its notices.
+    pub fn change_from_menu(
+        &mut self,
+        id: SettingId,
+        v: u8,
+        t: f64,
+        host: &mut dyn OverlayHost,
+    ) -> Result<When, HostError> {
+        let t = t.max(self.now);
+        self.sync_host(t, host);
+        if self.is_locked(id) || usize::from(v) >= id.spec().options.len() {
+            return Err(HostError::Rejected);
+        }
+        self.write(id, v, false, t, host)?;
+        self.undo = None;
+        Ok(self.effective(id))
     }
 
     /// Closes the sheet without touching any setting.
@@ -1195,6 +1234,8 @@ impl OverlayShell {
             Action::ToggleSheet => {
                 if self.sheet_open {
                     self.close_sheet(t);
+                } else if self.menu_elsewhere {
+                    self.menu_asked |= self.pause.allows_sheet();
                 } else {
                     self.open_from_menu(t, host);
                 }
@@ -1952,6 +1993,42 @@ mod tests {
         assert_eq!(r.pad_edge(PadButton::Select, false), Verdict::Pass);
         assert_eq!(r.pad_edge(PadButton::Start, false), Verdict::Consume);
         assert!(!r.shell.input().game_holds_anything());
+    }
+
+    #[test]
+    fn a_menu_elsewhere_is_asked_for_by_f10_and_the_chord_and_the_sheet_stays_closed() {
+        let mut r = Rig::quiet();
+        r.shell.set_menu_elsewhere(true, r.t);
+        assert_eq!(r.key(Key::F10), Verdict::Consume);
+        assert_eq!(r.shell.sheet_state(), SheetState::Closed);
+        assert!(r.shell.take_menu_asked());
+        assert!(!r.shell.take_menu_asked());
+
+        r.pad_edge(PadButton::Select, true);
+        r.t += 0.05;
+        r.pad_edge(PadButton::Start, true);
+        r.t += 0.1;
+        r.pad_edge(PadButton::Start, false);
+        r.pad_edge(PadButton::Select, false);
+        assert!(r.shell.take_menu_asked());
+        assert!(!r.shell.input().game_holds_anything());
+
+        r.shell.set_menu_elsewhere(false, r.t);
+        r.key(Key::F10);
+        assert_eq!(r.shell.sheet_state(), SheetState::Open);
+        assert!(!r.shell.take_menu_asked());
+    }
+
+    #[test]
+    fn a_change_from_another_menu_is_applied_and_saved_and_a_wrong_one_refused() {
+        let mut r = Rig::quiet();
+        let t = r.t;
+        assert!(r.shell.change_from_menu(SettingId::PerfHud, 1, t, &mut r.host).is_ok());
+        assert_eq!(r.host.applied.last().map(|w| (w.0, w.1)), Some((SettingId::PerfHud, 1)));
+        assert_eq!(r.host.persisted.len(), 1);
+        assert_eq!(r.shell.hud_mode(), HudMode::Compact);
+        assert_eq!(r.shell.change_from_menu(SettingId::PerfHud, 9, t, &mut r.host), Err(HostError::Rejected));
+        assert_eq!(r.host.persisted.len(), 1);
     }
 
     #[test]

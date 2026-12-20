@@ -14,6 +14,7 @@ pub(super) fn shift_held(keys: &[KeyState]) -> bool {
 
 const TAB: u8 = 0x09;
 const F10: u8 = 0x79;
+const F2: u8 = 0x71;
 const CHORD: u32 = MENU | VIEW;
 const BUTTONS: [(u32, PadButton); 12] = [
     // Route Select (VIEW) before Start (MENU) so simultaneous Start+Select on the
@@ -40,6 +41,10 @@ pub(super) trait Router {
     fn sheet_open(&self) -> bool;
     fn now(&self) -> f64;
     fn handing_off(&self) -> bool;
+    /// Whether a mod draws the one menu, and so has F2 itself.
+    fn menu_elsewhere(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Live;
@@ -72,6 +77,10 @@ impl Router for Live {
     fn handing_off(&self) -> bool {
         crate::settings::full_asked()
     }
+
+    fn menu_elsewhere(&self) -> bool {
+        ingame::menu_claimed()
+    }
 }
 
 pub(super) struct Bridge {
@@ -79,6 +88,8 @@ pub(super) struct Bridge {
     any_key_down: bool,
     back_tab: bool,
     shift_f10: bool,
+    /// F2 went down with no mod to take it: it is F10, also when it goes up.
+    f2_is_f10: bool,
     masked_keys: [bool; 256],
     pads: [u32; PADS],
     present: [bool; PADS],
@@ -99,6 +110,7 @@ impl Default for Bridge {
             any_key_down: false,
             back_tab: false,
             shift_f10: false,
+            f2_is_f10: false,
             masked_keys: [false; 256],
             pads: [0; PADS],
             present: [false; PADS],
@@ -221,7 +233,10 @@ impl Bridge {
             if down && vk == F10 {
                 self.shift_f10 = shift;
             }
-            let key = key_of(vk, self.back_tab, self.shift_f10);
+            if down && vk == F2 {
+                self.f2_is_f10 = !router.menu_elsewhere();
+            }
+            let key = if vk == F2 && self.f2_is_f10 { Key::F10 } else { key_of(vk, self.back_tab, self.shift_f10) };
             let ev = InputEvent { t: router.now(), kind: InputKind::Key { key, down } };
             let verdict = router.route(ev).map(|r| r.verdict);
             self.masked_keys[i] = down && verdict.is_some_and(|v| v != Verdict::Pass);

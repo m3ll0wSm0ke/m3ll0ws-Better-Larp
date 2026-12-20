@@ -123,7 +123,14 @@ const GUARD: u32 = 600;
 const CRASH: u32 = 700;
 const SAVE_SOURCE: u32 = 800;
 const BACKUP: u32 = 850;
-const NVIDIA_ONLY: [&str; 4] = ["reflex", "dlss_preset", "frame_warp", "streamline"];
+const NVIDIA_ONLY: [&str; 6] = [
+    "reflex",
+    "dlss_preset",
+    "dlss_nr",
+    "dlss_nr_intensity",
+    "frame_warp",
+    "streamline",
+];
 const HDR_DETAIL: [&str; 5] = [
     "hdr_auto",
     "hdr_tonemap",
@@ -841,8 +848,6 @@ impl AppState {
     }
     fn recheck(&mut self) {
         self.guardrails = frontier::evaluate_guardrails(&self.root, &self.cfg, &self.hw);
-        self.guardrails
-            .retain(|guard| !guard.id.starts_with("dlss_nr.") && guard.id != "vram.dlss_nr");
     }
     pub fn live(&self) -> bool {
         self.release.is_some()

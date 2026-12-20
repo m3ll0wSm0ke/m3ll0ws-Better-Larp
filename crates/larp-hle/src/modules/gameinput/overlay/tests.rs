@@ -14,6 +14,7 @@ struct Rig {
     t: f64,
     bench: bool,
     taken: usize,
+    elsewhere: bool,
 }
 
 impl Router for Rig {
@@ -44,6 +45,10 @@ impl Router for Rig {
     fn handing_off(&self) -> bool {
         self.host.full_menus > self.taken
     }
+
+    fn menu_elsewhere(&self) -> bool {
+        self.elsewhere
+    }
 }
 
 struct Game {
@@ -59,7 +64,7 @@ impl Game {
 
     fn booted(pause: GamePauseState, chord: bool, bench: bool) -> Self {
         let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u8::from(chord));
-        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench, taken: 0 };
+        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench, taken: 0, elsewhere: false };
         Self { rig, bridge: Bridge::default(), pause }
     }
 
@@ -482,4 +487,20 @@ fn frontend_f10_opens_only_the_quick_sheet_and_passes_start_through_when_closed(
     h.poll(0.3, &[0x79]);
     assert!(!h.game.open() && !h.full.open());
     assert_eq!(h.game.game_buttons(0.4, MENU), MENU);
+}
+
+#[test]
+fn f2_opens_the_sheet_when_no_mod_draws_the_menu_and_is_the_mods_key_when_one_does() {
+    let mut g = Game::new(GamePauseState::Playing, true);
+    let (_, keys) = g.poll(1.0, 0, &[0x71]);
+    assert!(keys.is_empty() && g.open());
+    g.poll(1.1, 0, &[]);
+    g.poll(1.2, 0, &[0x71]);
+    g.poll(1.3, 0, &[]);
+    assert!(!g.open(), "F2 again closes it");
+
+    g.rig.elsewhere = true;
+    let (_, keys) = g.poll(2.0, 0, &[0x71]);
+    assert_eq!(keys, [0x71]);
+    assert!(!g.open());
 }

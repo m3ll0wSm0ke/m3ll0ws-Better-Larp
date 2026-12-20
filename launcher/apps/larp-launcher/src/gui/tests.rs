@@ -974,7 +974,7 @@ fn vendor_rules_hide_nvidia_only_rows() -> Result<()> {
     a.goto(Page::Graphics);
     a.advanced = true;
     let items = a.items();
-    for name in ["reflex", "dlss_preset", "frame_warp", "streamline", "mfg_unlocker"] {
+    for name in ["reflex", "dlss_preset", "dlss_nr", "dlss_nr_intensity", "frame_warp", "streamline", "mfg_unlocker"] {
         assert!(!items.contains(&Item::Row(key(name))), "{name} visible on AMD");
     }
     assert!(!a.choices(key("upscaler")).iter().any(|(v, _)| v.starts_with("dlss")));
