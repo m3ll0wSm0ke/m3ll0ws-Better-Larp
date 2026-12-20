@@ -380,8 +380,11 @@ set sv_hostname \"Private session\"
 set sv_maxclients 8
 # Never on a public server list.
 set sv_master 0
-# Who may hurt whom: on, opt-in (each player decides: /pvp, /passive), teams or off.
-set vimp_pvp \"opt-in\"
+# Who may hurt whom: on (anyone may step out with /passive), opt-in (each player turns it on with /pvp), teams or off.
+set vimp_pvp \"on\"
+# The players' multiplayer logs come here, to client-logs beside this file: after a freeze or a crash its end too.
+set vimp_client_logs \"on\"
+set vimp_client_logs_total_mb 200
 # Where players start (x,y,z,heading): a beach.
 set vimp_spawn \"-2283.9,-5936.5,2.9,0\"
 # From multiplayer\\resources. Put a # before a line to leave that part out.
@@ -396,6 +399,16 @@ ensure playerblips
 ensure voice
 ensure pvp
 ";
+
+/// Before 0.9.4 the file said opt-in, and nobody's hits counted until both had typed /pvp. Files still holding those two
+/// lines as they were written get the new ones; a rule the host chose stays.
+fn newer_cfg(text: &str) -> Option<String> {
+    const OLD: &str = "# Who may hurt whom: on, opt-in (each player decides: /pvp, /passive), teams or off.\nset vimp_pvp \"opt-in\"\n";
+    let from = SERVER_CFG.find("# Who may hurt whom")?;
+    let to = SERVER_CFG.find("# Where players start")?;
+    let plain = text.replace("\r\n", "\n");
+    plain.contains(OLD).then(|| plain.replacen(OLD, &SERVER_CFG[from..to], 1))
+}
 
 /// The program that carries a session between two PCs, for join codes.
 pub fn tunnel_program(root: &Path) -> PathBuf {
@@ -570,6 +583,8 @@ impl Host {
         if !cfg.is_file() {
             fs::create_dir_all(cfg.parent().unwrap())?;
             fs::write(&cfg, SERVER_CFG)?;
+        } else if let Some(newer) = fs::read_to_string(&cfg).ok().and_then(|t| newer_cfg(&t)) {
+            crate::atomic(&cfg, newer.as_bytes())?;
         }
         fs::create_dir_all(root.join("logs"))?;
         let out = fs::File::create(root.join(SERVER_LOG))?;
@@ -1140,5 +1155,23 @@ mod tests {
             assert!(!String::from_utf8_lossy(&fs::read(log.path())?).contains("hunter2"), "password in {:?}", log.path());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cfg_tests {
+    use super::*;
+
+    #[test]
+    fn old_hosting_files_get_player_damage_on_and_chosen_rules_stay() {
+        let old = "set sv_maxclients 4\r\n# Who may hurt whom: on, opt-in (each player decides: /pvp, /passive), teams or off.\r\nset vimp_pvp \"opt-in\"\r\nensure chat\r\n";
+        let new = newer_cfg(old).unwrap();
+        assert!(new.contains("set vimp_pvp \"on\"\n") && !new.contains("set vimp_pvp \"opt-in\""));
+        assert!(new.contains("set vimp_client_logs \"on\"\n"));
+        assert!(new.starts_with("set sv_maxclients 4\n") && new.ends_with("ensure chat\n"));
+        assert_eq!(newer_cfg(&new), None);
+        assert_eq!(newer_cfg(&new.replace("set vimp_pvp \"on\"", "set vimp_pvp \"opt-in\"")), None);
+        assert_eq!(newer_cfg(&old.replace("\"opt-in\"", "\"off\"")), None);
+        assert_eq!(newer_cfg(SERVER_CFG), None);
     }
 }
