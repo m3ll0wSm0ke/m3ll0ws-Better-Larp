@@ -6,6 +6,10 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
     fs::create_dir_all(root.join("data/1234ABCD"))?;
     fs::write(root.join("title.exe"), [])?;
     fs::write(
+        root.join(core::changelog::FILE),
+        "## 1.0\n+ What's new on the Home screen\n+ Better-Larp-Launcher.exe, the launcher's own name\n~ Shown as Better 1.0 everywhere\n~ Glass panels and softer buttons\n! DLSS 5 no longer stays off after changing its Resolution\n! The mod's menu keeps the controller from the game\n",
+    )?;
+    fs::write(
         root.join("options.ini"),
         b"; preserved\r\nunknown = intact\r\n",
     )?;

@@ -53,9 +53,29 @@ fn fit(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
     }
     t
 }
+/// A panel: frosted glass over the picture while the frame has room for it (owner, 2026-12-20: "liquid glass ... keep
+/// the same aesthetic"), the same colour plain after that; a thin light along its top edge either way.
 fn boxy(p: &mut Painter, r: Rect, c: Rgba) {
-    p.rect(r, c, 16.);
+    if p.glass_room() {
+        p.glass(r, c.with_alpha(((c.a as f32) * 0.78) as u8), [16.; 4], 0.07);
+    } else {
+        p.rect(r, c, 16.);
+    }
     p.border(r, LINE, 1., 16., None);
+    edge_light(p, r, 16.);
+}
+
+/// The light a glass edge catches: a short bright line along the top, fading to the corners.
+fn edge_light(p: &mut Painter, r: Rect, radius: f32) {
+    let w = (r.w - radius * 2.).max(0.);
+    if w > 8. {
+        p.gradient(
+            Rect::new(r.x + radius, r.y + 1., w, 1.),
+            [WHITE.alpha(0.0), WHITE.alpha(0.22), WHITE.alpha(0.0)],
+            0.,
+            0.,
+        );
+    }
 }
 fn load_artwork(
     root: &Path,
@@ -237,6 +257,15 @@ impl AppState {
             if !active {
                 p.border(r, LINE, 1., 12., None)
             }
+        }
+        if !hot && !active {
+            edge_light(p, r, 12.);
+            if self.highlighted(id) {
+                // Hover: a soft cyan rim, as if the glass lit up under the pointer.
+                p.border(r, CYAN.alpha(0.55), 1., 12., None);
+            }
+        } else if hot && self.highlighted(id) {
+            p.border(r, WHITE.alpha(0.6), 1.5, 12., None);
         }
         let size = if id == PLAY { 25. } else { 16. };
         let t = fit(p, s, r.w - 16., size);
@@ -698,7 +727,9 @@ impl AppState {
             );
             slot += rows;
         }
-        self.health_panel(p, Rect::new(x + 848., y + 230., 384., 290.));
+        // Below the banners, down to the presets: taller when there is no banner, so all of What's new fits.
+        let top = (y + 92. + slot * 44. + if slot > 0. { 6. } else { 0. }).min(y + 230.);
+        self.info_panel(p, Rect::new(x + 848., top, 384., y + 520. - top));
         self.plate(p, "Quality preset", x + 50., y + 531., 17.);
         label(p, "Quality preset", x + 50., y + 531., 17., if self.custom_art { WHITE } else { SUB });
         let enabled = self.writable();
@@ -731,16 +762,77 @@ impl AppState {
             left += bw + 12.;
         }
     }
-    fn health_panel(&mut self, p: &mut Painter, r: Rect) {
+    /// Home's right panel: What's new (the installed release's changes) and System health, as two tabs.
+    fn info_panel(&mut self, p: &mut Painter, r: Rect) {
+        if self.changes.is_none() {
+            return self.health_panel(p, r, true);
+        }
         boxy(p, r, PANEL.with_alpha(235));
-        label(p, "System health", r.x + 20., r.y + 34., 19., WHITE);
+        let issues = self.health.as_ref().map_or(0, |h| h.checks.iter().filter(|c| c.severity != HealthSeverity::Ok).count());
+        let health = if issues > 0 { format!("Health · {issues}") } else { "System health".to_string() };
+        let tabs = [(NEWS_TAB, "What's new".to_string()), (HEALTH_TAB, health)];
+        let mut left = r.x + 14.;
+        for (n, (id, text)) in tabs.iter().enumerate() {
+            let w = p.measure(text, ty(15.), false) + 28.;
+            let t = Rect::new(left, r.y + 12., w, 32.);
+            let on = usize::from(self.home_tab) == n;
+            if on {
+                p.rect(t, WHITE.alpha(0.12), 16.);
+                p.border(t, WHITE.alpha(0.18), 1., 16., None);
+            } else if self.highlighted(*id) {
+                p.rect(t, WHITE.alpha(0.06), 16.);
+            }
+            let color = if *id == HEALTH_TAB && issues > 0 { AMBER } else if on { WHITE } else { SUB };
+            p.text_center(text, t.x + w * 0.5, t.y + 21., ty(15.), color);
+            p.hit(*id, Part::Button, t);
+            left += w + 6.;
+        }
+        let body = Rect::new(r.x, r.y + 44., r.w, r.h - 44.);
+        if self.home_tab == 1 {
+            self.health_panel(p, body, false);
+        } else {
+            self.news(p, body);
+        }
+    }
+
+    /// What's new: Added, Changed and Fixed, each a small coloured heading and its lines, wrapped, never cut mid-line.
+    fn news(&mut self, p: &mut Painter, r: Rect) {
+        let Some(c) = self.changes.clone() else { return };
+        let mut y = r.y + 24.;
+        label(p, &format!("Version {}", c.version), r.x + 20., y, 13., SUB);
+        y += 10.;
+        let room = r.w - 52.;
+        let line = ty(14.).line;
+        for (title, color, list) in [("ADDED", CYAN, &c.added), ("CHANGED", AMBER, &c.changed), ("FIXED", PINK, &c.fixed)] {
+            if list.is_empty() || y + 22. + line > r.bottom() - 10. {
+                continue;
+            }
+            y += 22.;
+            p.text(title, r.x + 20., y, ty(12.), color, true);
+            for item in list {
+                let h = p.wrapped_height(item, room, ty(14.));
+                if y + 6. + h > r.bottom() - 10. {
+                    break;
+                }
+                y += 6.;
+                p.rect(Rect::new(r.x + 22., y + 6., 5., 5.), color.alpha(0.85), 2.5);
+                y = p.wrap(item, r.x + 34., y + 14., room, ty(14.), WHITE) + 4.;
+            }
+        }
+    }
+
+    fn health_panel(&mut self, p: &mut Painter, r: Rect, framed: bool) {
+        if framed {
+            boxy(p, r, PANEL.with_alpha(235));
+            label(p, "System health", r.x + 20., r.y + 34., 19., WHITE);
+        }
         let Some(report) = &self.health else {
             let t = if self.smoke {
                 "Checks run when the launcher opens"
             } else {
                 "Checking your PC…"
             };
-            label(p, t, r.x + 20., r.y + 74., 16., SUB);
+            label(p, t, r.x + 20., r.y + if framed { 74. } else { 34. }, 16., SUB);
             return;
         };
         let mut checks: Vec<_> = report.checks.clone();
@@ -758,11 +850,13 @@ impl AppState {
             1 => ("1 issue".to_string(), AMBER),
             n => (format!("{n} issues"), AMBER),
         };
-        let pw = p.measure(&pill, ty(14.), false) + 24.;
-        let pr = Rect::new(r.right() - pw - 18., r.y + 14., pw, 28.);
-        p.rect(pr, color.alpha(0.2), 14.);
-        p.text_center(&pill, pr.x + pw * 0.5, pr.y + 20., ty(14.), color);
-        let mut next = r.y + 54.;
+        if framed {
+            let pw = p.measure(&pill, ty(14.), false) + 24.;
+            let pr = Rect::new(r.right() - pw - 18., r.y + 14., pw, 28.);
+            p.rect(pr, color.alpha(0.2), 14.);
+            p.text_center(&pill, pr.x + pw * 0.5, pr.y + 20., ty(14.), color);
+        }
+        let mut next = r.y + if framed { 54. } else { 8. };
         for c in &checks {
             let top = next;
             let issue = c.severity != HealthSeverity::Ok;
