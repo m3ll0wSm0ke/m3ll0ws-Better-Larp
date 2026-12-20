@@ -732,7 +732,7 @@ fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) 
     let reads = (pads as &_, keys.as_slice());
     let host = handed_reads.as_ref().map_or(reads, |(pads, keys)| (pads, keys.as_slice()));
     let (menu_pads, menu_keys) = menu_reads(handed_reads.is_some(), host, reads);
-    menu_input(menu_pads, menu_keys, overlay) || larp_gpu::overlay::ingame::is_open()
+    menu_input(menu_pads, menu_keys, overlay) || larp_gpu::overlay::ingame::is_open() || larp_gpu::overlay::ingame::input_held()
 }
 
 fn menu_held(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool, legacy_open: bool) -> u32 {

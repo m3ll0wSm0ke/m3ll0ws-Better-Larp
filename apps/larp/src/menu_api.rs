@@ -39,6 +39,12 @@ pub extern "C" fn LarpMenuClaim(on: u32) {
     let _ = catch_unwind(|| ingame::claim_menu(on != 0));
 }
 
+/// Called each frame with 1 while a mod's menu is open: the title gets no pad or keys. 0 gives them back at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpMenuHoldInput(on: u32) {
+    let _ = catch_unwind(|| ingame::hold_input(on != 0));
+}
+
 /// 1 when F10 or Start+Select was pressed since the last call.
 #[unsafe(no_mangle)]
 pub extern "C" fn LarpMenuAsked() -> u32 {

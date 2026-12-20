@@ -74,6 +74,10 @@ static GIVEN_UP: OnceLock<String> = OnceLock::new();
 static ACTIVE_SCALE: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
+/// [`EVALUATED`] when the marker was last made: it is cleared [`SETTLED`] frames after each start, not only the
+/// run's first (owner 2026-12-20: a Resolution change re-made it, it stood to the end of a normal game, and the next run
+/// kept DLSS 5 off as if the game had stopped).
+static ARMED_AT: AtomicU64 = AtomicU64::new(0);
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NOT_THIS_PICTURE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
@@ -459,6 +463,17 @@ fn suspend() {
         (current > PENDING).then_some(PENDING)
     });
     ACTIVE_SCALE.store(0, Relaxed);
+}
+
+/// The game closes normally: a DLSS 5 start under way did not stop it, so the next run need not keep DLSS 5 off
+/// (owner 2026-12-20: DLSS 5 stayed off for a whole run after a game closed while it was starting). Never waits on the
+/// presenter: a busy lock leaves the marker, as a stop would.
+pub(super) fn closing() {
+    if let Some(run) = RUN.get()
+        && let Ok(mut run) = run.try_lock()
+    {
+        let _ = run.disarm();
+    }
 }
 
 /// Ends neural rendering for the run, saying why once.
@@ -1539,6 +1554,7 @@ fn evaluate(
             if let Err(e) = held(run).arm(&evidence.describe()) {
                 return session_error("Cannot persist the NR session marker", e);
             }
+            ARMED_AT.store(EVALUATED.load(Relaxed), Relaxed);
             match runtime::Backend::open(host) {
                 Ok(Some(session)) => s.session = Some(Arc::new(session)),
                 Ok(None) => return pause(DIRECT),
@@ -1720,7 +1736,7 @@ fn evaluate(
             EVALUATED.fetch_add(1, Relaxed);
             s.failures = 0;
             s.gap = false;
-            if EVALUATED.load(Relaxed) == SETTLED
+            if settled_since(EVALUATED.load(Relaxed), ARMED_AT.load(Relaxed))
                 && let Some(run) = RUN.get()
                 && let Err(e) = held(run).disarm()
             {
@@ -2177,4 +2193,18 @@ fn dlss_5_gives_dlss_frame_generation_to_fsr_only_when_it_would_pause() {
     assert!(!avoids_dlss_fg(3), "DLSS 5 Frame Gen = DLSS: nothing is changed");
     set_direct(false);
     DIRECT_SET.store(false, Relaxed);
+}
+
+/// Whether the frame counted as `evaluated` is the [`SETTLED`]th since the marker was made at `armed_at`.
+fn settled_since(evaluated: u64, armed_at: u64) -> bool {
+    evaluated.wrapping_sub(armed_at) == SETTLED
+}
+
+#[cfg(test)]
+#[test]
+fn the_marker_is_cleared_after_every_start_not_only_the_first() {
+    assert!(settled_since(SETTLED, 0), "the run's first start");
+    assert!(!settled_since(SETTLED, 500), "a later start is not settled by the run's count");
+    assert!(settled_since(500 + SETTLED, 500), "a start at frame 500 settles 120 frames later");
+    assert!(!settled_since(500 + SETTLED + 1, 500), "and once");
 }

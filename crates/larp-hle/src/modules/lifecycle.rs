@@ -511,6 +511,8 @@ pub(crate) fn report_exit() {
 fn end() {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
+    // A DLSS 5 start under way did not stop the game: the next run tries DLSS 5 again.
+    larp_gpu::nr::closing();
     // Flush any pending debounced native-settings reset edit before flushing lmb.toml.
     crate::native_settings::flush_staged_reset();
     // Flush any coalesced settings writes before terminating.

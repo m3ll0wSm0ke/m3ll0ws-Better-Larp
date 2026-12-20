@@ -173,6 +173,11 @@ pub fn set_on(on: bool) {
 
 /// Whether the switch takes at once: an RTX 20, 30 or 40 with its file there. An RTX 50's takes at the next start.
 /// DLSS 5 Frame Gen in the menu: DLSS's frame generation with DLSS 5 (true), or FSR's.
+/// The game closes normally (not a stop or a hang while DLSS 5 started).
+pub fn closing() {
+    present::closing();
+}
+
 pub fn set_dlss_frame_gen(dlss: bool) {
     present::set_direct(dlss);
 }
