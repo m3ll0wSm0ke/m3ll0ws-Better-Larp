@@ -1748,3 +1748,12 @@ fn multiplayer_page_hosts() -> Result<()> {
     assert!(!a.multi.hosting());
     Ok(())
 }
+
+#[test]
+fn home_tabs_do_not_share_a_number_with_the_multiplayer_page() {
+    // Owner 2026-12-20: What's new / System health took 88-89 once, and typing on Multiplayer went to the tab.
+    for id in [NEWS_TAB, HEALTH_TAB] {
+        assert!(!(multiplayer::FIELD..=multiplayer::DECLINE).contains(&id), "{id}");
+        assert!(!(multiplayer::MOD..=multiplayer::MOD_LAST).contains(&id), "{id}");
+    }
+}
