@@ -1,5 +1,8 @@
 //! Experimental DLSS 5 neural rendering over DLSS's upscaled picture, off unless `LARP_DLSS_NR` opts in.
+//! RTX 20, 30 and 40 cards use the openNR build of the model instead, at the present ([`present`]).
 //! A missing `nvngx_dlssnr.dll`, an unsupported GPU or an old driver turns it off for the run with a warning.
+
+pub(crate) mod present;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -236,8 +239,34 @@ fn live(field: usize, start: f32) -> f32 {
     }
 }
 
+/// What the player set, for [`present`].
+struct Tuning {
+    intensity: f32,
+    structure: f32,
+    tone: f32,
+    skin: f32,
+    style: u32,
+    preset: u32,
+    auto_mask: bool,
+}
+
+fn tuning() -> Tuning {
+    let s = settings();
+    let start = |f: fn(&Settings) -> f32, none: f32| s.map_or(none, f);
+    let auto_mask = live(5, if s.is_none_or(|s| s.auto_mask) { 1.0 } else { 0.0 }) >= 0.5;
+    Tuning {
+        intensity: live(0, start(|s| s.intensity, 1.0)).clamp(0.0, 1.0),
+        structure: live(1, start(|s| s.structure, 1.0)).clamp(0.0, 1.0),
+        tone: live(2, start(|s| s.tone, 0.0)).clamp(0.0, 1.0),
+        skin: if auto_mask { live(3, start(|s| s.skin, 0.0)).clamp(0.0, 1.0) } else { 0.0 },
+        style: live(4, start(|s| s.model as f32, 0.0)).round().clamp(0.0, 2.0) as u32,
+        preset: s.map_or(0, |s| s.preset),
+        auto_mask,
+    }
+}
+
 pub(crate) fn on() -> bool {
-    settings().is_some() && GIVEN_UP.get().is_none()
+    settings().is_some() && GIVEN_UP.get().is_none() && !present::chosen()
 }
 
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -589,6 +618,9 @@ pub(crate) fn clear() {
 pub fn status() -> String {
     if settings().is_none() {
         return "Off (experimental): enable DLSS 5 Neural Rendering and restart to use.".to_owned();
+    }
+    if present::chosen() {
+        return format!("DLSS 5: {}", present::status());
     }
     match GIVEN_UP.get() {
         Some(why) => format!("DLSS 5 neural rendering is off: {why}."),

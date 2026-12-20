@@ -2071,6 +2071,9 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
                     push("LARP_DLSS_NR_BUILD", b);
                 }
             }
+            if let Some(scale) = doc.get_str("graphics", "dlss_nr_scale").filter(|v| matches!(v.trim(), "100" | "75" | "50" | "25")) {
+                push("LARP_DLSS_NR_SCALE", scale.trim().to_owned());
+            }
             for (key, var) in [
                 ("dlss_nr_intensity", "LARP_DLSS_NR_INTENSITY"),
                 ("dlss_nr_structure", "LARP_DLSS_NR_STRUCTURE"),

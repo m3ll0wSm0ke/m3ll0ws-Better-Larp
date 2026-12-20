@@ -526,7 +526,7 @@ pub fn streamline_ready(root: &Path) -> bool {
 }
 
 pub fn dlss_nr_ready(root: &Path, build: &str, hw: &discover::Hardware) -> bool {
-    v06::find_dlss_nr_dir(root, build, hw).is_some()
+    v06::find_dlss_nr_dir(root, build, hw).is_some() || (hw.arch_name() != "blackwell" && nvidia::open_nr(root).is_some())
 }
 
 pub fn custom_rate(v: &str) -> bool {
@@ -987,9 +987,9 @@ pub fn evaluate_guardrails(
             out.push(Guardrail {
                 id: "vram.dlss_nr".into(),
                 severity: GuardrailSeverity::Warning,
-                title: "DLSS 5 Neural Rendering needs 12 GB+ VRAM".into(),
+                title: "DLSS 5 is heavy for a card under 12 GB".into(),
                 detail: format!(
-                    "Detected {} MiB VRAM (< 12 GB). Neural Rendering adds heavy VRAM overhead.",
+                    "Detected {} MiB of video memory. DLSS 5 takes a lot of it and many frames a second; it pauses by itself when the memory runs short. A lower working size helps.",
                     vram
                 ),
                 fixes: vec![GuardrailFix {
@@ -1053,7 +1053,14 @@ pub fn evaluate_guardrails(
                 id: "dlss_nr.missing_dll".into(),
                 severity: GuardrailSeverity::Warning,
                 title: "nvngx_dlssnr.dll not found".into(),
-                detail: "Place nvngx_dlssnr.dll in bin/dlssnr/<fp8|fp16>, bin/dlssnr, or bin/dlss to use DLSS 5 Neural Rendering.".into(),
+                detail: if hw.arch_name() == "blackwell" {
+                    "Put NVIDIA's nvngx_dlssnr.dll into bin/dlssnr to use DLSS 5. It is NVIDIA's file and not part of this download.".into()
+                } else {
+                    format!(
+                        "RTX 20, 30 and 40 cards need the openNR build (310.9.16) of nvngx_dlssnr.dll: put it into {}. It is not part of this download.",
+                        nvidia::OPEN_NR_DIR
+                    )
+                },
                 fixes: vec![GuardrailFix {
                     label: "Turn off DLSS 5 NR".into(),
                     action: GuardrailFixAction::DisableDlssNr,
@@ -1536,8 +1543,18 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
                 "LARP_DLSS_NR_PATH".into(),
                 dir.to_string_lossy().into_owned(),
             );
-        } else {
-            warnings.push("DLSS 5 NR enabled but nvngx_dlssnr.dll was not found.".into());
+        }
+        // The engine finds the openNR build in its own folder; it is named to no other search path.
+        match nvidia::open_nr(root).filter(|_| host.gpu.arch_name() != "blackwell") {
+            Some(file) if !nvidia::is_open_nr(&file) => warnings.push(format!(
+                "DLSS 5: the nvngx_dlssnr.dll in {} is not the openNR build 310.9.16, so DLSS 5 stays off.",
+                nvidia::OPEN_NR_DIR
+            )),
+            Some(_) => {}
+            None if !out.contains_key("LARP_DLSS_NR_PATH") => {
+                warnings.push("DLSS 5 is on, but nvngx_dlssnr.dll was not found.".into());
+            }
+            None => {}
         }
     }
 

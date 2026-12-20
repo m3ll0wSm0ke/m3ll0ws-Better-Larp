@@ -123,11 +123,12 @@ const GUARD: u32 = 600;
 const CRASH: u32 = 700;
 const SAVE_SOURCE: u32 = 800;
 const BACKUP: u32 = 850;
-const NVIDIA_ONLY: [&str; 6] = [
+const NVIDIA_ONLY: [&str; 7] = [
     "reflex",
     "dlss_preset",
     "dlss_nr",
     "dlss_nr_intensity",
+    "dlss_nr_scale",
     "frame_warp",
     "streamline",
 ];
