@@ -279,8 +279,8 @@ impl AppState {
         label(p, "Join a friend", left.x + 24., left.y + 40., 21., WHITE);
         let fields = [
             ("Your player name", "The name friends see"),
-            ("Invite or address", "Paste what your friend sent you"),
-            ("Password", "Filled in by an invite"),
+            ("Join code", "Paste what your friend sent you"),
+            ("Password", "Filled in by the join code"),
         ];
         for (i, (title, hint)) in fields.into_iter().enumerate() {
             let id = FIELD + i as u32;
@@ -311,7 +311,7 @@ impl AppState {
         let Some((status, port, password)) =
             self.multi.host.as_ref().map(|h| (h.status(), h.port, h.password.clone()))
         else {
-            let about = "Friends join your PC with a password. It works in the same network, or over a private network you both use, such as Tailscale. The game's own traffic is not encrypted.";
+            let about = "Press Start hosting, copy the join code and send it to your friends. They paste it here and press Join game. It works from any home, with nothing else to install.";
             p.wrap(about, right.x + 24., right.y + 80., 532., ty(16.), SUB);
             let firewall = "Windows may ask about the firewall the first time: allow private networks only.";
             p.wrap(firewall, right.x + 24., right.y + 176., 532., ty(16.), SUB);
@@ -324,20 +324,29 @@ impl AppState {
             ("Starting…".to_string(), AMBER)
         };
         label(p, &line, right.x + 24., right.y + 72., 16., color);
-        label(p, &format!("Password  {password}"), right.x + 24., right.y + 108., 18., WHITE);
+        use larp_launcher::multiplayer::Code;
+        let code = self.multi.host.as_ref().map(|h| h.code()).unwrap_or_default();
+        let (said, color) = match &code {
+            Code::Ready(c) => (format!("{}…", &c[..c.len().min(19)]), WHITE),
+            Code::Waiting => ("Getting a code…".into(), AMBER),
+            Code::Offline => ("No internet connection".into(), AMBER),
+            Code::Failed(_) => ("Not available, see the log".into(), AMBER),
+        };
+        label(p, "Join code for friends anywhere", right.x + 24., right.y + 106., 14., SUB);
+        label(p, &said, right.x + 24., right.y + 130., 18., color);
+        let copy = Rect::new(right.right() - 184., right.y + 92., 160., 42.);
+        self.button(p, CODE, copy, "Copy join code", matches!(code, Code::Ready(_)));
         let mine = self.multi.addresses.clone();
-        if mine.is_empty() {
-            label(p, "No network address found for friends", right.x + 24., right.y + 150., 16., AMBER);
-        }
         for (i, (how, ip)) in mine.iter().take(2).enumerate() {
-            let top = right.y + 128. + i as f32 * 62.;
+            let top = right.y + 144. + i as f32 * 54.;
             label(p, how, right.x + 24., top + 20., 14., SUB);
-            label(p, &format!("{ip}:{port}"), right.x + 24., top + 43., 18., WHITE);
-            let copy = Rect::new(right.right() - 184., top + 6., 160., 42.);
+            label(p, &format!("{ip}:{port}"), right.x + 24., top + 41., 16., WHITE);
+            let copy = Rect::new(right.right() - 184., top + 6., 160., 38.);
             self.button(p, INVITE + i as u32, copy, "Copy invite", false);
         }
         let keep = "Keep the launcher open: closing it ends the game for everyone.";
-        label(p, keep, right.x + 24., right.y + 284., 15., SUB);
+        label(p, &format!("Password  {password}"), right.x + 24., right.y + 278., 15., SUB);
+        label(p, keep, right.x + 24., right.y + 306., 15., SUB);
         self.button(p, OWN, bottom(right, 24., 336.), "Play on my server", true);
         self.button(p, HOST, bottom(right, 376., 180.), "Stop hosting", false);
     }

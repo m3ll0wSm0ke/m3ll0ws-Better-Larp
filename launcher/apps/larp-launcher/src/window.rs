@@ -880,7 +880,7 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
             },
             Action::Copy(text) => {
                 copy(hwnd, &text)?;
-                a.toast("Invite copied · Send it only to friends".into(), None);
+                a.toast("Copied · Send it only to friends".into(), None);
             }
             Action::Play => {
                 let session = a.take_session();

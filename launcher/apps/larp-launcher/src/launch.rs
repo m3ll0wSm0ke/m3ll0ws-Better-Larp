@@ -924,10 +924,14 @@ pub(crate) fn play_session(
         _mutex,
     } = plan;
     let root = base.as_path();
+    // Carries the session of a join code until the game has closed.
+    let mut _tunnel = None;
     if let Some(req) = multiplayer {
         ensure!(use_v07, "Multiplayer needs version 0.7.0 or newer");
+        let (req, tunnel) = crate::multiplayer::reach(root, req)?;
+        _tunnel = tunnel;
         let title = PathBuf::from(&argv[1]);
-        let session = crate::multiplayer::prepare(root, &title, &vars, req)?;
+        let session = crate::multiplayer::prepare(root, &title, &vars, &req)?;
         ensure!(
             session.vars.keys().all(|k| !env.contains_key(k)),
             "An override in lmb.toml would move the session's data folder. Remove it to play multiplayer."
