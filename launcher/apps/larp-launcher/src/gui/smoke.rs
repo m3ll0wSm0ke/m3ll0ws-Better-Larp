@@ -303,6 +303,8 @@ pub fn run(source: &Path, out: &Path) -> Result<()> {
         Err(e) => format!("FAIL {e:#}"),
     };
     core::atomic(&out.join("smoke.txt"), msg.as_bytes())?;
+    // A frame the GPU renderer cannot draw sends the launcher to the CPU one for good: that lag must not come back.
+    ensure!(!msg.contains("NoScratch"), "a frame needs a blur the launcher's GPU target cannot do: {msg}");
     let cut = super::paint::CUT.with(|c| c.borrow().join("\n"));
     core::atomic(&out.join("cut.txt"), cut.as_bytes())?;
     println!("{msg}");
