@@ -83,14 +83,13 @@ thread_local! {
     /// Every text `fit` had to cut short, for the smoke run's report (owner 2026-12-20: no cut-off text).
     pub(super) static CUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
-/// A panel: frosted glass over the picture while the frame has room for it (owner, 2026-12-20: "liquid glass ... keep
-/// the same aesthetic"), the same colour plain after that; a thin light along its top edge either way.
+/// A panel with a light glass look (owner, 2026-12-20: "liquid glass ... keep the same aesthetic ... not too heavy"):
+/// a fill, a soft sheen from the top and a thin light along the top edge. No real blur: the launcher's window has no
+/// scratch target for it, and a blurred panel sent every frame to the CPU renderer (`NoScratch`), which made the
+/// launcher lag (owner, 2026-12-20). The smoke run fails if that comes back.
 fn boxy(p: &mut Painter, r: Rect, c: Rgba) {
-    if p.glass_room() {
-        p.glass(r, c.with_alpha(((c.a as f32) * 0.78) as u8), [16.; 4], 0.07);
-    } else {
-        p.rect(r, c, 16.);
-    }
+    p.rect(r, c, 16.);
+    p.gradient(r, [WHITE.alpha(0.07), WHITE.alpha(0.0), WHITE.alpha(0.02)], 90., 16.);
     p.border(r, LINE, 1., 16., None);
     edge_light(p, r, 16.);
 }
