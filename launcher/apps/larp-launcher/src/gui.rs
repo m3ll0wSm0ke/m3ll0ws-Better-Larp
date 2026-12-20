@@ -114,6 +114,8 @@ const VERSION_CHECK: u32 = 84;
 const VERSION_PAGE: u32 = 85;
 const MFG_GET: u32 = 86;
 const PRERELEASES: u32 = 87;
+const NEWS_TAB: u32 = 88;
+const HEALTH_TAB: u32 = 89;
 const VERSION: u32 = 1000;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
@@ -291,6 +293,10 @@ pub struct AppState {
     local_app_data: Option<PathBuf>,
     update_notice: Option<String>,
     health: Option<preflight::HealthReport>,
+    /// Home's right panel: 0 What's new, 1 System health.
+    home_tab: u8,
+    /// The installed release's changes (CHANGELOG.txt), for What's new.
+    changes: Option<core::changelog::Changes>,
     health_job: Option<std::thread::JoinHandle<Result<preflight::HealthReport>>>,
     update: Option<updater::ReleaseInfo>,
     update_job: Option<std::thread::JoinHandle<Result<updater::UpdateStatus>>>,
@@ -433,6 +439,7 @@ impl AppState {
     pub(crate) fn open_with(root: &Path, art: PathBuf, smoke: bool, http: Http) -> Result<Self> {
         let real_root = legacy_cache::real_directory(root);
         let root = core::resolved_root(root)?;
+        let changes = core::changelog::installed(&root);
         #[cfg(windows)]
         let (verified, probe) = match nv_heap::open(&root) {
             Ok((release, probe)) => (Ok(release), probe),
@@ -498,6 +505,8 @@ impl AppState {
             quarantine: None,
             update_notice: None,
             health: None,
+            home_tab: 0,
+            changes,
             health_job: None,
             update: None,
             update_job: None,
@@ -1758,6 +1767,8 @@ impl AppState {
             GAME if !self.writable() => bail!("Read only"),
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
+            NEWS_TAB => self.home_tab = 0,
+            HEALTH_TAB => self.home_tab = 1,
             CLEAN | CONFIRM_CLEAN => self.clean_old(id == CONFIRM_CLEAN)?,
             BROWSE => return Ok(Action::Pick),
             TITLE..RESTORE => {

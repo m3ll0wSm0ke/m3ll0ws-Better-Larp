@@ -269,6 +269,11 @@ impl<'a> Painter<'a> {
         self.push(quad);
     }
 
+    /// Whether one more [`Self::glass`] fits in this frame (a frame holds at most `MAX_GLASS`; one more fails it).
+    pub fn glass_room(&self) -> bool {
+        self.packet.glass().len() < crate::primitives::MAX_GLASS
+    }
+
     pub fn glass(&mut self, r: Rect, tint: Rgba, radii: [f32; 4], sheen: f32) {
         let e = self.edges(r);
         let mut quad = q(Kind::Glass, e, tint);
