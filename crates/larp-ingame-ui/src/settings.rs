@@ -95,6 +95,7 @@ pub enum SettingId {
     DlssNr,
     DlssNrStrength,
     DlssNrScale,
+    DlssNrFrameGen,
     HdrPaperWhite,
     KbmEnabled,
     KeyboardDriving,
@@ -115,7 +116,7 @@ pub enum SettingId {
     DsHaptics,
 }
 
-pub const SETTING_COUNT: usize = 43;
+pub const SETTING_COUNT: usize = 44;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -144,6 +145,7 @@ impl SettingId {
         SettingId::DlssNr,
         SettingId::DlssNrStrength,
         SettingId::DlssNrScale,
+        SettingId::DlssNrFrameGen,
         SettingId::HdrPaperWhite,
         SettingId::KbmEnabled,
         SettingId::KeyboardDriving,
@@ -633,6 +635,21 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: [
             "The size DLSS 5 works at, RTX 20 to 40. Smaller is faster.",
             "Auto: 50% on cards with less than 12 GB.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::DlssNrFrameGen,
+        label: "DLSS 5 Frame Gen",
+        home: Tab::Upscaling,
+        quick: false,
+        advanced: true,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["FSR", "DLSS"],
+        default: 1,
+        blurb: [
+            "Frame generation with DLSS 5 on RTX 20 to 40. DLSS: NVIDIA's,",
+            "through the MFG unlocker; may freeze the card. FSR: safe, 2x.",
         ],
     },
     SettingSpec {

@@ -172,6 +172,11 @@ pub fn set_on(on: bool) {
 }
 
 /// Whether the switch takes at once: an RTX 20, 30 or 40 with its file there. An RTX 50's takes at the next start.
+/// DLSS 5 Frame Gen in the menu: DLSS's frame generation with DLSS 5 (true), or FSR's.
+pub fn set_dlss_frame_gen(dlss: bool) {
+    present::set_direct(dlss);
+}
+
 pub fn switchable() -> bool {
     present::chosen()
 }

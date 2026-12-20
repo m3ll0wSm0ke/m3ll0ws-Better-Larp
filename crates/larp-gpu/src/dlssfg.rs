@@ -230,11 +230,25 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 /// to FSR where only FSR can generate (RTX 20 and 30, AMD, Intel), unless
 /// Streamline presents (an unlocker let DLSS through).
 fn chosen() -> Generator {
-    chosen_from(
+    let named = chosen_from(
         ASKED_GENERATOR.load(Relaxed),
         can(Generator::Dlss) || crate::slfg::live(),
         can(Generator::Fsr),
-    )
+    );
+    // DLSS 5 on RTX 20 to 40 stops while DLSS's frame generation runs through the MFG unlocker (it can hang the
+    // card): FSR's generates then, and both run.
+    if named == Generator::Dlss
+        && !crate::slfg::live()
+        && can(Generator::Fsr)
+        && crate::nr::present::avoids_dlss_fg(asked())
+    {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("frame generation: FSR generates while DLSS 5 is on (DLSS's through the MFG unlocker can hang the card with it)");
+        }
+        return Generator::Fsr;
+    }
+    named
 }
 
 fn chosen_from(asked: u32, dlss: bool, fsr: bool) -> Generator {
@@ -342,7 +356,7 @@ pub(crate) fn asked_at_start() -> bool {
 }
 
 pub(crate) fn asked_of_dlss() -> u32 {
-    asked_while(dlss_generator_selected(), asked())
+    asked_while(dlss_generator_selected() && chosen() == Generator::Dlss, asked())
 }
 
 fn asked_while(selected: bool, asked: u32) -> u32 {
