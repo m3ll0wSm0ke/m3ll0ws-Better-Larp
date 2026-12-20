@@ -127,6 +127,7 @@ fn link(id: SettingId) -> Link {
         SettingId::DlssNrScale => Link::Kept {
             key: "dlss_nr_scale", var: None, values: &["", "25", "50", "75", "100"], takes: Takes::Now,
         },
+        SettingId::DlssNrFrameGen => Link::Kept { key: "dlss_nr_fg", var: None, values: &["fsr", "dlss"], takes: Takes::Now },
         SettingId::HdrPaperWhite => Link::Opt {
             key: "hdr_game_nits",
             picks: &["80", "100", "120", "150", "180", "200", "220", "250", "300", "350", "400", "450", "500"],
@@ -310,6 +311,7 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
                     larp_gpu::nr::ask(0, Some(kept.parse::<f64>().map_err(|_| HostError::Rejected)? / 100.0));
                 }
                 SettingId::DlssNrScale => larp_gpu::nr::ask_scale(kept),
+                SettingId::DlssNrFrameGen => larp_gpu::nr::set_dlss_frame_gen(*kept != "fsr"),
                 SettingId::ControlPreset => {
                     use crate::modules::gameinput::mouse::{Profile, set_profile};
                     set_profile(Profile::parse(kept).ok_or(HostError::Rejected)?).map_err(|_| HostError::Io)?;

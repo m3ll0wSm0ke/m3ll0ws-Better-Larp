@@ -1515,6 +1515,7 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
     if let Some(scale) = nr_scale(doc) {
         out.insert("dlss_nr_scale".to_owned(), scale);
     }
+    out.insert("dlss_nr_fg".to_owned(), nr_frame_gen(doc).to_owned());
     if let Some(b) = doc.get_bool("graphics", "depth_of_field") {
         out.insert("depth_of_field".to_owned(), if b { "on" } else { "off" }.to_owned());
     }
@@ -1668,6 +1669,11 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
             doc.set("graphics", "dlss_nr_intensity", LmbValue::Int(percent));
         }
         "dlss_nr_scale" => doc.set("graphics", "dlss_nr_scale", LmbValue::Str(to.unwrap_or("auto").to_owned())),
+        "dlss_nr_fg" => doc.set(
+            "graphics",
+            "dlss_nr_fg",
+            LmbValue::Str(if to.is_some_and(|v| v.trim().eq_ignore_ascii_case("fsr")) { "fsr" } else { "dlss" }.to_owned()),
+        ),
         "depth_of_field" => doc.set("graphics", "depth_of_field", LmbValue::Bool(to.and_then(parse_tolerant_bool).unwrap_or(true))),
         "mfg_unlocker" => {
             let v = match to {
@@ -1923,6 +1929,14 @@ impl LmbStartupPlan {
     }
 }
 
+/// Which frame generation runs with DLSS 5 on RTX 20 to 40: "dlss" (the default) or "fsr".
+fn nr_frame_gen(doc: &LmbDocument) -> &'static str {
+    match doc.get_str("graphics", "dlss_nr_fg") {
+        Some(v) if v.trim().eq_ignore_ascii_case("fsr") => "fsr",
+        _ => "dlss",
+    }
+}
+
 fn nr_scale(doc: &LmbDocument) -> Option<String> {
     doc.get_str("graphics", "dlss_nr_scale")
         .map(|v| v.trim().to_owned())
@@ -2092,6 +2106,11 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
         if let Some(scale) = nr_scale(doc) {
             push("LARP_DLSS_NR_SCALE", scale);
+        }
+        // DLSS 5 with DLSS's frame generation through the MFG unlocker (the owner's choice, 2026-12-20); "fsr" keeps the
+        // pause, and FSR generates instead.
+        if nr_frame_gen(doc) == "dlss" {
+            push("LARP_NR_DIRECT_LEGACY", "1".to_owned());
         }
         for (key, var) in [
             ("dlss_nr_intensity", "LARP_DLSS_NR_INTENSITY"),
@@ -2855,6 +2874,18 @@ vignette = true
         assert_eq!(set_by(&off, "LARP_DLSS_NR"), None);
         assert_eq!(set_by(&off, "LARP_DLSS_NR_INTENSITY").as_deref(), Some("0.75"));
         assert_eq!(set_by(&off, "LARP_DLSS_NR_SCALE").as_deref(), Some("25"));
+    }
+
+    #[test]
+    fn dlss_5_frame_gen_is_dlss_unless_fsr_is_chosen() {
+        let usual = startup("[graphics]\ndlss_nr = true\n", &[]);
+        assert_eq!(set_by(&usual, "LARP_NR_DIRECT_LEGACY").as_deref(), Some("1"));
+        let fsr = startup("[graphics]\ndlss_nr = true\ndlss_nr_fg = \"FSR\"\n", &[]);
+        assert_eq!(set_by(&fsr, "LARP_NR_DIRECT_LEGACY"), None);
+        let mut doc = LmbDocument::parse("[graphics]\n");
+        assert_eq!(read_menu_values(&doc).get("dlss_nr_fg").map(String::as_str), Some("dlss"));
+        set_menu_value(&mut doc, "dlss_nr_fg", Some("fsr"));
+        assert_eq!(read_menu_values(&doc).get("dlss_nr_fg").map(String::as_str), Some("fsr"));
     }
 
     #[test]

@@ -87,6 +87,15 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // in between finds it at its next start and leaves neural rendering off for that one run.
 static RUN: OnceLock<Mutex<Run>> = OnceLock::new();
 static DIRECT_LEGACY: AtomicBool = AtomicBool::new(false);
+/// The in-game menu chose (DLSS 5 Frame Gen): the start's value is not read over it.
+static DIRECT_SET: AtomicBool = AtomicBool::new(false);
+
+/// DLSS 5 Frame Gen: true lets DLSS's frame generation run with DLSS 5 through the MFG unlocker; false pauses DLSS 5
+/// for it, and FSR generates instead ([`avoids_dlss_fg`]). Taken at the next present.
+pub(crate) fn set_direct(on: bool) {
+    DIRECT_SET.store(true, Relaxed);
+    DIRECT_LEGACY.store(on, Relaxed);
+}
 const SETTLED: u64 = 120;
 
 struct Run {
@@ -182,10 +191,12 @@ fn begin_run() {
     if RUN.get().is_some() || GIVEN_UP.get().is_some() {
         return;
     }
-    DIRECT_LEGACY.store(
-        direct_override(std::env::var("LARP_NR_DIRECT_LEGACY").ok().as_deref()),
-        Relaxed,
-    );
+    if !DIRECT_SET.load(Relaxed) {
+        DIRECT_LEGACY.store(
+            direct_override(std::env::var("LARP_NR_DIRECT_LEGACY").ok().as_deref()),
+            Relaxed,
+        );
+    }
     let Some(marker) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|p| p.join("dlss-nr-compat").join("nr-session.lock")))
@@ -253,6 +264,19 @@ pub(super) fn follow() {
 
 fn asked() -> bool {
     chosen() && EPOCH.load(Relaxed) != 0
+}
+
+/// DLSS 5 is on here and would stop for `generated` frames from DLSS's frame generation through the MFG unlocker (RTX 20
+/// and 30 need it for any, RTX 40 for more than one): [`crate::dlssfg`] lets FSR generate instead.
+pub(crate) fn avoids_dlss_fg(generated: u32) -> bool {
+    if generated == 0 || !super::switched_on() || !FOUND.load(Relaxed) || DIRECT_LEGACY.load(Relaxed) {
+        return false;
+    }
+    match crate::mfg::arch() {
+        crate::mfg::Arch::AmpereTuring => true,
+        crate::mfg::Arch::Ada => generated > 1,
+        _ => false,
+    }
 }
 
 /// The dispatch path only needs an atomic read. Never verify a DLL or ask
@@ -2143,4 +2167,14 @@ mod tests {
     fn the_shader_compiles() {
         crate::host::compile(SHADER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("it compiles");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dlss_5_gives_dlss_frame_generation_to_fsr_only_when_it_would_pause() {
+    assert!(!avoids_dlss_fg(0), "no frames asked");
+    set_direct(true);
+    assert!(!avoids_dlss_fg(3), "DLSS 5 Frame Gen = DLSS: nothing is changed");
+    set_direct(false);
+    DIRECT_SET.store(false, Relaxed);
 }
