@@ -441,4 +441,13 @@ mod tests {
         let names: Vec<_> = list.iter().map(|e| e.version.as_str()).collect();
         assert_eq!(names, ["0.7.0-better.10", "0.7.0-better.2", "0.7.0-better.1"]);
     }
+
+    #[test]
+    fn one_point_oh_is_listed_as_the_newest() {
+        let zip = [];
+        let pick = |v: &str| online(v, &zip).online.unwrap();
+        let list = merge("v0.7.0-better.9.9", vec![], vec![pick("0.7.0-better.9.9"), pick("1.0.0"), pick("2.0.0-other")]);
+        let names: Vec<_> = list.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(names.first().copied(), Some("1.0.0"), "{names:?}");
+    }
 }

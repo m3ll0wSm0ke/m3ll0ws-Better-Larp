@@ -43,6 +43,8 @@ pub enum EngineCompat {
 pub fn check_engine_version(tag: &str) -> EngineCompat {
     match parse_engine_version(tag) {
         Some(v) if v.major == 0 && v.minor == 7 => EngineCompat::V07(v),
+        // m3ll0w's Better Larp from 1.0 on: the same engine line, under its own number (owner, 2026-12-20).
+        Some(v) if v.major == 1 => EngineCompat::V07(v),
         Some(v) if v.major == 0 && v.minor == 6 => EngineCompat::V06Legacy(v),
         _ => EngineCompat::Unsupported(tag.trim().to_string()),
     }
