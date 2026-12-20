@@ -43,4 +43,5 @@ RenoDX Contributors: the tone mapping methodology (RenoDRT) and grading conventi
 DLSS 5 on RTX 20, 30 and 40 cards (crates\larp-gpu\src\nr\present in the source) is ported from VODKA
 (https://github.com/skuza-oss/vodka, commit da4549a), GPL-3.0: by bangforyourbuck-sudo and somacoder, from work by Git-Uzair
 and morphberry, HDR by Giuseppe Barchetta, resolution scaling by Jx275. It loads the openNR build of the model by clshortfuse
-(Carlos Lopez), which the player supplies: neither that file nor NVIDIA's nvngx_dlssnr.dll is part of this package.
+(Carlos Lopez). Neither that file nor NVIDIA's nvngx_dlssnr.dll is part of this package: when DLSS 5 is turned on, the launcher
+downloads the one the card needs from https://github.com/ShyVortex/dlss-unlocked (release NR-v0.10.11), as VODKA does.

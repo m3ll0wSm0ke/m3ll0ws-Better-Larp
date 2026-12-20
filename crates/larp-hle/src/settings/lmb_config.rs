@@ -1509,6 +1509,12 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
             out.insert("dlss_nr".to_owned(), "1".to_owned());
         }
     }
+    if let Some(fraction) = doc.get("graphics", "dlss_nr_intensity").and_then(nr_fraction).and_then(|v| v.parse::<f64>().ok()) {
+        out.insert("dlss_nr_intensity".to_owned(), format!("{:.0}", fraction * 100.0));
+    }
+    if let Some(scale) = nr_scale(doc) {
+        out.insert("dlss_nr_scale".to_owned(), scale);
+    }
     if let Some(b) = doc.get_bool("graphics", "depth_of_field") {
         out.insert("depth_of_field".to_owned(), if b { "on" } else { "off" }.to_owned());
     }
@@ -1657,6 +1663,11 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
             doc.set("graphics", "sharpen_mode", LmbValue::Str(mode.to_owned()));
         }
         "dlss_nr" => doc.set("graphics", "dlss_nr", LmbValue::Bool(to.and_then(parse_tolerant_bool).unwrap_or(false))),
+        "dlss_nr_intensity" => {
+            let percent = to.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(100).clamp(0, 100);
+            doc.set("graphics", "dlss_nr_intensity", LmbValue::Int(percent));
+        }
+        "dlss_nr_scale" => doc.set("graphics", "dlss_nr_scale", LmbValue::Str(to.unwrap_or("auto").to_owned())),
         "depth_of_field" => doc.set("graphics", "depth_of_field", LmbValue::Bool(to.and_then(parse_tolerant_bool).unwrap_or(true))),
         "mfg_unlocker" => {
             let v = match to {
@@ -1912,6 +1923,12 @@ impl LmbStartupPlan {
     }
 }
 
+fn nr_scale(doc: &LmbDocument) -> Option<String> {
+    doc.get_str("graphics", "dlss_nr_scale")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| matches!(v.as_str(), "100" | "75" | "50" | "25"))
+}
+
 fn nr_fraction(value: &LmbValue) -> Option<String> {
     let fraction = match value {
         LmbValue::Int(percent) => *percent as f64 / 100.0,
@@ -2065,24 +2082,25 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
         if doc.get_bool("graphics", "dlss_nr").unwrap_or(false) {
             push("LARP_DLSS_NR", "1".to_owned());
-            if let Some(b) = doc.get_str("graphics", "dlss_nr_build") {
-                let b = b.trim().to_ascii_lowercase();
-                if matches!(b.as_str(), "fp8" | "fp16" | "standard") {
-                    push("LARP_DLSS_NR_BUILD", b);
-                }
+        }
+        // Said with DLSS 5 off too: it can be switched on in the game.
+        if let Some(b) = doc.get_str("graphics", "dlss_nr_build") {
+            let b = b.trim().to_ascii_lowercase();
+            if matches!(b.as_str(), "fp8" | "fp16" | "standard") {
+                push("LARP_DLSS_NR_BUILD", b);
             }
-            if let Some(scale) = doc.get_str("graphics", "dlss_nr_scale").filter(|v| matches!(v.trim(), "100" | "75" | "50" | "25")) {
-                push("LARP_DLSS_NR_SCALE", scale.trim().to_owned());
-            }
-            for (key, var) in [
-                ("dlss_nr_intensity", "LARP_DLSS_NR_INTENSITY"),
-                ("dlss_nr_structure", "LARP_DLSS_NR_STRUCTURE"),
-                ("dlss_nr_tone", "LARP_DLSS_NR_TONE"),
-                ("dlss_nr_skin", "LARP_DLSS_NR_SKIN"),
-            ] {
-                if let Some(fraction) = doc.get("graphics", key).and_then(nr_fraction) {
-                    push(var, fraction);
-                }
+        }
+        if let Some(scale) = nr_scale(doc) {
+            push("LARP_DLSS_NR_SCALE", scale);
+        }
+        for (key, var) in [
+            ("dlss_nr_intensity", "LARP_DLSS_NR_INTENSITY"),
+            ("dlss_nr_structure", "LARP_DLSS_NR_STRUCTURE"),
+            ("dlss_nr_tone", "LARP_DLSS_NR_TONE"),
+            ("dlss_nr_skin", "LARP_DLSS_NR_SKIN"),
+        ] {
+            if let Some(fraction) = doc.get("graphics", key).and_then(nr_fraction) {
+                push(var, fraction);
             }
         }
     }
@@ -2832,6 +2850,25 @@ vignette = true
         for (raw, expected) in [(LmbValue::Int(250), "1.00"), (LmbValue::Str("75".into()), "0.75"), (LmbValue::Float(-3.0), "0.00")] {
             assert_eq!(nr_fraction(&raw).as_deref(), Some(expected));
         }
+        // With DLSS 5 off they are said too: it can be switched on in the game.
+        let off = startup("[graphics]\ndlss_nr = false\ndlss_nr_intensity = 75\ndlss_nr_scale = \"25\"\n", &[]);
+        assert_eq!(set_by(&off, "LARP_DLSS_NR"), None);
+        assert_eq!(set_by(&off, "LARP_DLSS_NR_INTENSITY").as_deref(), Some("0.75"));
+        assert_eq!(set_by(&off, "LARP_DLSS_NR_SCALE").as_deref(), Some("25"));
+    }
+
+    #[test]
+    fn the_games_menu_and_the_launcher_share_the_dlss5_strength_and_size() {
+        let mut doc = LmbDocument::parse("[graphics]\ndlss_nr_intensity = 65\ndlss_nr_scale = \"auto\"\n");
+        let read = read_menu_values(&doc);
+        assert_eq!(read.get("dlss_nr_intensity").map(String::as_str), Some("65"));
+        assert_eq!(read.get("dlss_nr_scale"), None);
+        set_menu_value(&mut doc, "dlss_nr_intensity", Some("25"));
+        set_menu_value(&mut doc, "dlss_nr_scale", Some("75"));
+        let text = doc.serialize();
+        assert!(text.contains("dlss_nr_intensity = 25") && text.contains("dlss_nr_scale = \"75\""), "{text}");
+        set_menu_value(&mut doc, "dlss_nr_scale", None);
+        assert!(doc.serialize().contains("dlss_nr_scale = \"auto\""));
     }
 
     #[test]

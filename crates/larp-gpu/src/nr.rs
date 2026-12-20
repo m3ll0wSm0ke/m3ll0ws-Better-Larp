@@ -106,21 +106,24 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
+/// The settings of a run that started with DLSS 5 on.
 fn settings() -> Option<&'static Settings> {
-    static S: OnceLock<Option<Settings>> = OnceLock::new();
+    wanted().then(values)
+}
+
+/// What the start options say, whether DLSS 5 is on or not: it can be switched on later.
+fn values() -> &'static Settings {
+    static S: OnceLock<Settings> = OnceLock::new();
     S.get_or_init(|| {
-        if !parse_enabled(std::env::var("LARP_DLSS_NR").ok().as_deref()) {
-            return None;
-        }
         let preset_raw = std::env::var("LARP_DLSS_NR_PRESET")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| std::env::var("LARP_DLSS_NR_NETWORK").ok());
         let s = Settings {
-            intensity: number("LARP_DLSS_NR_INTENSITY", 0.09f32).clamp(0.0, 1.0),
-            structure: number("LARP_DLSS_NR_STRUCTURE", 0.26f32).clamp(0.0, 1.0),
-            tone: number("LARP_DLSS_NR_TONE", 0.16f32).clamp(0.0, 1.0),
-            skin: number("LARP_DLSS_NR_SKIN", 0.18f32).clamp(0.0, 1.0),
+            intensity: number("LARP_DLSS_NR_INTENSITY", 1.0f32).clamp(0.0, 1.0),
+            structure: number("LARP_DLSS_NR_STRUCTURE", 0.5f32).clamp(0.0, 1.0),
+            tone: number("LARP_DLSS_NR_TONE", 0.5f32).clamp(0.0, 1.0),
+            skin: number("LARP_DLSS_NR_SKIN", 0.5f32).clamp(0.0, 1.0),
             model: parse_model(std::env::var("LARP_DLSS_NR_MODEL").ok().as_deref()),
             preset: parse_preset(preset_raw.as_deref()),
             auto_mask: parse_auto_mask(std::env::var("LARP_DLSS_NR_AUTOMASK").ok().as_deref()),
@@ -137,17 +140,45 @@ fn settings() -> Option<&'static Settings> {
             preset = if s.preset == 1 { "A" } else { "B" },
             auto_mask = s.auto_mask,
             build = %s.build,
-            "DLSS 5 neural rendering (experimental): enabled (LARP_DLSS_NR); initialized on first DLSS frame"
+            on = wanted(),
+            "DLSS 5 neural rendering (experimental): settings; initialized on first DLSS frame"
         );
-        Some(s)
+        s
     })
-    .as_ref()
 }
 
 /// Whether DLSS 5 neural rendering was requested at startup.
 #[inline]
 pub fn wanted() -> bool {
-    settings().is_some()
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| parse_enabled(std::env::var("LARP_DLSS_NR").ok().as_deref()))
+}
+
+// 0: as the run started, 1: switched off since, 2: switched on since.
+static SWITCHED: AtomicU32 = AtomicU32::new(0);
+
+fn switched_on() -> bool {
+    match SWITCHED.load(Relaxed) {
+        0 => wanted(),
+        now => now == 2,
+    }
+}
+
+/// Switches DLSS 5 while the game runs. It takes at once where [`switchable`] says so.
+pub fn set_on(on: bool) {
+    SWITCHED.store(if on { 2 } else { 1 }, Relaxed);
+    present::look();
+    present::follow();
+}
+
+/// Whether the switch takes at once: an RTX 20, 30 or 40 with its file there. An RTX 50's takes at the next start.
+pub fn switchable() -> bool {
+    present::chosen()
+}
+
+/// The size the model works at: a percentage of each side, or "auto".
+pub fn ask_scale(percent: &str) {
+    present::ask_scale(Some(percent));
 }
 
 fn find_dll_dir(
@@ -251,16 +282,15 @@ struct Tuning {
 }
 
 fn tuning() -> Tuning {
-    let s = settings();
-    let start = |f: fn(&Settings) -> f32, none: f32| s.map_or(none, f);
-    let auto_mask = live(5, if s.is_none_or(|s| s.auto_mask) { 1.0 } else { 0.0 }) >= 0.5;
+    let s = values();
+    let auto_mask = live(5, if s.auto_mask { 1.0 } else { 0.0 }) >= 0.5;
     Tuning {
-        intensity: live(0, start(|s| s.intensity, 1.0)).clamp(0.0, 1.0),
-        structure: live(1, start(|s| s.structure, 1.0)).clamp(0.0, 1.0),
-        tone: live(2, start(|s| s.tone, 0.0)).clamp(0.0, 1.0),
-        skin: if auto_mask { live(3, start(|s| s.skin, 0.0)).clamp(0.0, 1.0) } else { 0.0 },
-        style: live(4, start(|s| s.model as f32, 0.0)).round().clamp(0.0, 2.0) as u32,
-        preset: s.map_or(0, |s| s.preset),
+        intensity: live(0, s.intensity).clamp(0.0, 1.0),
+        structure: live(1, s.structure).clamp(0.0, 1.0),
+        tone: live(2, s.tone).clamp(0.0, 1.0),
+        skin: if auto_mask { live(3, s.skin).clamp(0.0, 1.0) } else { 0.0 },
+        style: live(4, s.model as f32).round().clamp(0.0, 2.0) as u32,
+        preset: s.preset,
         auto_mask,
     }
 }
@@ -616,11 +646,20 @@ pub(crate) fn clear() {
 
 /// Status string for diagnostics and settings UI.
 pub fn status() -> String {
-    if settings().is_none() {
-        return "Off (experimental): enable DLSS 5 Neural Rendering and restart to use.".to_owned();
+    // The launcher may have put the file there since the last look.
+    present::look();
+    present::follow();
+    if !switched_on() {
+        return "DLSS 5: Off.".to_owned();
     }
     if present::chosen() {
         return format!("DLSS 5: {}", present::status());
+    }
+    if matches!(crate::mfg::arch(), crate::mfg::Arch::Ada | crate::mfg::Arch::AmpereTuring) {
+        return "DLSS 5: Waiting for its file. The launcher is downloading it.".to_owned();
+    }
+    if !wanted() {
+        return "DLSS 5: On from the next start of the game.".to_owned();
     }
     match GIVEN_UP.get() {
         Some(why) => format!("DLSS 5 neural rendering is off: {why}."),

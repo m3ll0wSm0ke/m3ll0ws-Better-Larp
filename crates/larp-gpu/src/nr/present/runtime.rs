@@ -647,6 +647,16 @@ pub(super) fn installed() -> bool {
     here == Some(true) && matches!(crate::mfg::arch(), crate::mfg::Arch::Ada | crate::mfg::Arch::AmpereTuring)
 }
 
+/// The model of the program folder `program`, on `device`: for the test that runs it without a game.
+#[cfg(test)]
+pub(super) fn open_for_test(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, program: &Path) -> Result<Arc<Backend>, String> {
+    let compat = compatibility(program)?;
+    let (calls, owner) = direct::Session::open(&compat, device, crate::dlss::ngx().ok_or(NO_NGX)?)?;
+    // Pinned for the run, as `selection` keeps it.
+    std::mem::forget(compat);
+    Ok(Arc::new(Backend { calls, _owner: owner }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

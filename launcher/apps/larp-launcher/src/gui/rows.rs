@@ -394,7 +394,7 @@ pub(crate) const ROWS: &[Row] = &[
     Row {
         key: "dlss_nr",
         title: "DLSS 5 Neural Rendering (Exp.)",
-        help: "Experimental, any RTX card. Relights the picture. Needs DLSS, driver 610.88 or newer and the file nvngx_dlssnr.dll. Costs many frames.",
+        help: "Experimental, any RTX card. Relights the picture. Needs DLSS and driver 610.88 or newer. Its file (184 MB) is downloaded by itself. Costs many frames.",
         section: Section::Advanced,
         kind: Kind::Toggle,
         get: |c| flag(c.graphics.dlss_nr),

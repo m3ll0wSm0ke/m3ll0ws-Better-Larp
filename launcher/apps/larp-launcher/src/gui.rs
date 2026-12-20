@@ -234,6 +234,7 @@ enum Job {
     Imported(saves::ImportResult),
     Backup(Option<PathBuf>),
     MfgUnlocker,
+    Dlss5,
 }
 struct Task {
     worker: std::thread::JoinHandle<Result<Job>>,
@@ -317,6 +318,9 @@ pub struct AppState {
     installed: bool,
     first_steam: bool,
     mfg_tried: bool,
+    /// When the DLSS 5 file is looked for next, and how often it was tried.
+    nr_next: Option<Instant>,
+    nr_tries: u32,
     close_steam: bool,
     include_save: bool,
     heap: Option<nv_heap::Record>,
@@ -521,6 +525,8 @@ impl AppState {
             installed: false,
             first_steam: false,
             mfg_tried: false,
+            nr_next: None,
+            nr_tries: 0,
             close_steam: false,
             include_save: false,
             heap: None,
@@ -791,6 +797,40 @@ impl AppState {
             && let Err(e) = self.start_mfg()
         {
             self.log(&format!("DLSS frame generation mod: {e:#}"));
+        }
+    }
+    /// Turning on DLSS 5 is enough: its file comes by itself, while the game runs too when it is switched on there.
+    fn fetch_needed_nr(&mut self) {
+        let now = Instant::now();
+        if self.smoke
+            || self.nr_tries >= 3
+            || !self.cfg.meta.setup_done
+            || self.task.is_some()
+            || self.nr_next.is_some_and(|next| now < next)
+        {
+            return;
+        }
+        // In a game the switch is in the file only.
+        let wanted = if self.launch.is_some() {
+            self.nr_next = Some(now + Duration::from_secs(3));
+            store::load_lmb(&self.root).is_ok_and(|c| core::extras::needs_nr(&self.root, &c, &self.hw))
+        } else if self.writable() && self.cfg.graphics.dlss_nr {
+            self.nr_next = Some(now + Duration::from_secs(1));
+            core::extras::needs_nr(&self.root, &self.cfg, &self.hw)
+        } else {
+            false
+        };
+        if !wanted {
+            return;
+        }
+        self.nr_tries += 1;
+        self.nr_next = Some(now + Duration::from_secs(60));
+        let (root, http, hw) = (self.root.clone(), self.http.clone(), self.hw.clone());
+        if let Err(e) = self.start("Downloading the DLSS 5 file (MB of 184)", move |progress| {
+            core::extras::get_nr(&root, &hw, &*http, &progress)?;
+            Ok(Job::Dlss5)
+        }) {
+            self.log(&format!("DLSS 5 file: {e:#}"));
         }
     }
     fn fetch_releases(&mut self) {
@@ -1306,6 +1346,7 @@ impl AppState {
         }
         self.background_jobs();
         self.fetch_needed_mfg();
+        self.fetch_needed_nr();
         if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
             self.flush()?;
         }
@@ -1340,6 +1381,10 @@ impl AppState {
                 "DLSS frame generation mod installed · Ready for the next start of the game".into(),
                 None,
             ),
+            Job::Dlss5 => {
+                self.recheck();
+                self.toast("DLSS 5 is ready".into(), None)
+            }
             Job::Steam => {
                 self.check_steam();
                 self.first_steam = false;
