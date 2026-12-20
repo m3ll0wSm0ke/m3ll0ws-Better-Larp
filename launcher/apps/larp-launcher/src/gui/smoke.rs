@@ -303,6 +303,8 @@ pub fn run(source: &Path, out: &Path) -> Result<()> {
         Err(e) => format!("FAIL {e:#}"),
     };
     core::atomic(&out.join("smoke.txt"), msg.as_bytes())?;
+    let cut = super::paint::CUT.with(|c| c.borrow().join("\n"));
+    core::atomic(&out.join("cut.txt"), cut.as_bytes())?;
     println!("{msg}");
     result.map(|_| ())
 }
@@ -409,7 +411,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 13);
+    ensure!(fs::read_dir(&out)?.count() == 14); // 12 screens, smoke.txt, cut.txt
     Ok(())
 }
 #[test]

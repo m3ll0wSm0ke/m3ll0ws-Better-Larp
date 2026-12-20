@@ -114,8 +114,8 @@ const VERSION_CHECK: u32 = 84;
 const VERSION_PAGE: u32 = 85;
 const MFG_GET: u32 = 86;
 const PRERELEASES: u32 = 87;
-const NEWS_TAB: u32 = 88;
-const HEALTH_TAB: u32 = 89;
+const NEWS_TAB: u32 = 50; // 88-90 are the Multiplayer fields
+const HEALTH_TAB: u32 = 51;
 const VERSION: u32 = 1000;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
@@ -486,7 +486,7 @@ impl AppState {
             release,
             version,
             heap_status: if hw.vendor == Some(0x10de) {
-                "NVIDIA driver profile unavailable for this build"
+                "No driver profile for this build"
             } else {
                 "Requires a supported NVIDIA graphics card"
             }

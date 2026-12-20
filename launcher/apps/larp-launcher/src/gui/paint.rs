@@ -44,14 +44,44 @@ fn label(p: &mut Painter, s: &str, x: f32, y: f32, size: f32, c: Rgba) {
     p.text(s, x, y, ty(size), c, false);
 }
 fn fit(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
+    if s.contains(":\\") {
+        return fit_path(p, s, w, size);
+    }
     let mut t = s.chars().take(150).collect::<String>();
     if p.measure(&t, ty(size), false) > w {
         while p.measure(&t, ty(size), false) > w - 22. && !t.is_empty() {
             t.pop();
         }
-        t.push('…')
+        t.push('…');
+        CUT.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() < 200 && !c.iter().any(|x| x == s) {
+                c.push(s.to_owned());
+            }
+        });
     }
     t
+}
+
+/// A path that does not fit keeps its start and its end (the folder people recognise), cut in the middle.
+fn fit_path(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
+    if p.measure(s, ty(size), false) <= w {
+        return s.to_owned();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let (mut head, mut tail) = (chars.len() / 3, chars.len() - chars.len() / 3);
+    loop {
+        let t: String = chars[..head].iter().chain(['…'].iter()).chain(chars[tail..].iter()).collect();
+        if p.measure(&t, ty(size), false) <= w || head == 0 || tail >= chars.len() {
+            return t;
+        }
+        if head * 2 > chars.len() - tail { head -= 1 } else { tail += 1 }
+    }
+}
+
+thread_local! {
+    /// Every text `fit` had to cut short, for the smoke run's report (owner 2026-12-20: no cut-off text).
+    pub(super) static CUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 /// A panel: frosted glass over the picture while the frame has room for it (owner, 2026-12-20: "liquid glass ... keep
 /// the same aesthetic"), the same colour plain after that; a thin light along its top edge either way.
@@ -977,7 +1007,7 @@ impl AppState {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     label(p, &name, r.x + 20., r.y + 28., 19., WHITE);
-                    let path = fit(p, &dir.display().to_string(), 1040., 13.);
+                    let path = fit_path(p, &dir.display().to_string(), 1040., 13.);
                     p.text(&path, r.x + 20., r.y + 52., ty(13.), SUB, false);
                     let id = TITLE + i as u32;
                     p.hit(id, Part::Button, r);
@@ -1007,7 +1037,7 @@ impl AppState {
                     false,
                 );
                 if let Some(dir) = current.filter(|c| !titles.contains(c)) {
-                    let t = fit(p, &format!("Selected · {}", dir.display()), 820., 15.);
+                    let t = fit_path(p, &format!("Selected · {}", dir.display()), 820., 15.);
                     label(p, &t, left + 260., by + 32., 15., CYAN);
                 }
                 self.button(
@@ -1538,7 +1568,7 @@ impl AppState {
         }
         self.consent(p, Rect::new(x + 446., below, 382., 46.));
         if let Some(path) = self.last_report.clone() {
-            let t = fit(p, &format!("Last report · {}", path.display()), 860., 15.);
+            let t = fit_path(p, &format!("Last report · {}", path.display()), 860., 15.);
             label(p, &t, x + 48., below + 76., 15., SUB);
             self.button(
                 p,
@@ -1567,7 +1597,7 @@ impl AppState {
             15.,
             SUB,
         );
-        let t = fit(p, &dir.display().to_string(), r.w - 40., 18.);
+        let t = fit_path(p, &dir.display().to_string(), r.w - 40., 18.);
         label(p, &t, r.x + 20., r.y + 66., 18., WHITE);
         let buttons = [
             (CACHE_PICK, "Choose folder…"),
