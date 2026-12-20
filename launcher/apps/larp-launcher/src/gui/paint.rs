@@ -30,7 +30,7 @@ const HEAD_H: f32 = 44.;
 const WARP_H: f32 = 112.;
 const SIDE_X: f32 = 844.;
 const SIDE_W: f32 = 388.;
-const TAB_W: [f32; 5] = [104., 128., 172., 204., 104.];
+const TAB_W: [f32; 6] = [104., 128., 172., 204., 104., 148.];
 
 fn ty(size: f32) -> TypeToken {
     let size = size.max(16.5);
@@ -80,8 +80,8 @@ fn shade(img: &mut image::RgbaImage, s: f32, x: f32, y: f32, left: f32, floor: f
         p.0[3] = 255;
     }
 }
-pub(crate) fn tab_rects(x: f32, y: f32) -> [Rect; 5] {
-    let total: f32 = TAB_W.iter().sum::<f32>() + 12. * 4.;
+pub(crate) fn tab_rects(x: f32, y: f32) -> [Rect; 6] {
+    let total: f32 = TAB_W.iter().sum::<f32>() + 12. * 5.;
     let mut left = x + 1236. - total;
     std::array::from_fn(|i| {
         let r = Rect::new(left, y + 18., TAB_W[i], 44.);
@@ -261,6 +261,86 @@ impl AppState {
         p.rect(Rect::new(x, y, 54., 30.), track, 15.);
         p.rect(Rect::new(x + 4. + dx, y + 4., 22., 22.), knob, 11.)
     }
+    fn multiplayer_view(&mut self, p: &mut Painter, x: f32, y: f32) {
+        use super::multiplayer::*;
+        label(p, "Multiplayer", x + 48., y + 140., 30., WHITE);
+        if !core::multiplayer::installed(&self.root) {
+            let r = Rect::new(x + 48., y + 172., 1184., 96.);
+            boxy(p, r, PANEL.with_alpha(235));
+            label(p, "Multiplayer is not part of this copy yet", r.x + 24., r.y + 40., 19., WHITE);
+            let why = "The multiplayer folder with vimp.exe is missing next to the launcher.";
+            label(p, why, r.x + 24., r.y + 70., 15., SUB);
+            return;
+        }
+        let left = Rect::new(x + 48., y + 172., 580., 420.);
+        let right = Rect::new(x + 652., y + 172., 580., 420.);
+        boxy(p, left, PANEL.with_alpha(235));
+        boxy(p, right, PANEL.with_alpha(235));
+        label(p, "Join a friend", left.x + 24., left.y + 40., 21., WHITE);
+        let fields = [
+            ("Your player name", "The name friends see"),
+            ("Invite or address", "Paste what your friend sent you"),
+            ("Password", "Filled in by an invite"),
+        ];
+        for (i, (title, hint)) in fields.into_iter().enumerate() {
+            let id = FIELD + i as u32;
+            let top = left.y + 64. + i as f32 * 88.;
+            label(p, title, left.x + 24., top + 18., 15., SUB);
+            let field = Rect::new(left.x + 24., top + 28., 532., 46.);
+            let typing = self.multi.typing == Some(i);
+            p.rect(field, BASE, 8.);
+            p.border(field, if typing { CYAN } else { LINE }, 1., 8., None);
+            let value = self.multi.shown(i);
+            let (shown, color) = if typing {
+                (format!("{value}|"), WHITE)
+            } else if value.is_empty() {
+                (hint.to_string(), SUB.alpha(0.6))
+            } else {
+                (value, WHITE)
+            };
+            let shown = fit(p, &shown, 506., 17.);
+            label(p, &shown, field.x + 14., field.y + 30., 17., color);
+            p.hit(id, Part::Button, field);
+            self.mark(p, id, field);
+        }
+        let hosting = self.multi.hosting();
+        let bottom = |r: Rect, x: f32, w: f32| Rect::new(r.x + x, r.bottom() - 76., w, 52.);
+        self.button(p, JOIN, bottom(left, 24., 532.), "Join game", !hosting);
+
+        label(p, "Host a game", right.x + 24., right.y + 40., 21., WHITE);
+        let Some((status, port, password)) =
+            self.multi.host.as_ref().map(|h| (h.status(), h.port, h.password.clone()))
+        else {
+            let about = "Friends join your PC with a password. It works in the same network, or over a private network you both use, such as Tailscale. The game's own traffic is not encrypted.";
+            p.wrap(about, right.x + 24., right.y + 80., 532., ty(16.), SUB);
+            let firewall = "Windows may ask about the firewall the first time: allow private networks only.";
+            p.wrap(firewall, right.x + 24., right.y + 176., 532., ty(16.), SUB);
+            self.button(p, HOST, bottom(right, 24., 532.), "Start hosting", false);
+            return;
+        };
+        let (line, color) = if status.online {
+            (format!("Running · {} of {} players", status.players, status.max), CYAN)
+        } else {
+            ("Starting…".to_string(), AMBER)
+        };
+        label(p, &line, right.x + 24., right.y + 72., 16., color);
+        label(p, &format!("Password  {password}"), right.x + 24., right.y + 108., 18., WHITE);
+        let mine = self.multi.addresses.clone();
+        if mine.is_empty() {
+            label(p, "No network address found for friends", right.x + 24., right.y + 150., 16., AMBER);
+        }
+        for (i, (how, ip)) in mine.iter().take(2).enumerate() {
+            let top = right.y + 128. + i as f32 * 62.;
+            label(p, how, right.x + 24., top + 20., 14., SUB);
+            label(p, &format!("{ip}:{port}"), right.x + 24., top + 43., 18., WHITE);
+            let copy = Rect::new(right.right() - 184., top + 6., 160., 42.);
+            self.button(p, INVITE + i as u32, copy, "Copy invite", false);
+        }
+        let keep = "Keep the launcher open: closing it ends the game for everyone.";
+        label(p, keep, right.x + 24., right.y + 284., 15., SUB);
+        self.button(p, OWN, bottom(right, 24., 336.), "Play on my server", true);
+        self.button(p, HOST, bottom(right, 376., 180.), "Stop hosting", false);
+    }
     fn back(&mut self, p: &mut Painter, x: f32, y: f32, title: &str) {
         self.button(p, BACK, Rect::new(x + 48., y + 100., 110., 42.), "‹ Back", false);
         label(p, title, x + 180., y + 131., 26., WHITE);
@@ -346,6 +426,7 @@ impl AppState {
                 Page::Saves => self.saves(&mut p, x + slide, y),
                 Page::Snapshots => self.history(&mut p, x + slide, y),
                 Page::Versions => self.versions_view(&mut p, x + slide, y),
+                Page::Multiplayer => self.multiplayer_view(&mut p, x + slide, y),
                 Page::Launching => self.launching_view(&mut p, x, y),
                 Page::Crash => self.crash_view(&mut p, x + slide, y),
                 Page::Setup(_) => {}

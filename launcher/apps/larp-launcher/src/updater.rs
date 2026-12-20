@@ -452,6 +452,20 @@ fn is_protected_user_path(rel: &Path) -> bool {
         || s.eq_ignore_ascii_case("logs")
         || s.eq_ignore_ascii_case("cache")
         || s.eq_ignore_ascii_case(crate::versions::DIR)
+        || s.eq_ignore_ascii_case("vimp")
+        || is_players_multiplayer_path(rel)
+}
+
+/// What the player (or a session) wrote beside the multiplayer programs: names, addresses, the hosted server's settings
+/// and keys, and the list of mods to put back. The programs themselves come with a release.
+fn is_players_multiplayer_path(rel: &Path) -> bool {
+    let mut parts = rel.components().map(|c| c.as_os_str());
+    parts.next().is_some_and(|c| c.eq_ignore_ascii_case("multiplayer"))
+        && parts.next().is_some_and(|c| {
+            ["config.ini", "launcher.json", "mods-installed.txt", "server", "personal"]
+                .iter()
+                .any(|own| c.eq_ignore_ascii_case(own))
+        })
 }
 
 /// Mods and artwork: shipped with a release, but the player may change or remove them.
@@ -1134,5 +1148,15 @@ mod tests {
             b"keep-save"
         );
         Ok(())
+    }
+
+    #[test]
+    fn updates_leave_multiplayer_sessions_and_settings_alone() {
+        for own in ["vimp/Jay/data/x", "multiplayer/config.ini", "Multiplayer/Server/server.cfg", "multiplayer/launcher.json"] {
+            assert!(is_protected_user_path(Path::new(own)), "{own}");
+        }
+        for shipped in ["multiplayer/vimp.exe", "multiplayer/vimp-server.exe", "multiplayer/client.sha256", "bin/larp.exe"] {
+            assert!(!is_protected_user_path(Path::new(shipped)), "{shipped}");
+        }
     }
 }

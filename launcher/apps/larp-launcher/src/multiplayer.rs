@@ -7,6 +7,11 @@ use std::{
     collections::BTreeMap as Map,
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 /// How the window tells `--play` about a session. The environment, not the command line: other programs can read that.
@@ -118,12 +123,11 @@ fn read_handoff(root: &Path, local: Option<&Path>, raw: &[u8]) -> Result<Session
 }
 
 /// The session program without this process's own variables, with its settings and its list of mods set aside kept in
-/// this installation, and its output in `out`.
+/// this installation, and no window.
 fn own_process<'a>(
     root: &Path,
     cmd: &'a mut std::process::Command,
-    out: fs::File,
-) -> Result<&'a mut std::process::Command> {
+) -> &'a mut std::process::Command {
     for (k, _) in std::env::vars_os() {
         let name = k.to_string_lossy().to_ascii_uppercase();
         if name.starts_with(PREFIX) || name.starts_with("VIMP_") || name.starts_with("LARP_") {
@@ -132,15 +136,231 @@ fn own_process<'a>(
     }
     cmd.env("VIMP_CONFIG", root.join("multiplayer").join("config.ini"))
         .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out);
+        .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    Ok(cmd)
+    cmd
+}
+
+/// The server program of this installation.
+pub fn server_program(root: &Path) -> PathBuf {
+    root.join("multiplayer").join("vimp-server.exe")
+}
+
+/// What the Multiplayer page remembers. Never a password.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub name: String,
+    pub address: String,
+}
+
+impl Prefs {
+    fn path(root: &Path) -> PathBuf {
+        root.join("multiplayer").join("launcher.json")
+    }
+    pub fn load(root: &Path) -> Self {
+        fs::read(Self::path(root))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self, root: &Path) -> Result<()> {
+        crate::atomic(&Self::path(root), &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// A password to read out to a friend: 10 of 32 letters and digits that are not mixed up (no 0/O, 1/I).
+pub fn new_password() -> Result<String> {
+    let mut b = [0u8; 10];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("No random numbers: {e}"))?;
+    Ok(b.iter()
+        .map(|b| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[(b % 32) as usize] as char)
+        .collect())
+}
+
+/// This PC's addresses a friend may use: over Tailscale, and in the same network. Asks Windows which of its own
+/// addresses it would use; nothing is sent.
+pub fn addresses() -> Vec<(&'static str, std::net::Ipv4Addr)> {
+    let own = |to: &str| {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        s.connect(to).ok()?;
+        match s.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        }
+    };
+    let tailscale = |ip: &std::net::Ipv4Addr| ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+    let mut v = Vec::new();
+    v.extend(own("100.100.100.100:9").filter(tailscale).map(|ip| ("Over Tailscale", ip)));
+    v.extend(
+        own("192.0.2.1:9")
+            .filter(std::net::Ipv4Addr::is_private)
+            .map(|ip| ("Same network", ip)),
+    );
+    v
+}
+
+pub const PORT: u16 = 7788;
+const SERVER_LOG: &str = "logs/multiplayer-server.log";
+const SERVER_CFG: &str = "# Games you host from the launcher. Yours to edit; updates leave it alone.
+# The password is set by the launcher each time, so it is not here.
+set sv_hostname \"Private session\"
+set sv_maxclients 8
+# Never on a public server list.
+set sv_master 0
+";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostStatus {
+    pub online: bool,
+    pub players: u32,
+    pub max: u32,
+    /// It answers but asks for no password: something is wrong, and [`Host::ended`] stops it.
+    pub open: bool,
+}
+
+/// A server this launcher runs. It ends with it, also when the launcher crashes.
+pub struct Host {
+    child: std::process::Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    root: PathBuf,
+    pub port: u16,
+    pub password: String,
+    status: Arc<Mutex<HostStatus>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Host {
+    /// `on`: which of this PC's addresses it listens on (all of them for friends; only itself in tests, where Windows
+    /// would ask about the firewall for each test folder).
+    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str) -> Result<Self> {
+        let exe = server_program(root);
+        ensure!(
+            exe.is_file(),
+            "Hosting is not installed (multiplayer\\vimp-server.exe is missing)"
+        );
+        ensure!(!password.is_empty(), "A hosted game needs a password");
+        Self::launch(root, on, port, password)
+    }
+
+    fn launch(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str) -> Result<Self> {
+        let exe = server_program(root);
+        let cfg = root.join("multiplayer").join("server").join("server.cfg");
+        if !cfg.is_file() {
+            fs::create_dir_all(cfg.parent().unwrap())?;
+            fs::write(&cfg, SERVER_CFG)?;
+        }
+        fs::create_dir_all(root.join("logs"))?;
+        let out = fs::File::create(root.join(SERVER_LOG))?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--cfg")
+            .arg(&cfg)
+            .args(["--bind", &format!("{on}:{port}")]);
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = own_process(root, &mut cmd)
+            .env("VIMP_SERVER_PASSWORD", password)
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()
+            .context("Cannot start the server")?;
+        #[cfg(windows)]
+        let _job = match end_with_us(&child) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        };
+        let status = Arc::new(Mutex::new(HostStatus::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, ended, home) = (status.clone(), stop.clone(), root.to_path_buf());
+        std::thread::spawn(move || {
+            let address = format!("127.0.0.1:{port}");
+            while !ended.load(Ordering::Relaxed) {
+                let mut cmd = std::process::Command::new(program(&home));
+                let said = own_process(&home, cmd.args(["info", &address, "--json"])).output();
+                let v: serde_json::Value = said
+                    .ok()
+                    .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+                    .unwrap_or_default();
+                let n = |k: &str| v[k].as_u64().unwrap_or(0) as u32;
+                let now = HostStatus {
+                    online: v["online"] == true,
+                    players: n("players"),
+                    max: n("max"),
+                    open: v["online"] == true && v["locked"] != true,
+                };
+                *shared.lock().unwrap_or_else(|e| e.into_inner()) = now;
+                let next = Instant::now() + Duration::from_secs(if now.online { 3 } else { 1 });
+                while Instant::now() < next && !ended.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            _job,
+            root: root.into(),
+            port,
+            password: password.into(),
+            status,
+            stop,
+        })
+    }
+
+    pub fn status(&self) -> HostStatus {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Why the server is gone, once it is. One that lets in anybody is stopped here.
+    pub fn ended(&mut self) -> Option<String> {
+        if self.status().open {
+            let _ = self.child.kill();
+            return Some("The server was stopped: it did not ask for the password".into());
+        }
+        let code = self.child.try_wait().ok()??;
+        let log = fs::read(self.root.join(SERVER_LOG)).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        let last = log.lines().rev().map(str::trim).find(|l| !l.is_empty());
+        Some(match last {
+            Some(l) => format!("The server stopped: {l}"),
+            None => format!("The server stopped ({code})"),
+        })
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Windows ends `child` when the returned handle closes, however this process ends.
+#[cfg(windows)]
+fn end_with_us(child: &std::process::Child) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+    unsafe {
+        let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            HANDLE(job.as_raw_handle()),
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )?;
+        AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle()))?;
+        Ok(job)
+    }
 }
 
 /// Before a game without multiplayer: puts the player's mods back if a session was cut off (a crash, a power cut) or is
@@ -154,11 +374,14 @@ pub fn recover(root: &Path) -> Option<String> {
         for _ in 0..20 {
             let out = fs::File::create(root.join(LOG))?;
             let mut cmd = std::process::Command::new(program(root));
-            own_process(root, cmd.arg("mods-cleanup"), out)?.status()?;
+            own_process(root, cmd.arg("mods-cleanup"))
+                .stdout(out.try_clone()?)
+                .stderr(out)
+                .status()?;
             if !list.is_file() {
                 return Ok(true);
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(250));
         }
         Ok(false)
     };
@@ -192,8 +415,10 @@ pub fn prepare(root: &Path, title: &Path, vars: &Map<String, String>, req: &Requ
             cmd.arg(flag).arg(v);
         }
     }
-    let status = own_process(root, &mut cmd, out)?
+    let status = own_process(root, &mut cmd)
         .env("VIMP_PASSWORD", &req.password)
+        .stdout(out.try_clone()?)
+        .stderr(out)
         .status().context("Cannot start the multiplayer session program")?;
     if !status.success() {
         let said = fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -228,6 +453,73 @@ mod tests {
         let r = Request::new(" host ", " Jay ", "secret").unwrap();
         assert_eq!((r.server.as_str(), r.name.as_str()), ("host", "Jay"));
         assert!(!format!("{r:?}").contains("secret"));
+    }
+
+    #[test]
+    fn passwords_are_random_and_readable() -> Result<()> {
+        let (a, b) = (new_password()?, new_password()?);
+        assert!(a != b && a.len() == 10 && a.bytes().all(|c| c.is_ascii_alphanumeric()));
+        Ok(())
+    }
+
+    /// The real server: it takes players only with the password, is on no public list, and is gone with its `Host`.
+    /// Needs `LMB_TEST_VIMP` (a folder with vimp.exe, vimp-server.exe and vimp-bot.exe) and `LMB_TEST_ROOT`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the built multiplayer mod"]
+    fn hosting_needs_the_password_and_ends_with_the_launcher() -> Result<()> {
+        let root = PathBuf::from(std::env::var("LMB_TEST_ROOT")?).join("host");
+        let vimp = PathBuf::from(std::env::var("LMB_TEST_VIMP")?);
+        fs::create_dir_all(root.join("multiplayer"))?;
+        for f in ["vimp.exe", "vimp-server.exe"] {
+            fs::copy(vimp.join(f), root.join("multiplayer").join(f))?;
+        }
+        let here = std::net::Ipv4Addr::LOCALHOST;
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+        let mut host = Host::start(&root, here, port, "SECRETWORD")?;
+        let until = |what: &str, f: &mut dyn FnMut() -> bool| -> Result<()> {
+            let t = Instant::now();
+            while !f() {
+                ensure!(t.elapsed() < Duration::from_secs(20), "waited too long: {what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        };
+        until("the server", &mut || host.status().online || host.ended().is_some())?;
+        ensure!(host.ended().is_none(), "{:?}", host.ended());
+        assert_eq!(host.status(), HostStatus { online: true, players: 0, max: 8, open: false });
+        let log = || fs::read_to_string(root.join(SERVER_LOG)).unwrap_or_default();
+        let bot = |password: &str| {
+            std::process::Command::new(vimp.join("vimp-bot.exe"))
+                .args(["--server", &format!("127.0.0.1:{port}"), "--count", "1", "--seconds", "8"])
+                .args(["--password", password])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        };
+        let mut wrong = bot("WRONG")?;
+        let refused = until("the refusal", &mut || log().contains("wrong password"));
+        let _ = wrong.kill();
+        wrong.wait()?;
+        refused.with_context(log)?;
+        assert_eq!(host.status().players, 0, "{}", log());
+        let mut right = bot("SECRETWORD")?;
+        let joined = until("the player with the password", &mut || host.status().players == 1);
+        let _ = right.kill();
+        right.wait()?;
+        joined.with_context(log)?;
+        assert!(log().contains("masterlist: off") && !log().contains("SECRETWORD"), "{}", log());
+        // A server that asks for no password (here: an empty one) is stopped, not left open.
+        let free = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+        let mut unlocked = Host::launch(&root, here, free, "")?;
+        until("the open server to be stopped", &mut || unlocked.ended().is_some_and(|w| w.contains("did not ask")))?;
+        drop(unlocked);
+        // A second one on the same port says why it cannot run.
+        let mut second = Host::start(&root, here, port, "OTHER")?;
+        until("the second server to give up", &mut || second.ended().is_some())?;
+        drop(second);
+        drop(host);
+        until("the port to be free", &mut || std::net::UdpSocket::bind((here, port)).is_ok())
     }
 
     #[test]
