@@ -92,6 +92,11 @@ pub(crate) fn tab_rects(x: f32, y: f32) -> [Rect; 6] {
 fn readable_mib(mib: usize) -> String {
     format!("{:.0} GB", mib as f64 / 1024.)
 }
+/// A mod as people know it: without its ending.
+fn mod_name(file: &str) -> &str {
+    file.rsplit_once('.').map_or(file, |(n, _)| n)
+}
+
 impl AppState {
     fn background(&mut self, w: u32, h: u32, s: f32, x: f32, y: f32) {
         let home = self.page == Page::Home;
@@ -276,6 +281,36 @@ impl AppState {
         let right = Rect::new(x + 652., y + 172., 580., 420.);
         boxy(p, left, PANEL.with_alpha(235));
         boxy(p, right, PANEL.with_alpha(235));
+        let bottom = |r: Rect, x: f32, w: f32| Rect::new(r.x + x, r.bottom() - 76., w, 52.);
+        if let Some(offer) = self.multi.offer.as_ref().map(|o| o.visit.shared.clone()) {
+            label(p, "Your friend plays with mods", left.x + 24., left.y + 40., 21., WHITE);
+            let mut names: Vec<&str> = offer.mods.iter().map(|m| mod_name(m)).collect();
+            let more = names.len().saturating_sub(12);
+            names.truncate(12);
+            let mut list = names.join(", ");
+            if more > 0 {
+                list += &format!(" and {more} more");
+            }
+            p.wrap(&list, left.x + 24., left.y + 80., 532., ty(17.), WHITE);
+            let size = match offer.missing {
+                0 => "They are on this PC already, from an earlier game.".to_string(),
+                b => format!("{:.1} MB to download.", (b as f64 / 1048576.).max(0.1)),
+            };
+            label(p, &size, left.x + 24., left.y + 176., 16., SUB);
+            let what = "They are used for this game only. Your own mods are set aside and come back when you close it. You are asked again only if your friend changes a mod.";
+            p.wrap(what, left.x + 24., left.y + 206., 532., ty(15.), SUB);
+            let care = "Mods are programs that run on your PC. Go on only if you trust this friend.";
+            p.wrap(care, left.x + 24., left.y + 290., 532., ty(15.), AMBER);
+            self.button(p, ACCEPT, bottom(left, 24., 336.), "Get the mods and join", true);
+            self.button(p, DECLINE, bottom(left, 376., 180.), "Cancel", false);
+        } else {
+            self.join_fields(p, left);
+        }
+        label(p, "Host a game", right.x + 24., right.y + 40., 21., WHITE);
+        self.host_panel(p, right);
+    }
+    fn join_fields(&mut self, p: &mut Painter, left: Rect) {
+        use super::multiplayer::*;
         label(p, "Join a friend", left.x + 24., left.y + 40., 21., WHITE);
         let fields = [
             ("Your player name", "The name friends see"),
@@ -303,18 +338,39 @@ impl AppState {
             p.hit(id, Part::Button, field);
             self.mark(p, id, field);
         }
-        let hosting = self.multi.hosting();
+        let join = Rect::new(left.x + 24., left.bottom() - 76., 532., 52.);
+        match self.multi.joining() {
+            Some(doing) => self.button(p, JOIN, join, &doing, false),
+            None => self.button(p, JOIN, join, "Join game", !self.multi.hosting()),
+        }
+    }
+    fn host_panel(&mut self, p: &mut Painter, right: Rect) {
+        use super::multiplayer::*;
         let bottom = |r: Rect, x: f32, w: f32| Rect::new(r.x + x, r.bottom() - 76., w, 52.);
-        self.button(p, JOIN, bottom(left, 24., 532.), "Join game", !hosting);
-
-        label(p, "Host a game", right.x + 24., right.y + 40., 21., WHITE);
         let Some((status, port, password)) =
             self.multi.host.as_ref().map(|h| (h.status(), h.port, h.password.clone()))
         else {
-            let about = "Press Start hosting, copy the join code and send it to your friends. They paste it here and press Join game. It works from any home, with nothing else to install.";
-            p.wrap(about, right.x + 24., right.y + 80., 532., ty(16.), SUB);
-            let firewall = "Windows may ask about the firewall the first time: allow private networks only.";
-            p.wrap(firewall, right.x + 24., right.y + 176., 532., ty(16.), SUB);
+            let about = "Press Start hosting, copy the join code and send it to your friends. They paste it here and press Join game, from any home. If Windows asks about the firewall, allow private networks only.";
+            p.wrap(about, right.x + 24., right.y + 76., 532., ty(15.), SUB);
+            let mods = self.multi.mods.clone();
+            let room = (MOD_LAST - MOD + 1) as usize;
+            let title = match mods.len() {
+                0 => "You have no mods. Mods you add go to friends who join.".to_string(),
+                n if n > room => format!("Your mods, for everyone who joins (and {} more, on)", n - room),
+                _ => "Your mods, for everyone who joins".to_string(),
+            };
+            label(p, &title, right.x + 24., right.y + 186., 15., WHITE);
+            for (i, name) in mods.iter().take(room).enumerate() {
+                let id = MOD + i as u32;
+                let (x, y) = (right.x + 24. + (i % 2) as f32 * 270., right.y + 204. + (i / 2) as f32 * 42.);
+                let on = self.multi.mod_on(name);
+                self.toggle(p, id, x, y, on);
+                let shown = fit(p, mod_name(name), 188., 15.);
+                label(p, &shown, x + 66., y + 21., 15., if on { WHITE } else { SUB });
+                let row = Rect::new(x, y, 262., 32.);
+                p.hit(id, Part::Button, row);
+                self.mark(p, id, row);
+            }
             self.button(p, HOST, bottom(right, 24., 532.), "Start hosting", false);
             return;
         };
@@ -345,8 +401,18 @@ impl AppState {
             self.button(p, INVITE + i as u32, copy, "Copy invite", false);
         }
         let keep = "Keep the launcher open: closing it ends the game for everyone.";
-        label(p, &format!("Password  {password}"), right.x + 24., right.y + 278., 15., SUB);
-        label(p, keep, right.x + 24., right.y + 306., 15., SUB);
+        let mods = match self.multi.host.as_ref().map(|h| h.mods.clone()) {
+            Some(Ok(m)) if !m.mods.is_empty() => {
+                let names: Vec<_> = m.mods.iter().map(|m| mod_name(m)).collect();
+                format!("Friends get your mods: {}", names.join(", "))
+            }
+            Some(Err(_)) => "Friends do not get your mods: see the log".into(),
+            _ => "No mods in this game".into(),
+        };
+        let mods = fit(p, &mods, 532., 15.);
+        label(p, &format!("Password  {password}"), right.x + 24., right.y + 270., 15., SUB);
+        label(p, &mods, right.x + 24., right.y + 294., 15., SUB);
+        label(p, keep, right.x + 24., right.y + 318., 15., SUB);
         self.button(p, OWN, bottom(right, 24., 336.), "Play on my server", true);
         self.button(p, HOST, bottom(right, 376., 180.), "Stop hosting", false);
     }

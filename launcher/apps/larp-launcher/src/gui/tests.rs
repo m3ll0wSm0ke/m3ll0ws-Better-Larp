@@ -1612,9 +1612,26 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     type_into(&mut a, 0, "Jay")?;
     // Typing an invite, then straight to Join: both fields are filled, and the password is on no disk.
     type_into(&mut a, 1, "100.64.0.5:7788 HUNTER2222")?;
-    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::Play);
+    // The session program here is a stand-in that cannot look, so the test says what a look would bring.
+    let visit = |set: &str, missing| core::multiplayer::Visit::pretend(core::multiplayer::Shared {
+        set: set.into(),
+        mods: vec!["MangoMenu.asi".into(), "UNBOUND.asi".into()],
+        files: 2,
+        size: 25 << 20,
+        missing,
+    });
+    let found = |a: &AppState, set: &str, missing| -> Result<multiplayer::Found> {
+        Ok(multiplayer::Found { request: a.multi.asked()?, visit: visit(set, missing) })
+    };
+    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::None);
+    assert!(a.polling() && a.multi.joining().is_some());
     frame(&mut a)?;
     shot(&a, "multiplayer_join.png")?;
+    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::None);
+    assert!(a.multi.joining().is_none(), "pressed again: cancelled");
+    // No mods: straight into the game.
+    let f = found(&a, "", 0)?;
+    assert_eq!(a.found(f)?, Action::Play);
     let saved = fs::read_to_string(a.root.join("multiplayer/launcher.json"))?;
     assert!(saved.contains("100.64.0.5:7788") && saved.contains("Jay"), "{saved}");
     assert!(!saved.contains("HUNTER"), "{saved}");
@@ -1626,7 +1643,33 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
         a.input(Input::Key(8))?;
     }
     type_into(&mut a, 1, &format!("come play: {host}-OTHERWORD2"))?;
-    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::Play);
+    // Pressing Join takes the address from the invite; pressed again, it stops looking.
+    assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::None);
+    frame(&mut a)?;
+    click(&mut a, multiplayer::JOIN)?;
+    // Mods never seen before: asked first, and a no changes nothing.
+    let set = "ab".repeat(32);
+    let f = found(&a, &set, 0)?;
+    assert_eq!(a.found(f)?, Action::None);
+    frame(&mut a)?;
+    shot(&a, "multiplayer_mods.png")?;
+    assert!(parts(&a, multiplayer::JOIN).is_empty());
+    click(&mut a, multiplayer::DECLINE)?;
+    frame(&mut a)?;
+    assert!(a.multi.offer.is_none() && a.multi.prefs.trusted.is_empty() && a.take_session().is_none());
+    let f = found(&a, &set, 0)?;
+    a.found(f)?;
+    frame(&mut a)?;
+    assert_eq!(click(&mut a, multiplayer::ACCEPT)?, Action::Play);
+    assert_eq!(a.take_session().context("no session")?.mods, core::multiplayer::Mods::Host(set.clone()));
+    // The same mods again: no question. Others: asked again.
+    let f = found(&a, &"cd".repeat(32), 0)?;
+    assert_eq!(a.found(f)?, Action::None);
+    frame(&mut a)?;
+    click(&mut a, multiplayer::DECLINE)?;
+    frame(&mut a)?;
+    let f = found(&a, &set, 0)?;
+    assert_eq!(a.found(f)?, Action::Play);
     frame(&mut a)?;
     shot(&a, "multiplayer_code.png")?;
     let by_code = a.take_session().context("no session")?;
@@ -1643,7 +1686,16 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     assert!(a.take_session().is_none());
     // Escape leaves a field, not the page; what was typed stays.
     click(&mut a, NAV + 5)?;
+    a.multi.mods = ["FullBodyDismemberment.dll", "MangoMenu.asi", "UNBOUND.asi", "ViceMenu.asi"].map(String::from).into();
     frame(&mut a)?;
+    click(&mut a, multiplayer::MOD + 3)?;
+    frame(&mut a)?;
+    shot(&a, "multiplayer_my_mods.png")?;
+    assert!(!a.multi.mod_on("ViceMenu.asi") && a.multi.mod_on("MangoMenu.asi"));
+    assert_eq!(core::multiplayer::Prefs::load(&a.root).mods_off, ["ViceMenu.asi"]);
+    click(&mut a, multiplayer::MOD + 3)?;
+    frame(&mut a)?;
+    assert!(a.multi.mod_on("ViceMenu.asi"));
     type_into(&mut a, 0, "x")?;
     a.input(Input::Key(27))?;
     assert_eq!(a.page, Page::Multiplayer);

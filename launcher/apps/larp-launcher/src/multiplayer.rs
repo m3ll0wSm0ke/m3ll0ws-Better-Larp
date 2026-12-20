@@ -18,6 +18,7 @@ use std::{
 pub const SERVER: &str = "LMB_MP_SERVER";
 pub const NAME: &str = "LMB_MP_NAME";
 pub const PASSWORD: &str = "LMB_MP_PASSWORD";
+pub const MODS: &str = "LMB_MP_MODS";
 pub const PREFIX: &str = "LMB_MP_";
 
 const HANDOFF: &str = "logs/multiplayer-session.json";
@@ -33,11 +34,46 @@ pub fn installed(root: &Path) -> bool {
     program(root).is_file()
 }
 
+/// Which mods run in a session, besides the multiplayer client. Everybody plays with the host's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Mods {
+    #[default]
+    None,
+    /// On the own server: the player's own, where they are, but not these.
+    Own(Vec<String>),
+    /// The host's, if its programs are still the ones the player said yes to.
+    Host(String),
+}
+
+impl Mods {
+    // `|` is in no file name.
+    fn text(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Own(off) => format!("own|{}", off.join("|")),
+            Self::Host(set) => format!("host|{set}"),
+        }
+    }
+    fn read(s: &str) -> Result<Self> {
+        Ok(match s.split_once('|') {
+            None if s.is_empty() => Self::None,
+            Some(("own", off)) => Self::Own(off.split('|').filter(|o| !o.is_empty()).map(Into::into).collect()),
+            Some(("host", set)) if valid_set(set) => Self::Host(set.into()),
+            _ => bail!("Unknown choice of mods"),
+        })
+    }
+}
+
+fn valid_set(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub server: String,
     pub name: String,
     pub password: String,
+    pub mods: Mods,
 }
 
 impl std::fmt::Debug for Request {
@@ -62,7 +98,7 @@ impl Request {
             "Pick a player name of 1 to 24 letters, digits, spaces, dots, dashes or underscores"
         );
         ensure!(!password.contains(char::is_control), "The password has a character that cannot be used");
-        Ok(Self { server: server.into(), name: name.into(), password: password.into() })
+        Ok(Self { server: server.into(), name: name.into(), password: password.into(), mods: Mods::None })
     }
 
     /// The session `--play` was asked for, if any.
@@ -72,11 +108,12 @@ impl Request {
         if server.is_empty() {
             return Ok(None);
         }
-        Self::new(&server, &get(NAME), &get(PASSWORD)).map(Some)
+        let r = Self::new(&server, &get(NAME), &get(PASSWORD))?;
+        Ok(Some(Self { mods: Mods::read(&get(MODS))?, ..r }))
     }
 
-    pub fn env(&self) -> [(&'static str, &str); 3] {
-        [(SERVER, &self.server), (NAME, &self.name), (PASSWORD, &self.password)]
+    pub fn env(&self) -> [(&'static str, String); 4] {
+        [(SERVER, self.server.clone()), (NAME, self.name.clone()), (PASSWORD, self.password.clone()), (MODS, self.mods.text())]
     }
 }
 
@@ -181,6 +218,112 @@ pub fn server_program(root: &Path) -> PathBuf {
 pub struct Prefs {
     pub name: String,
     pub address: String,
+    /// The player's own mods that stay out of multiplayer.
+    pub mods_off: Vec<String>,
+    /// Friends' mods the player said yes to ([`Shared::set`]).
+    pub trusted: Vec<String>,
+}
+
+/// Mods a host gives to friends, as the session program tells it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct Shared {
+    /// Names their programs; empty when there are no mods.
+    pub set: String,
+    pub mods: Vec<String>,
+    pub files: u32,
+    pub size: u64,
+    /// Bytes this PC does not have yet.
+    pub missing: u64,
+}
+
+/// Asks the session program something about mods. Its answer, or why not.
+fn ask(root: &Path, args: &[&std::ffi::OsStr], password: &str) -> Result<Vec<u8>> {
+    let mut cmd = std::process::Command::new(program(root));
+    let out = own_process(root, cmd.args(args))
+        .env("VIMP_PASSWORD", password)
+        .output()
+        .context("Cannot start the multiplayer session program")?;
+    ensure!(out.status.success(), "{}", reason(&[out.stdout, out.stderr].concat()));
+    Ok(out.stdout)
+}
+
+fn reason(said: &[u8]) -> String {
+    let said = String::from_utf8_lossy(said);
+    let last = said.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no reason given");
+    last.strip_prefix("error: ").unwrap_or(last).into()
+}
+
+fn shared(raw: &[u8]) -> Result<Shared> {
+    let s: Shared = serde_json::from_slice(raw).context("The list of mods is not readable")?;
+    ensure!(s.set.is_empty() || valid_set(&s.set), "The list of mods is not readable");
+    Ok(s)
+}
+
+/// The player's own mods, as the game would load them.
+pub fn own_mods(root: &Path) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        mods: Vec<String>,
+    }
+    let raw = ask(root, &["mods-list".as_ref(), "--larp".as_ref(), root.as_os_str()], "")?;
+    Ok(serde_json::from_slice::<List>(&raw)?.mods)
+}
+
+/// Copies the player's mods, but not `off`, for the server to give to friends.
+fn share_mods(root: &Path, off: &[String]) -> Result<(PathBuf, Shared)> {
+    let to = root.join("multiplayer").join("server").join("shared-mods");
+    let off = off.join("|");
+    let args = ["mods-share", "--larp"].map(std::ffi::OsStr::new);
+    let more = [root.as_os_str(), "--to".as_ref(), to.as_os_str(), "--off".as_ref(), off.as_ref()];
+    let raw = ask(root, &[&args[..], &more[..]].concat(), "")?;
+    Ok((to, shared(&raw)?))
+}
+
+/// A look at a friend's game before joining: it is there, the password is right, and these are its mods.
+pub struct Visit {
+    server: String,
+    password: String,
+    pub shared: Shared,
+    _tunnel: Option<Tunnel>,
+}
+
+impl Visit {
+    /// For tests of the page: as if a look had brought `shared`.
+    #[doc(hidden)]
+    pub fn pretend(shared: Shared) -> Self {
+        Self { server: String::new(), password: String::new(), shared, _tunnel: None }
+    }
+
+    pub fn start(root: &Path, req: &Request) -> Result<Self> {
+        let (at, _tunnel) = reach(root, req)?;
+        let raw = ask(root, &["mods-look".as_ref(), at.server.as_ref()], &req.password)
+            .context("Cannot look at your friend's game. Is it still running?")?;
+        Ok(Self { shared: shared(&raw)?, server: at.server, password: at.password, _tunnel })
+    }
+
+    /// Downloads the mods. `progress` gets the bytes done and the bytes to fetch.
+    pub fn fetch(&self, root: &Path, progress: impl Fn(u64, u64)) -> Result<()> {
+        use std::io::{BufRead, Read};
+        let mut cmd = std::process::Command::new(program(root));
+        let mut child = own_process(root, cmd.args(["mods-get", &self.server, &self.shared.set]))
+            .env("VIMP_PASSWORD", &self.password)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("Cannot start the multiplayer session program")?;
+        let mut said = Vec::new();
+        for line in std::io::BufReader::new(child.stdout.take().context("no output")?).lines().map_while(Result::ok) {
+            let mut words = line.split(' ');
+            let mut next = || words.next().unwrap_or_default();
+            match (next(), next().parse(), next().parse()) {
+                ("progress", Ok(done), Ok(all)) => progress(done, all),
+                _ => said.extend(format!("{line}\n").bytes()),
+            }
+        }
+        child.stderr.take().context("no output")?.read_to_end(&mut said)?;
+        ensure!(child.wait()?.success(), "{}", reason(&said));
+        Ok(())
+    }
 }
 
 impl Prefs {
@@ -393,22 +536,35 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     tunnel: Option<Tunnel>,
     code: Arc<Mutex<Code>>,
+    /// The mods friends get, or why they get none.
+    pub mods: Result<Shared, String>,
 }
 
 impl Host {
     /// `on`: which of this PC's addresses it listens on (all of them for friends; only itself in tests, where Windows
     /// would ask about the firewall for each test folder).
-    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str) -> Result<Self> {
+    /// Friends get this player's mods, but not `off`.
+    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str, off: &[String]) -> Result<Self> {
         let exe = server_program(root);
         ensure!(
             exe.is_file(),
             "Hosting is not installed (multiplayer\\vimp-server.exe is missing)"
         );
         ensure!(!password.is_empty(), "A hosted game needs a password");
-        Self::launch(root, on, port, password)
+        match share_mods(root, off) {
+            Ok((dir, mods)) => Self::launch(root, on, port, password, Some(&dir), Ok(mods)),
+            Err(e) => Self::launch(root, on, port, password, None, Err(format!("{e:#}"))),
+        }
     }
 
-    fn launch(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str) -> Result<Self> {
+    fn launch(
+        root: &Path,
+        on: std::net::Ipv4Addr,
+        port: u16,
+        password: &str,
+        shared_mods: Option<&Path>,
+        mods: Result<Shared, String>,
+    ) -> Result<Self> {
         let exe = server_program(root);
         let cfg = root.join("multiplayer").join("server").join("server.cfg");
         if !cfg.is_file() {
@@ -424,6 +580,9 @@ impl Host {
         let resources = root.join("multiplayer").join("resources");
         if resources.is_dir() {
             cmd.arg("--resources").arg(&resources);
+        }
+        if let Some(d) = shared_mods {
+            cmd.arg("--shared-mods").arg(d);
         }
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = own_process(root, &mut cmd)
@@ -477,6 +636,7 @@ impl Host {
             stop,
             tunnel: None,
             code: Arc::default(),
+            mods,
         })
     }
 
@@ -593,7 +753,13 @@ pub fn prepare(root: &Path, title: &Path, vars: &Map<String, String>, req: &Requ
     }
     let out = fs::File::create(&log)?;
     let mut cmd = std::process::Command::new(&exe);
-    cmd.args(["play", &req.server, "--name", &req.name, "--clean-mods", "--larp"])
+    cmd.args(["play", &req.server, "--name", &req.name]);
+    match &req.mods {
+        Mods::None => cmd.arg("--clean-mods"),
+        Mods::Own(off) => cmd.args(["--own-mods", &off.join("|")]),
+        Mods::Host(set) => cmd.args(["--shared-mods", set]),
+    };
+    cmd.arg("--larp")
         .arg(root)
         .arg("--game")
         .arg(title)
@@ -611,9 +777,7 @@ pub fn prepare(root: &Path, title: &Path, vars: &Map<String, String>, req: &Requ
         .stderr(out)
         .status().context("Cannot start the multiplayer session program")?;
     if !status.success() {
-        let said = fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-        let last = said.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no reason given");
-        bail!("Multiplayer could not prepare the session: {last}");
+        bail!("Multiplayer could not prepare the session: {}", reason(&fs::read(&log).unwrap_or_default()));
     }
     let raw = fs::read(&file).context("The multiplayer mod is too old for this launcher")?;
     let _ = fs::remove_file(&file);
@@ -646,6 +810,18 @@ mod tests {
     }
 
     #[test]
+    fn choices_of_mods_survive_the_way_to_the_game() {
+        for m in [Mods::None, Mods::Own(vec![]), Mods::Own(vec!["A b.asi".into(), "c.dll".into()]), Mods::Host("ab".repeat(32))] {
+            assert_eq!(Mods::read(&m.text()).unwrap(), m);
+        }
+        for bad in ["x", "host|", "host|--clean-mods", "all|x"] {
+            assert!(Mods::read(bad).is_err(), "{bad}");
+        }
+        let old: Prefs = serde_json::from_str(r#"{"name":"Jay","address":"x"}"#).unwrap();
+        assert!(old.trusted.is_empty() && old.mods_off.is_empty());
+    }
+
+    #[test]
     fn join_codes() {
         let host = format!("MP-{}", "abcdefghjkmnpqrstuwxyz1345".repeat(2));
         let whole = format!("{host}-HUNTER2222");
@@ -675,7 +851,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         copy_kit(&vimp, &root.join("multiplayer"))?;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD")?;
+        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[])?;
         host.share();
         let start = Instant::now();
         while host.invite().is_none() || !host.status().online {
@@ -736,7 +912,7 @@ mod tests {
         copy_kit(&vimp, &root.join("multiplayer"))?;
         let here = std::net::Ipv4Addr::LOCALHOST;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut host = Host::start(&root, here, port, "SECRETWORD")?;
+        let mut host = Host::start(&root, here, port, "SECRETWORD", &[])?;
         let until = |what: &str, f: &mut dyn FnMut() -> bool| -> Result<()> {
             let t = Instant::now();
             while !f() {
@@ -781,11 +957,11 @@ mod tests {
         assert!(log().contains("masterlist: off") && !log().contains("SECRETWORD"), "{}", log());
         // A server that asks for no password (here: an empty one) is stopped, not left open.
         let free = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut unlocked = Host::launch(&root, here, free, "")?;
+        let mut unlocked = Host::launch(&root, here, free, "", None, Ok(Shared::default()))?;
         until("the open server to be stopped", &mut || unlocked.ended().is_some_and(|w| w.contains("did not ask")))?;
         drop(unlocked);
         // A second one on the same port says why it cannot run.
-        let mut second = Host::start(&root, here, port, "OTHER")?;
+        let mut second = Host::start(&root, here, port, "OTHER", &[])?;
         until("the second server to give up", &mut || second.ended().is_some())?;
         drop(second);
         drop(host);
@@ -825,6 +1001,31 @@ mod tests {
             let raw = json(env, args, v);
             assert!(read_handoff(root, Some(&local), raw.as_bytes()).is_err(), "{raw}");
         }
+        Ok(())
+    }
+
+    /// One start in a process of its own, as the window makes it: the mods come back when that process ends.
+    #[cfg(windows)]
+    fn session(root: &Path, req: &Request) -> Result<String> {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args(["--ignored", "--exact", "--nocapture", "multiplayer::tests::one_session"]);
+        let said = cmd.env("LMB_TEST_ONE", root).envs(req.env()).output()?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
+        let t = Instant::now();
+        while root.join("multiplayer/mods-installed.txt").is_file() {
+            ensure!(t.elapsed() < Duration::from_secs(20), "the mods are not back: {said}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(said)
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "started by the session test"]
+    fn one_session() -> Result<()> {
+        let Some(root) = std::env::var_os("LMB_TEST_ONE") else { return Ok(()) };
+        let req = Request::from_env()?.context("no session")?;
+        let hw = serde_json::to_string(&crate::discover::Hardware { vendor: Some(0x1002), ..Default::default() })?;
+        println!("ended with {}", crate::launch::play_session(Path::new(&root), Some(&hw), None, true, Some(&req))?);
         Ok(())
     }
 
@@ -872,7 +1073,12 @@ mod tests {
         assert!(alone.trim_end().lines().rfind(|l| l.starts_with("arg ")) == Some("arg --"), "{alone}");
 
         let req = Request::new("127.0.0.1:9", "Jay 1", "hunter2")?;
-        assert_eq!(crate::launch::play_session(&root, Some(&hw), None, true, Some(&req))?, 0);
+        let play = |req: &Request| -> Result<()> {
+            let said = session(&root, req)?;
+            ensure!(said.contains("ended with 0"), "{said}");
+            Ok(())
+        };
+        play(&req)?;
         let mp = saw();
         for want in ["arg --config", "arg -skipToIIS", "env VIMP_SERVER=127.0.0.1:9", "env VIMP_PASSWORD=hunter2", "mod mods/vimp.asi", "mod mods/ViceHook.dll"] {
             assert!(mp.contains(want), "{want} is missing:\n{mp}");
@@ -882,6 +1088,54 @@ mod tests {
         // The same settings as without a session: only the data folder differs.
         let larp = |t: &str| t.lines().filter(|l| l.starts_with("env LARP_") && !l.contains("LARP_DATA_DIR")).map(str::to_owned).collect::<Vec<_>>();
         assert_eq!(larp(&alone), larp(&mp));
+        // Hosting: their own mods stay where they are, but not the one they turned off.
+        w("bin/mods/Menu.asi", "another mod")?;
+        w("bin/mods/Menu/settings.ini", "a=1")?;
+        assert_eq!(own_mods(&root)?, ["Menu.asi", "UNBOUND.asi"]);
+        let off = vec!["UNBOUND.asi".to_string()];
+        let mine = Request { mods: Mods::Own(off.clone()), ..req.clone() };
+        play(&mine)?;
+        let own = saw();
+        assert!(own.contains("mod bin/mods/Menu.asi\n") && own.contains("mod mods/vimp.asi"), "{own}");
+        assert!(!own.contains("UNBOUND.asi\n"), "{own}");
+        assert!(root.join("bin/mods/UNBOUND.asi").is_file());
+
+        // A friend on another installation gets them, plays with them alone, and has their own back after.
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
+        let host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "hunter2", &off)?;
+        let offered = host.mods.clone().map_err(anyhow::Error::msg)?;
+        assert_eq!(offered.mods, ["Menu.asi"]);
+        let t = Instant::now();
+        while !host.status().online {
+            ensure!(t.elapsed() < Duration::from_secs(20), "the server never answered");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let friend = Request::new(&format!("127.0.0.1:{port}"), "Friend", "hunter2")?;
+        assert!(Visit::start(&root, &Request { password: "wrong".into(), ..friend.clone() }).is_err());
+        let visit = Visit::start(&root, &friend)?;
+        assert_eq!((&visit.shared.set, &visit.shared.mods), (&offered.set, &offered.mods));
+        assert!(visit.shared.missing > 0);
+        let last = std::cell::Cell::new((0, 0));
+        visit.fetch(&root, |done, all| last.set((done, all)))?;
+        assert_eq!(last.get(), (visit.shared.missing, visit.shared.missing));
+        assert_eq!(Visit::start(&root, &friend)?.shared.missing, 0);
+        fs::remove_file(root.join("bin/mods/Menu.asi"))?;
+        fs::remove_dir_all(root.join("bin/mods/Menu"))?;
+        let other = Request { mods: Mods::Host("ab".repeat(32)), ..friend.clone() };
+        let why = session(&root, &other)?;
+        assert!(why.contains("have changed"), "{why}");
+        assert!(root.join("bin/mods/UNBOUND.asi").is_file() && !root.join("mods/Menu.asi").exists());
+        let theirs = Request { mods: Mods::Host(offered.set), ..friend };
+        play(&theirs)?;
+        let got = saw();
+        for want in ["mod mods/Menu.asi\n", "mod mods/Menu\n", "mod mods/vimp.asi", "mod mods/ViceHook.dll"] {
+            assert!(got.contains(want), "{want:?} is missing:\n{got}");
+        }
+        assert!(!got.contains("UNBOUND.asi\n"), "{got}");
+        drop(host);
+        assert!(!root.join("mods/Menu.asi").exists() && !root.join("mods/Menu").exists());
+        assert!(root.join("bin/mods/UNBOUND.asi").is_file());
+
         for log in fs::read_dir(root.join("logs"))?.flatten().filter(|e| e.path().is_file()) {
             assert!(!String::from_utf8_lossy(&fs::read(log.path())?).contains("hunter2"), "password in {:?}", log.path());
         }
