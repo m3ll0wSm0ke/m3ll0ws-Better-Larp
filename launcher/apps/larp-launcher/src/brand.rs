@@ -15,7 +15,11 @@ pub const LIST_API: &str =
 pub fn shown(version: &str) -> String {
     let plain = version.strip_prefix('v').unwrap_or(version);
     let Some(own) = plain.strip_prefix("0.7.0-better.") else {
-        return plain.into();
+        // From 1.0 on the id is the number itself: `1.0.0` is shown as `1.0`.
+        return match plain.strip_suffix(".0") {
+            Some(short) if plain.starts_with("1.") && short.matches('.').count() == 1 => short.into(),
+            _ => plain.into(),
+        };
     };
     match own.split_once('.') {
         Some(_) => format!("0.{own}"),
@@ -32,6 +36,10 @@ fn own_versions_are_shown_by_their_own_number() {
         ("0.7.0-better.4.1", "0.4.1"),
         ("0.7.0-better.12", "0.12.0"),
         ("v0.7.1", "0.7.1"),
+        ("1.0.0", "1.0"),
+        ("v1.0.0", "1.0"),
+        ("1.0.1", "1.0.1"),
+        ("1.2.0", "1.2"),
         ("", ""),
     ] {
         assert_eq!(shown(id), text);
