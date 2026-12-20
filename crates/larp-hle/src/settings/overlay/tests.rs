@@ -575,11 +575,12 @@ fn experimental_frame_warp_and_dlss5_persist_in_menu_style_and_normalize_env_ali
 }
 
 #[test]
-fn dlss5_stays_off_the_quick_panel_while_its_kept_setting_still_round_trips() {
+fn dlss5_is_an_advanced_row_and_its_kept_setting_round_trips() {
     use larp_ingame_ui::settings::{Rows, Tab};
     for tab in Tab::ALL {
         for advanced in [false, true] {
-            assert!(!Rows::for_tab(tab, advanced).as_slice().contains(&SettingId::DlssNr), "{tab:?} {advanced}");
+            let here = tab == Tab::Upscaling && advanced;
+            assert_eq!(Rows::for_tab(tab, advanced).as_slice().contains(&SettingId::DlssNr), here, "{tab:?} {advanced}");
         }
     }
     let path = scratch("dlss5-unlisted").join("settings.ini");

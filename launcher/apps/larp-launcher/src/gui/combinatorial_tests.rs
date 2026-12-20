@@ -488,8 +488,16 @@ fn is_neural_rendering_guardrail(guard: &frontier::Guardrail) -> bool {
 }
 
 #[test]
-fn neural_rendering_is_hidden_on_nvidia_and_amd() -> Result<()> {
-    fn assert_hidden(a: &AppState) {
+fn neural_rendering_is_offered_on_nvidia_only_and_its_warnings_show() -> Result<()> {
+    // On a page that lists the advanced rows it is there on NVIDIA, and nowhere on AMD. Its warnings show on both:
+    // a config copied from an NVIDIA PC can be put right.
+    fn assert_offered(a: &AppState, nvidia: bool, enabled: bool) {
+        let advanced = a.items().contains(&Item::Row(key("rt_gi_ultra")));
+        assert_eq!(a.items().contains(&Item::Row(key("dlss_nr"))), nvidia && advanced);
+        if nvidia {
+            assert_eq!(a.guardrails.iter().any(is_neural_rendering_guardrail), enabled);
+            return;
+        }
         for item in a.items() {
             if let Item::Row(i) = item {
                 let row = ROWS[i];
@@ -504,7 +512,7 @@ fn neural_rendering_is_hidden_on_nvidia_and_amd() -> Result<()> {
                 );
             }
         }
-        assert!(!a.guardrails.iter().any(is_neural_rendering_guardrail));
+        assert_eq!(a.guardrails.iter().any(is_neural_rendering_guardrail), enabled);
     }
 
     for vendor in [0x10de, 0x1002] {
@@ -524,10 +532,10 @@ fn neural_rendering_is_hidden_on_nvidia_and_amd() -> Result<()> {
                 enabled
             );
             frame(&mut a)?;
-            assert_hidden(&a);
+            assert_offered(&a, vendor == 0x10de, enabled);
             for (i, page) in PAGES.into_iter().enumerate().skip(1) {
                 visit(&mut a, NAV + i as u32, page)?;
-                assert_hidden(&a);
+                assert_offered(&a, vendor == 0x10de, enabled);
                 if page == Page::Graphics {
                     a.focus = ADV_TOGGLE;
                     a.reveal = true;
@@ -536,7 +544,7 @@ fn neural_rendering_is_hidden_on_nvidia_and_amd() -> Result<()> {
                     frame(&mut a)?;
                     assert!(a.advanced);
                     assert!(a.items().contains(&Item::Row(key("rt_gi_ultra"))));
-                    assert_hidden(&a);
+                    assert_offered(&a, vendor == 0x10de, enabled);
                 }
             }
         }
@@ -734,13 +742,7 @@ fn verify_matrix_case(
     }
 
     let findings = frontier::evaluate_guardrails(&root, cfg, hw);
-    assert_eq!(
-        a.guardrails.iter().collect::<Vec<_>>(),
-        findings
-            .iter()
-            .filter(|guard| !is_neural_rendering_guardrail(guard))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(a.guardrails, findings);
     let warp = findings.iter().find(|g| g.id == "fg.warp");
     assert_eq!(a.warp_conflict(), warp.is_some());
     assert_eq!(

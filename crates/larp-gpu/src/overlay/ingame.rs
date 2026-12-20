@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+pub use larp_ingame_ui::When;
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::input::InputKind;
 use larp_ingame_ui::{
@@ -64,6 +65,12 @@ pub fn request_open_achievements() {
         REQUESTED_OPEN_ACHIEVEMENTS.store(true, Release);
     }
 }
+
+/// When a mod last said that it draws the one menu (milliseconds on `now`, plus one); 0: none does.
+static CLAIMED_AT: AtomicU64 = AtomicU64::new(0);
+static MENU_ASKED: AtomicBool = AtomicBool::new(false);
+/// A claim lapses this long after the last one, so F10 works again when the mod stops.
+const CLAIM_MS: u64 = 3000;
 
 static TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BENCH: AtomicBool = AtomicBool::new(false);
@@ -341,6 +348,67 @@ pub fn is_open() -> bool {
     OPEN.load(Acquire)
 }
 
+/// Whether a claim made at `at` still holds at `now_ms`.
+fn claim_holds(at: u64, now_ms: u64) -> bool {
+    at != 0 && now_ms.saturating_sub(at - 1) < CLAIM_MS
+}
+
+/// Whether a mod draws the one menu now.
+pub fn menu_claimed() -> bool {
+    claim_holds(CLAIMED_AT.load(Acquire), (now() * 1000.0) as u64)
+}
+
+/// A mod says each frame that it draws the one menu (or, once, that it stopped).
+pub fn claim_menu(on: bool) {
+    CLAIMED_AT.store(if on { (now() * 1000.0) as u64 + 1 } else { 0 }, Release);
+    if !on {
+        MENU_ASKED.store(false, Release);
+    }
+}
+
+/// Whether F10 or Start+Select asked for the one menu since the last call.
+pub fn take_menu_asked() -> bool {
+    MENU_ASKED.swap(false, Acquire)
+}
+
+/// One setting as another menu shows it, a line of tab-separated fields: key, label, tab, advanced (0/1),
+/// when (Live, Resets frame, Restart needed), control, value, lock reason, what it does, and the options with `|`
+/// between them. `None` past the last setting or before the overlay is up.
+pub fn setting_line(index: usize) -> Option<String> {
+    let id = *SettingId::ALL.get(index)?;
+    let state = lock();
+    let o = state.as_ref()?;
+    let held = o.host.snapshot();
+    let value = held.as_ref().unwrap_or(o.shell.settings()).get(id);
+    let locked = o.host.lock_reason(id).map_or("", |r| r.label());
+    Some(setting_text(id, value, o.host.timing(id), locked))
+}
+
+fn setting_text(id: SettingId, value: u8, when: larp_ingame_ui::When, locked: &str) -> String {
+    let s = id.spec();
+    format!(
+        "{id:?}\t{}\t{:?}\t{}\t{}\t{:?}\t{value}\t{locked}\t{} {}\t{}",
+        s.label,
+        s.home,
+        u8::from(s.advanced),
+        when.badge(),
+        s.control,
+        s.blurb[0],
+        s.blurb[1],
+        s.options.join("|"),
+    )
+}
+
+/// Applies and saves one setting from another menu; `None` when refused.
+pub fn change_setting(index: usize, value: u8) -> Option<larp_ingame_ui::When> {
+    let id = *SettingId::ALL.get(index)?;
+    let mut state = lock();
+    let o = state.as_mut()?;
+    let done = o.shell.change_from_menu(id, value, now(), &mut *o.host).ok();
+    publish(state.as_ref());
+    done
+}
+
 /// Routes one input event through the shell; `None` when the overlay is not
 /// usable and the event belongs to the game and the previous menu.
 pub fn route(ev: InputEvent) -> Option<Routed> {
@@ -349,7 +417,11 @@ pub fn route(ev: InputEvent) -> Option<Routed> {
     }
     let mut state = lock();
     let o = state.as_mut()?;
+    o.shell.set_menu_elsewhere(menu_claimed(), ev.t);
     let routed = o.shell.handle(ev, &mut *o.host);
+    if o.shell.take_menu_asked() {
+        MENU_ASKED.store(true, Release);
+    }
     publish(state.as_ref());
     Some(routed)
 }
@@ -439,6 +511,9 @@ pub fn tick() -> Replays {
         o.shell.open_achievements_tab(t, &*o.host);
     }
     let mut replays = o.shell.tick(t, &mut *o.host);
+    if o.shell.take_menu_asked() {
+        MENU_ASKED.store(true, Release);
+    }
     if replays.is_empty() {
         replays = std::mem::take(&mut o.queued);
     }

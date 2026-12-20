@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
+    CLAIM_MS, claim_holds, setting_text,
     BackBuffer, NO, PREWARM_MISSES_BEFORE_FALLBACK, Queue, Sent, TICK_ACTIVE, UNKNOWN, WANTED, YES, bench_mode, boot_settings,
     chord_enabled, classic, classic_style, draws_prewarm, end_prewarm, finish, frame_presented, hint_disabled, install, is_open,
     lock, note_screen, on_loading_screen, prewarm_drawable, prewarm_flags, prewarm_from, prewarm_presented, record,
@@ -1090,4 +1091,23 @@ fn achievement_wakeup_stays_dormant_in_bench_mode() {
     assert!(super::REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Relaxed));
 
     super::BENCH.store(was_bench, Relaxed);
+}
+
+#[test]
+fn a_mods_claim_on_the_menu_lapses_when_it_stops_saying_so() {
+    assert!(!claim_holds(0, 0));
+    assert!(claim_holds(1, 0));
+    assert!(claim_holds(1001, 1000 + CLAIM_MS - 1));
+    assert!(!claim_holds(1001, 1000 + CLAIM_MS));
+}
+
+#[test]
+fn every_setting_is_told_in_ten_fields_with_its_options() {
+    for id in SettingId::ALL {
+        let line = setting_text(id, 0, id.spec().when, "");
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 10, "{line}");
+        assert_eq!(fields[0], format!("{id:?}"));
+        assert_eq!(fields[9].split('|').count(), id.spec().options.len(), "{line}");
+    }
 }
