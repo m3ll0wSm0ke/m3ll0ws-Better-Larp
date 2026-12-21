@@ -32,7 +32,9 @@ const GUARD_H: f32 = 103.;
 const OPTION_H: f32 = 38.;
 pub(super) const SIDE_X: f32 = 844.;
 pub(super) const SIDE_W: f32 = 388.;
-const TAB_W: [f32; TABS.len()] = [70., 96., 130., 96., 132., 130., 112., 70., 72., 112.];
+// m3ll0w's Better Larp: ten tabs (Multiplayer too), each wide enough for its whole name; the row starts after the badge.
+const TAB_W: [f32; TABS.len()] = [70., 96., 146., 96., 146., 130., 116., 70., 72., 112.];
+const TAB_GAP: f32 = 8.;
 
 pub(super) fn ty(size: f32) -> TypeToken {
     let size = size.max(16.5);
@@ -142,11 +144,11 @@ fn shade(img: &mut image::RgbaImage, s: f32, x: f32, y: f32, left: f32, floor: f
     }
 }
 pub(crate) fn tab_rects(x: f32, y: f32) -> [Rect; TABS.len()] {
-    let total: f32 = TAB_W.iter().sum::<f32>() + 10. * (TABS.len() - 1) as f32;
+    let total: f32 = TAB_W.iter().sum::<f32>() + TAB_GAP * (TABS.len() - 1) as f32;
     let mut left = x + 1236. - total;
     std::array::from_fn(|i| {
         let r = Rect::new(left, y + 18., TAB_W[i], 44.);
-        left += TAB_W[i] + 10.;
+        left += TAB_W[i] + TAB_GAP;
         r
     })
 }
@@ -506,11 +508,12 @@ impl AppState {
         for (i, preset) in BUILTIN_PRESETS.iter().enumerate() {
             let name = preset_library::display_name(&preset.name);
             let subtitle = match preset.name.as_str() {
-                "ps5_pro" | "high_end_pc" if self.beer_rr_offered() => "Beer RR · 2× FG",
-                "ps5_pro" | "high_end_pc" => "Balanced RR · 2× FG",
-                "series_x" => "Quality · 2× FG",
-                "series_s" => "Balanced · 2× FG",
-                _ => "8 GB VRAM · 2× FG",
+                // m3ll0w's Better Larp: presets leave frame generation off, and the cards say so.
+                "ps5_pro" | "high_end_pc" if self.beer_rr_offered() => "Beer RR · FG off",
+                "ps5_pro" | "high_end_pc" => "Balanced RR · FG off",
+                "series_x" => "Quality · FG off",
+                "series_s" => "Balanced · FG off",
+                _ => "8 GB VRAM · FG off",
             };
             let r = Rect::new(x + i as f32 * stride, y, card_w, 110.);
             let on = selected == Some(i);
@@ -707,7 +710,7 @@ impl AppState {
         let badge = Rect::new(x + 47., y + 25., 46., 30.);
         p.gradient(badge, GRAD, 45., 8.);
         p.text_center("MBL", badge.x + badge.w * 0.5, y + 47., ty(14.), DARK);
-        label(p, "LAUNCHER", badge.right() + 11., y + 48., 22., WHITE);
+        // No "LAUNCHER" word: the ten tabs need its room (Home's art carries the name).
         if (self.game_running && self.page != Page::Home) || self.launch.is_some() {
             self.banner_strip(p, Rect::new(x + 35., y + 66., 1210., 34.), &Banner {
                 text: "Game is running — edit settings in F10 (changes reload automatically when you exit)".into(),
