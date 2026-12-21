@@ -55,3 +55,22 @@ Regressions checked: residency unit tests (20 pass). Cards of 6 GiB and less are
 default (auto stays off under 7 GiB).
 Undo: `LARP_RESIDENCY_PRIORITY = "0"` in lmb.toml `[overrides]`, or revert the commit.
 Status: built. Asked for by am-not-a-dog ("make default ON"). Needs m3ll0w to merge.
+
+## Card memory reservation (am-not-a-dog-1.3-residency, finding F5)
+Files: `crates/larp-gpu/src/reserve.rs` (new), `host.rs` (`set_video_memory_reservation`), `cardmem.rs` (calls it from
+the memory look), `lib.rs`.
+Why (finding): F5. Stuck at 2-7 fps after going over budget, even with memory back under budget. The resources read
+every frame are likely left in the PC's memory.
+Hypothesis: `IDXGIAdapter3::SetVideoMemoryReservation` tells Windows how much card memory the game needs. Windows
+should then move less of it out, and bring it back first. This is am-not-a-dog's "allow memory swap", done without
+`Evict`. Evict needs every queue idle, the engine has no such point, and evicting memory still in use would remove the
+device (crash).
+How: once a second at most, reserve what the game uses on the card, at most `AvailableForReservation`, in 128 MB steps.
+Auto from 7 GiB, as the residency priorities; `LARP_VRAM_RESERVE` = `0`, `1` or `auto`.
+Baseline: S4 and S5 stuck cases (above).
+After: not measured. Needs the S5 steps again (Quality, DLAA, back) on the 8 GB card, and normal play.
+Regressions checked: its own tests (3 pass). The larp-gpu lib suite has the same failures as on main (12 GPU and texture
+alias tests; `uber_predicate` and the readback canary pass or fail by run). Not checked: the desktop and other programs
+while the game holds the reservation (Windows bounds it with `AvailableForReservation`).
+Undo: `LARP_VRAM_RESERVE = "0"` in lmb.toml `[overrides]`, or revert the commit.
+Status: built, not measured. Asked for by am-not-a-dog ("allow memory swap"). Needs a measured run and m3ll0w to merge.
