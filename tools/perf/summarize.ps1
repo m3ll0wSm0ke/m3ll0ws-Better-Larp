@@ -30,8 +30,11 @@ $rows = New-Object System.Collections.Generic.List[object]
 $row = $null
 $events = New-Object System.Collections.Generic.List[string]
 $reflex = $null
-foreach ($raw in [System.IO.File]::ReadLines((Resolve-Path $Log))) {
-    $line = $raw -replace "`e\[[0-9;]*m", ''
+# Shared read: the launcher keeps the log open while it runs.
+$stream = [System.IO.FileStream]::new((Resolve-Path $Log).Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+$reader = [System.IO.StreamReader]::new($stream)
+while ($null -ne ($raw = $reader.ReadLine())) {
+    $line = $raw -replace "$([char]27)\[[0-9;]*m", ''
     $t = [regex]::Match($line, '^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)')
     if (-not $t.Success) { continue }
     $time = $t.Groups[1].Value
@@ -78,6 +81,7 @@ foreach ($raw in [System.IO.File]::ReadLines((Resolve-Path $Log))) {
     }
 }
 
+$reader.Dispose()
 $table = $rows | ForEach-Object { [pscustomobject]$_ }
 if ($Out) { $table | Export-Csv -NoTypeInformation -Encoding utf8 $Out }
 
