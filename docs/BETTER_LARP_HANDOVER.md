@@ -9,8 +9,8 @@ GDK title on PC) launcher and engine based on Larp More Better, with co-op multi
 | Part | What it is | Where |
 |---|---|---|
 | Launcher + engine | Rust workspace (this repo): `larp.exe` engine, `launcher/apps/larp-launcher` (Better-Larp-Launcher.exe), `crates/larp-gpu` (DLSS, FG, samplers), `crates/larp-hle` (input, settings, the F10 menu) | GitHub `m3ll0wSm0ke/m3ll0ws-Better-Larp`, branch `main` (m3ll0w's working branch is `multiplayer`, pushed as `main` at each release) |
-| Multiplayer mod | VI:MP fork: C++ client `vimp.asi` (`client/`), Rust server, protocol and network bench (`server/`, `proto/`, `tools/netbench/`) | m3ll0w's PC. Its source also ships in every release zip under `multiplayer\source` |
-| Workspace | build and release tools (`tools/release_zip.py`, `tools/m1_*.sh`), packaging, docs, roadmap | m3ll0w's PC (ask m3ll0w for access) |
+| Multiplayer mod | VI:MP fork: C++ client `vimp.asi` (`client/`), Rust server, protocol and network bench (`server/`, `proto/`, `tools/netbench/`) | private GitHub `m3ll0wSm0ke/better-larp-multiplayer`, branch `main` (m3ll0w's local branch `unbound`). Its source also ships in every release zip under `multiplayer\source` |
+| Workspace | build and release tools (`tools/release_zip.py`, `tools/m1_*.sh`), packaging, docs, roadmap | private GitHub `m3ll0wSm0ke/better-larp-workspace`, branch `main`. Clone it, then clone the other two inside it as `launcher/` and `mod/` (its .gitignore leaves them out): that is the layout its scripts expect |
 | Releases | the zip players install; the launcher updates itself from these | GitHub Releases of this repo. Only m3ll0w publishes |
 
 Upstream: Larp More Better at `git.gtahub.st/larp-more-better/larp-more-better` (tag `v0.8.0` is its newest release).
@@ -66,8 +66,10 @@ cargo test --release --locked -p larp-hle --lib -- gameinput::
 cargo build --profile dist -p larp
 ```
 
-The multiplayer mod's tests (`vimp-server`, `vimp-proto`, `vimp-netbench`, the C++ client's 67 test programs) and the
-release tool live in m3ll0w's workspace.
+Multiplayer (from the workspace, with `mod/` cloned inside it): `cargo test --release --locked -p vimp-server -p
+vimp-proto -p vimp-netbench` in `mod/`; the C++ client: `tools/m1_build_client.ps1 -Jobs 2` (67 test programs); the
+network tests `tools/m0_net_tests.sh`; the network bench `vimp-netbench --phase0 --profile bad --players 16` (see
+`mod/docs/NETBENCH.md`). The workspace's `START_HERE.md` is m3ll0w's own running handover: read its "Resume here".
 
 ## How m3ll0w's Claude works (match it)
 
