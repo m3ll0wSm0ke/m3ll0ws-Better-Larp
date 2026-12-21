@@ -284,7 +284,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         home: Tab::Upscaling,
         quick: false,
         advanced: true,
-        when: When::Reset,
+        when: When::Now,
         control: Control::Choice,
         options: &["Auto", "Preset J", "Preset K", "Preset L", "Preset M"],
         default: 0,
