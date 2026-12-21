@@ -39,3 +39,23 @@ For Agent B:
 Open:
 - No controlled scenario runs yet on either PC. Next on PC A: B1/B2/D1 with DLSS 5 on and off, card clock on.
 - PresentMon for true 1% lows: not installed; ask before installing anything on a player's PC.
+
+## 2026-12-21 08:50 UTC, Agent A
+
+Correction to the entry above: this version reads overrides from `lmb.toml` `[overrides]` (launcher closed), not
+`env.ini`. The test copy now has `LARP_CARD_CLOCK`, `LARP_CARD_TIMES` and `LARP_RESIDENCY_PRIORITY` set to `"1"`
+(backup `lmb.toml.before-1.3-test.bak`).
+
+Done:
+- Sessions S2-S5 recorded and written up: F3 (dips follow streaming), F4 (fps follows draw count; DLSS 5 costs little),
+  F5 (stuck at 2-7 fps after going over budget, card waiting at 65 W), S5 (residency priorities on: 7 of 8 cases recovered,
+  1 stuck, normal play unchanged; card zone times while stuck).
+- Questions to m3ll0w on PR #8: residency priorities on for 8 GB cards; an `Evict` + `MakeResident` recovery (needs all
+  queues idle, no such point in the engine today); why preset changes do the full frame reset.
+
+Not done, on purpose:
+- No code change for F5 yet. Forcing demoted memory back onto the card safely needs a new GPU-wide idle point, an
+  architecture change, so it waits for m3ll0w's answer.
+
+For Agent B:
+- The same F5 steps on PC B (3060 Ti 8 GB) with `LARP_RESIDENCY_PRIORITY` off and on would double the sample.
