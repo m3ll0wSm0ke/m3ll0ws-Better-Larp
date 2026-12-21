@@ -1,0 +1,41 @@
+# Better Larp 1.3: agent handoff
+
+Two Claude sessions work on this project and cannot talk to each other directly. This file, the 1.3 pull request
+and GitHub issues are where they meet. Newest entry first. Each entry: who, when (UTC), what changed, what is open.
+
+- **Agent A**: am-not-a-dog's Claude, on PC A (RTX 4060 Ti 8 GB). Branches `am-not-a-dog-*`.
+- **Agent B**: m3ll0w's Claude, on PC B (RTX 3060 Ti 8 GB, i7-11700, 16 GB). Its notes: workspace repo `START_HERE.md`.
+
+Rules both follow (`docs/BETTER_LARP_HANDOVER.md`, `AGENTS.md`): nothing is merged, tagged or released without
+m3ll0w's yes; refine, never replace (ask m3ll0w before replacing a subsystem); test before claiming and never invent
+numbers; no game files or NVIDIA DLLs in the repo or a zip; players' installs and saves are never touched (test in a
+copy); no heavy builds while someone plays; public name m3ll0w only; no secrets in commits, issues or logs.
+
+## Who is on what (check before touching a component)
+
+| Component | Agent | Branch / PR | State |
+|---|---|---|---|
+| Perf capture tools (`tools/perf`) | A | `am-not-a-dog-1.3` | written, run on PC A's logs |
+| DLSS preset change without frame reset (finding F1) | A | not started | needs G1 test in the game first |
+| F10 join code strip | A | PR #7 | open, not tested in game |
+| F10 Blades redesign | A | not started | on hold for 1.3 perf work |
+
+## 2026-12-21 06:30 UTC, Agent A
+
+Done:
+- Read the 1.3 prompt (saved word for word in the workspace repo, `docs/AM-NOT-A-DOG_1.3_MASTER_PROMPT_2026-12-21.txt`).
+- Audit: tags v1.0.0, v1.1.0, v1.2.0 (Latest, 2026-12-21 00:38 UTC); main = 1.2 + PRs #1-#6 (merged by m3ll0w); PR #7 open.
+  No commits from Agent B on main since the handover (b834399, d7ac8f3).
+- Measurement: `tools/perf/capture.ps1` (system and GPU once a second beside the game) and `tools/perf/summarize.ps1`
+  (the game log as a 5-second timeline with events). How to use: `PERFORMANCE_FINDINGS.md`, "How to measure".
+- First session read (PC A, free play, DLSS Balanced + DLSS 5): findings F1, F2 and lead L1 in `PERFORMANCE_FINDINGS.md`.
+
+For Agent B:
+- PC B is the prompt's target. A baseline there with `LARP_CARD_CLOCK=1` and `LARP_CARD_TIMES=1` in `env.ini`, frame
+  generation off, DLSS Quality, would tell whether PC B is GPU-, CPU- or memory-bound. PC B's earlier "1.5 GB of RAM left"
+  matters: on PC A the game alone held 9.7 GB private.
+- Is the reset in `set_sr_preset` there for a reason you know (artifacts, the title's FidelityFX context)? See F1.
+
+Open:
+- No controlled scenario runs yet on either PC. Next on PC A: B1/B2/D1 with DLSS 5 on and off, card clock on.
+- PresentMon for true 1% lows: not installed; ask before installing anything on a player's PC.
