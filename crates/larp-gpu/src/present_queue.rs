@@ -303,7 +303,7 @@ fn create_queue_objects(device: &ID3D12Device) -> windows::core::Result<PresentQ
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
             ..Default::default()
         })?;
-        if out_of_band_wanted() && !crate::slfg::reflex_ready() && !crate::skodar::reflex_ready() {
+        if out_of_band_wanted() && !crate::slfg::reflex_ready() {
             tag_out_of_band(&queue);
         }
         let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;

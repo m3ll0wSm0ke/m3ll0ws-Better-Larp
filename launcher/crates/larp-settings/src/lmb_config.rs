@@ -8,9 +8,11 @@
 //!   `true`/`false`/`on`/`off`/`1`/`0` booleans, and preserves unknown keys and sections
 //!   losslessly.
 
-use crate::{Map, graphics_presets};
+use crate::Map;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+mod document;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -31,9 +33,50 @@ pub const CANONICAL_GAME_KEYS: &[&str] = &[
     "hdr_peak_nits",
     "borderless",
     "first_person",
+    "first_person_fov",
+    "sync_interval",
 ];
 
 const LEGACY_PAD_CHORD_KEY: &str = "overlay_pad_chord";
+
+pub const SUPPORTED_RESOLUTIONS: &[&str] = &[
+    "1280x720",
+    "1664x936",
+    "1920x1080",
+    "1920x1200",
+    "2560x1080",
+    "2560x1440",
+    "2560x1600",
+    "3440x1440",
+    "3840x1600",
+    "3840x2160",
+    "5120x1440",
+    "5120x2160",
+];
+
+pub fn normalize_upscaler_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ultra-quality" | "ultra_quality" | "ultra quality" => "ultra-quality".into(),
+        "ultra-perf" | "ultra_perf" | "ultra performance" | "ultra-performance" => {
+            "ultra-perf".into()
+        }
+        "perf" | "performance" => "perf".into(),
+        "balanced" => "balanced".into(),
+        "quality" => "quality".into(),
+        "native" | "dlaa" => "native".into(),
+        other => other.into(),
+    }
+}
+
+pub const RR_RT_BLEND_RETIRED: &str = "off";
+
+pub fn normalize_ui_half(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "half" | "on" | "1" => "default".into(),
+        "0" => "off".into(),
+        other => other.into(),
+    }
+}
 
 pub const ADDON_ULTIMATE_EDITION: &str = "9PN4LLBR8RCH";
 pub const ADDON_VICE_CITY_PACK: &str = "9PLVSSH8849X";
@@ -92,6 +135,8 @@ pub struct DisplayConfig {
     pub frame_rate: u32,
     pub vsync: bool,
     pub no_tearing: bool,
+    #[serde(default)]
+    pub sync_interval: u32,
     pub hdr: bool,
     pub hdr_auto: bool,
     pub hdr_tonemap: String,
@@ -117,11 +162,12 @@ impl Default for DisplayConfig {
             frame_rate: 0,
             vsync: false,
             no_tearing: false,
+            sync_interval: 0,
             hdr: false,
             hdr_auto: true,
-            hdr_tonemap: "renodrt".into(),
-            hdr_peak_nits: 1000,
-            hdr_paper_white: 200,
+            hdr_tonemap: "vanilla".into(),
+            hdr_peak_nits: 0,
+            hdr_paper_white: 203,
             hdr_brightness: default_hdr_brightness(),
             hdr_brightness_default_explicit: false,
             background_fps: 30,
@@ -151,7 +197,7 @@ impl DisplayConfig {
 }
 
 fn default_sharpen_mode() -> String {
-    "nis".into()
+    "cas".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,6 +236,10 @@ pub struct GraphicsConfig {
     pub rr_rt_blend: String,
     pub aniso_16: bool,
     pub weather_fix: bool,
+    #[serde(default = "default_true")]
+    pub rain_fix: bool,
+    #[serde(default = "default_true")]
+    pub water_disturber_order: bool,
     pub ui_half: String,
     pub low_memory: String,
     pub prewarm_tier: String,
@@ -203,8 +253,8 @@ pub struct GraphicsConfig {
 impl Default for GraphicsConfig {
     fn default() -> Self {
         Self {
-            upscaler: "dlss-rr".into(),
-            upscaler_mode: "balanced".into(),
+            upscaler: "dlss".into(),
+            upscaler_mode: "quality".into(),
             rr_mode: "default".into(),
             dlss_preset: "default".into(),
             sharpen_mode: default_sharpen_mode(),
@@ -232,9 +282,11 @@ impl Default for GraphicsConfig {
             movies: "intro".into(),
             tree_tessellation_enabled: false,
             hair_tile_shadows: true,
-            rr_rt_blend: "off".into(),
+            rr_rt_blend: RR_RT_BLEND_RETIRED.into(),
             aniso_16: true,
             weather_fix: true,
+            rain_fix: true,
+            water_disturber_order: true,
             ui_half: "default".into(),
             low_memory: "auto".into(),
             prewarm_tier: "full".into(),
@@ -247,6 +299,27 @@ impl Default for GraphicsConfig {
     }
 }
 
+/// Format revision written under `[controls] bindings_rev` matching engine `mouse.rs`
+/// (`LMB_CONTROLS_BINDINGS_REV = 2`) so launcher-saved `lmb.toml` files preserve explicit
+/// `[controls.bindings]` overrides out-of-the-box without requiring an F10 save first.
+pub const CONTROLS_BINDINGS_REV: u32 = 2;
+
+/// Horizontal first-person FOV degrees at 16:9 that `[controls] first_person_fov` accepts.
+pub const FIRST_PERSON_FOV_DEGREES: std::ops::RangeInclusive<u32> = 60..=120;
+
+/// Keeps `degrees` when it is in [`FIRST_PERSON_FOV_DEGREES`], otherwise `0` (the game's own FOV).
+pub fn first_person_fov_or_default(degrees: u32) -> u32 {
+    if FIRST_PERSON_FOV_DEGREES.contains(&degrees) {
+        degrees
+    } else {
+        0
+    }
+}
+
+fn default_bindings_rev() -> u32 {
+    CONTROLS_BINDINGS_REV
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlsConfig {
     pub kbm_enabled: bool,
@@ -254,11 +327,15 @@ pub struct ControlsConfig {
     pub mixed_input: bool,
     pub prompts: String,
     pub preset: String,
+    #[serde(default = "default_bindings_rev")]
+    pub bindings_rev: u32,
     pub sensitivity: f32,
     pub invert_y: bool,
     pub native_aim: bool,
     pub menu_mouse: bool,
     pub first_person: bool,
+    #[serde(default)]
+    pub first_person_fov: u32,
     pub pad_first_person: String,
     pub ds_haptics: bool,
     pub ds_haptics_gain: i32,
@@ -281,11 +358,13 @@ impl Default for ControlsConfig {
             mixed_input: true,
             prompts: "auto".into(),
             preset: "default".into(),
+            bindings_rev: CONTROLS_BINDINGS_REV,
             sensitivity: 1.0,
             invert_y: false,
             native_aim: true,
             menu_mouse: true,
             first_person: false,
+            first_person_fov: 0,
             pad_first_person: "off".into(),
             ds_haptics: true,
             ds_haptics_gain: 0,
@@ -305,11 +384,16 @@ impl Default for ControlsConfig {
 impl ControlsConfig {
     pub fn set_pad_first_person(&mut self, raw: &str) -> bool {
         let choice = raw.trim().to_ascii_lowercase();
-        if matches!(choice.as_str(), "off" | "stick_clicks" | "steam_grip") {
-            self.pad_first_person = choice;
-            true
-        } else {
-            false
+        match choice.as_str() {
+            "default" => {
+                self.pad_first_person = "off".into();
+                true
+            }
+            "square_dpad_down" | "off" | "stick_clicks" | "steam_grip" => {
+                self.pad_first_person = choice;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -321,11 +405,26 @@ pub struct AddonsConfig {
     pub extra_ids: Vec<String>,
 }
 
+fn default_perf_overlay_style() -> String {
+    "modern".into()
+}
+
+pub fn normalize_perf_overlay_style(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "classic" | "legacy" | "v0.6.3" | "0.6.3" => "classic".into(),
+        _ => "modern".into(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiConfig {
     pub overlay_style: String,
     pub perf_overlay: String,
+    #[serde(default = "default_perf_overlay_style")]
+    pub perf_overlay_style: String,
     pub hud_specs: bool,
+    #[serde(default = "default_true")]
+    pub shader_toast: bool,
     pub pad_chord: bool,
     pub panel_corner: String,
     pub panel_opacity: u32,
@@ -342,8 +441,10 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             overlay_style: "quick".into(),
-            perf_overlay: "off".into(),
+            perf_overlay: "mini".into(),
+            perf_overlay_style: default_perf_overlay_style(),
             hud_specs: false,
+            shader_toast: true,
             pad_chord: true,
             panel_corner: "top-right".into(),
             panel_opacity: 75,
@@ -357,6 +458,136 @@ impl Default for UiConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModsSection {
+    #[serde(default)]
+    pub clean_launch: bool,
+    #[serde(default = "default_true")]
+    pub vise_auto_disable_mnk: bool,
+    #[serde(default = "default_true")]
+    pub auto_backup_saves: bool,
+    #[serde(default)]
+    pub vise_release_url: String,
+    #[serde(default)]
+    pub last_vise_check_epoch: u64,
+}
+
+impl Default for ModsSection {
+    fn default() -> Self {
+        Self {
+            clean_launch: false,
+            vise_auto_disable_mnk: true,
+            auto_backup_saves: true,
+            vise_release_url: String::new(),
+            last_vise_check_epoch: 0,
+        }
+    }
+}
+
+fn default_ach_toasts() -> String {
+    "auto".into()
+}
+
+fn default_ach_volume() -> u8 {
+    50
+}
+
+fn default_ach_position() -> String {
+    "top_center".into()
+}
+
+pub fn normalize_achievements_toasts(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "always" | "yes" | "force" | "true" | "1" => "on".into(),
+        "off" | "never" | "no" | "false" | "0" => "off".into(),
+        _ => "auto".into(),
+    }
+}
+
+pub fn normalize_achievements_position(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "top_center" | "bottom_center" | "top_right" | "bottom_right" => norm,
+        _ => "top_center".into(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AchievementsSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ach_toasts")]
+    pub toasts: String,
+    #[serde(default = "default_true")]
+    pub sound: bool,
+    #[serde(default = "default_ach_volume")]
+    pub volume: u8,
+    #[serde(default = "default_ach_position")]
+    pub position: String,
+    #[serde(default = "default_true")]
+    pub hide_secrets: bool,
+    #[serde(default)]
+    pub progress_toasts: bool,
+}
+
+impl Default for AchievementsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            toasts: "auto".into(),
+            sound: true,
+            volume: 50,
+            position: "top_center".into(),
+            hide_secrets: true,
+            progress_toasts: false,
+        }
+    }
+}
+
+fn default_update_channel() -> String {
+    "auto".into()
+}
+
+pub fn normalize_update_channel(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => "stable".into(),
+        "experimental" | "preview" | "beta" | "prerelease" | "pre" => "experimental".into(),
+        _ => "auto".into(),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    /// Opt-in developer/tester bypass for strict binary SHA-256 verification
+    /// when dropping a custom-built `bin/larp.exe` (default `false` for security).
+    #[serde(default)]
+    pub allow_custom_binary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesSection {
+    #[serde(default = "default_true")]
+    pub check_on_startup: bool,
+    #[serde(default = "default_update_channel")]
+    pub channel: String,
+    #[serde(default)]
+    pub skipped_version: String,
+}
+
+impl Default for UpdatesSection {
+    fn default() -> Self {
+        Self {
+            check_on_startup: true,
+            channel: "auto".into(),
+            skipped_version: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LmbConfig {
     pub meta: MetaConfig,
@@ -365,19 +596,36 @@ pub struct LmbConfig {
     pub controls: ControlsConfig,
     pub addons: AddonsConfig,
     pub ui: UiConfig,
+    #[serde(default)]
+    pub launcher: LauncherConfig,
+    #[serde(default)]
+    pub updates: UpdatesSection,
+    #[serde(default)]
+    pub mods: ModsSection,
+    #[serde(default)]
+    pub achievements: AchievementsSection,
     pub overrides: Map<String>,
     /// Unknown keys inside known sections, preserved losslessly across round-trips.
     pub extra_keys: Map<Map<TomlValue>>,
     /// Unknown sections, preserved losslessly across round-trips.
     pub extra_sections: Map<Map<TomlValue>>,
+    #[serde(skip)]
+    document: Option<larp_settings_core::toml::LmbDoc>,
 }
 
 impl LmbConfig {
     pub fn parse(input: &str) -> Result<Self> {
         let mut cfg = Self::default();
+        // Start at 0 so pre-v0.7.1 files without `[controls] bindings_rev` are detected and
+        // scrubbed before rev=2 is stamped on save (matching engine mouse.rs:1972-1989).
+        cfg.controls.bindings_rev = 0;
         let text = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut section = String::new();
         let mut pad_chord_written = false;
+        let mut ui_check_updates_written = false;
+        let mut updates_check_written = false;
+        let mut display_sync_interval_written = false;
+        let mut legacy_game_sync_interval: Option<u32> = None;
 
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -405,29 +653,60 @@ impl LmbConfig {
             ensure!(!key.is_empty(), "lmb.toml:{line_no}: empty key");
             let val = parse_value(raw_val.trim(), line_no)?;
             pad_chord_written |= section == "ui" && key.eq_ignore_ascii_case("pad_chord");
+            ui_check_updates_written |=
+                section == "ui" && key.eq_ignore_ascii_case("check_updates");
+            updates_check_written |= section == "updates"
+                && (key.eq_ignore_ascii_case("check_on_startup")
+                    || key.eq_ignore_ascii_case("check_updates"));
+            if section == "display" && key.eq_ignore_ascii_case("sync_interval") {
+                display_sync_interval_written = true;
+            } else if section == "graphics.game" && key.eq_ignore_ascii_case("sync_interval") {
+                if let Some(n) = as_u32(&val) {
+                    legacy_game_sync_interval = Some(n.min(4));
+                }
+            }
             cfg.apply_parsed_entry(&section, &key, val);
         }
 
+        if ui_check_updates_written && !updates_check_written {
+            cfg.updates.check_on_startup = cfg.ui.check_updates;
+        } else if updates_check_written && !ui_check_updates_written {
+            cfg.ui.check_updates = cfg.updates.check_on_startup;
+        }
+        if !display_sync_interval_written {
+            if let Some(n) = legacy_game_sync_interval {
+                cfg.display.sync_interval = n;
+            }
+        }
         cfg.adopt_legacy_pad_chord(pad_chord_written);
         cfg.dedup_canonical_game_keys();
+        cfg.migrate_legacy_controls_bindings();
         Ok(cfg)
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::with_capacity(4096);
+        let mut out = ConfigOutput::Legacy(String::with_capacity(4096));
+        self.write_fields(&mut out);
+        let ConfigOutput::Legacy(text) = out else {
+            unreachable!()
+        };
+        text
+    }
+
+    fn write_fields(&self, out: &mut ConfigOutput) {
         let mut copy = self.clone();
         copy.dedup_canonical_game_keys();
 
         // [meta]
-        out.push_str("[meta]\n");
-        write_u32(&mut out, "schema_version", copy.meta.schema_version);
-        write_str(&mut out, "profile", &copy.meta.profile);
-        write_str(&mut out, "console", &copy.meta.console);
-        write_str(&mut out, "game_dir", &copy.meta.game_dir);
-        write_bool(&mut out, "setup_done", copy.meta.setup_done);
-        write_str(&mut out, "cache_dir", &copy.meta.cache_dir);
+        out.section("meta");
+        write_u32(out, "schema_version", copy.meta.schema_version);
+        write_str(out, "profile", &copy.meta.profile);
+        write_str(out, "console", &copy.meta.console);
+        write_str(out, "game_dir", &copy.meta.game_dir);
+        write_bool(out, "setup_done", copy.meta.setup_done);
+        write_str(out, "cache_dir", &copy.meta.cache_dir);
         write_str(
-            &mut out,
+            out,
             "shader_replace_version",
             &copy.meta.shader_replace_version,
         );
@@ -439,185 +718,241 @@ impl LmbConfig {
             ("old_cache_dir", &copy.meta.old_cache_dir),
         ] {
             if !value.is_empty() {
-                write_str(&mut out, key, value);
+                write_str(out, key, value);
             }
         }
-        write_extras(&mut out, copy.extra_keys.get("meta"));
+        write_extras(out, copy.extra_keys.get("meta"));
 
         // [display]
-        out.push_str("\n[display]\n");
-        write_str(&mut out, "monitor", &copy.display.monitor);
-        write_str(&mut out, "resolution", &copy.display.resolution);
-        write_str(&mut out, "window_mode", &copy.display.window_mode);
-        write_str(&mut out, "frame_pacing", &copy.display.frame_pacing);
-        write_bool(
-            &mut out,
-            "vsync_before_auto",
-            copy.display.vsync_before_auto,
-        );
-        write_u32(&mut out, "frame_rate", copy.display.frame_rate);
-        write_bool(&mut out, "vsync", copy.display.vsync);
-        write_bool(&mut out, "no_tearing", copy.display.no_tearing);
-        write_bool(&mut out, "hdr", copy.display.hdr);
-        write_bool(&mut out, "hdr_auto", copy.display.hdr_auto);
-        write_str(&mut out, "hdr_tonemap", &copy.display.hdr_tonemap);
-        write_u32(&mut out, "hdr_peak_nits", copy.display.hdr_peak_nits);
-        write_u32(&mut out, "hdr_paper_white", copy.display.hdr_paper_white);
-        if let Some(value) = copy.display.hdr_brightness_override() {
-            out.push_str(&format!("hdr_brightness = {value:?}\n"));
+        out.section("display");
+        write_str(out, "monitor", &copy.display.monitor);
+        write_str(out, "resolution", &copy.display.resolution);
+        write_str(out, "window_mode", &copy.display.window_mode);
+        write_str(out, "frame_pacing", &copy.display.frame_pacing);
+        write_bool(out, "vsync_before_auto", copy.display.vsync_before_auto);
+        write_u32(out, "frame_rate", copy.display.frame_rate);
+        write_bool(out, "vsync", copy.display.vsync);
+        write_bool(out, "no_tearing", copy.display.no_tearing);
+        if copy.display.sync_interval > 0 {
+            write_u32(out, "sync_interval", copy.display.sync_interval.min(4));
         }
-        write_u32(&mut out, "background_fps", copy.display.background_fps);
-        write_bool(&mut out, "stretch", copy.display.stretch);
-        write_extras(&mut out, copy.extra_keys.get("display"));
+        write_bool(out, "hdr", copy.display.hdr);
+        write_bool(out, "hdr_auto", copy.display.hdr_auto);
+        write_str(out, "hdr_tonemap", &copy.display.hdr_tonemap);
+        write_u32(out, "hdr_peak_nits", copy.display.hdr_peak_nits);
+        write_u32(out, "hdr_paper_white", copy.display.hdr_paper_white);
+        if let Some(value) = copy.display.hdr_brightness_override() {
+            out.value("hdr_brightness", TomlValue::Float(f64::from(value)), false);
+        }
+        write_u32(out, "background_fps", copy.display.background_fps);
+        write_bool(out, "stretch", copy.display.stretch);
+        write_extras(out, copy.extra_keys.get("display"));
 
         // [graphics]
-        out.push_str("\n[graphics]\n");
-        write_str(&mut out, "upscaler", &copy.graphics.upscaler);
-        write_str(&mut out, "upscaler_mode", &copy.graphics.upscaler_mode);
-        write_str(&mut out, "rr_mode", &copy.graphics.rr_mode);
-        write_str(&mut out, "dlss_preset", &copy.graphics.dlss_preset);
-        write_str(&mut out, "sharpen_mode", &copy.graphics.sharpen_mode);
-        write_str(&mut out, "frame_generator", &copy.graphics.frame_generator);
-        write_str(
-            &mut out,
-            "frame_generation",
-            &copy.graphics.frame_generation,
-        );
-        write_str(&mut out, "streamline", &copy.graphics.streamline);
-        write_str(&mut out, "mfg_unlocker", &copy.graphics.mfg_unlocker);
-        write_str(&mut out, "xess_fg", &copy.graphics.xess_fg);
-        write_str(&mut out, "reflex", &copy.graphics.reflex);
-        write_str(&mut out, "frame_warp", &copy.graphics.frame_warp);
+        out.section("graphics");
+        write_str(out, "upscaler", &copy.graphics.upscaler);
+        write_str(out, "upscaler_mode", &copy.graphics.upscaler_mode);
+        write_str(out, "rr_mode", &copy.graphics.rr_mode);
+        write_str(out, "dlss_preset", &copy.graphics.dlss_preset);
+        write_str(out, "sharpen_mode", &copy.graphics.sharpen_mode);
+        write_str(out, "frame_generator", &copy.graphics.frame_generator);
+        write_str(out, "frame_generation", &copy.graphics.frame_generation);
+        write_str(out, "streamline", &copy.graphics.streamline);
+        write_str(out, "mfg_unlocker", &copy.graphics.mfg_unlocker);
+        write_str(out, "xess_fg", &copy.graphics.xess_fg);
+        write_str(out, "reflex", &copy.graphics.reflex);
+        write_str(out, "frame_warp", &copy.graphics.frame_warp);
+        write_bool(out, "frame_warp_with_fg", copy.graphics.frame_warp_with_fg);
+        write_bool(out, "dlss_nr", copy.graphics.dlss_nr);
+        write_str(out, "dlss_nr_build", &copy.graphics.dlss_nr_build);
+        write_u32(out, "dlss_nr_intensity", copy.graphics.dlss_nr_intensity);
+        write_u32(out, "dlss_nr_structure", copy.graphics.dlss_nr_structure);
+        write_u32(out, "dlss_nr_tone", copy.graphics.dlss_nr_tone);
+        write_u32(out, "dlss_nr_skin", copy.graphics.dlss_nr_skin);
+        write_str(out, "dlss_nr_scale", &copy.graphics.dlss_nr_scale);
+        write_str(out, "rt_ultra", &copy.graphics.rt_ultra);
+        write_bool(out, "rt_gi_ultra", copy.graphics.rt_gi_ultra);
+        write_bool(out, "depth_of_field", copy.graphics.depth_of_field);
+        write_bool(out, "vignette", copy.graphics.vignette);
+        write_bool(out, "heatwave", copy.graphics.heatwave);
+        write_str(out, "view_distance", &copy.graphics.view_distance);
+        write_str(out, "movies", &copy.graphics.movies);
         write_bool(
-            &mut out,
-            "frame_warp_with_fg",
-            copy.graphics.frame_warp_with_fg,
-        );
-        write_bool(&mut out, "dlss_nr", copy.graphics.dlss_nr);
-        write_str(&mut out, "dlss_nr_build", &copy.graphics.dlss_nr_build);
-        write_u32(
-            &mut out,
-            "dlss_nr_intensity",
-            copy.graphics.dlss_nr_intensity,
-        );
-        write_u32(
-            &mut out,
-            "dlss_nr_structure",
-            copy.graphics.dlss_nr_structure,
-        );
-        write_u32(&mut out, "dlss_nr_tone", copy.graphics.dlss_nr_tone);
-        write_u32(&mut out, "dlss_nr_skin", copy.graphics.dlss_nr_skin);
-        write_str(&mut out, "dlss_nr_scale", &copy.graphics.dlss_nr_scale);
-        write_str(&mut out, "rt_ultra", &copy.graphics.rt_ultra);
-        write_bool(&mut out, "rt_gi_ultra", copy.graphics.rt_gi_ultra);
-        write_bool(&mut out, "depth_of_field", copy.graphics.depth_of_field);
-        write_bool(&mut out, "vignette", copy.graphics.vignette);
-        write_bool(&mut out, "heatwave", copy.graphics.heatwave);
-        write_str(&mut out, "view_distance", &copy.graphics.view_distance);
-        write_str(&mut out, "movies", &copy.graphics.movies);
-        write_bool(
-            &mut out,
+            out,
             "tree_tessellation_enabled",
             copy.graphics.tree_tessellation_enabled,
         );
-        write_bool(
-            &mut out,
-            "hair_tile_shadows",
-            copy.graphics.hair_tile_shadows,
-        );
-        write_str(&mut out, "rr_rt_blend", &copy.graphics.rr_rt_blend);
-        write_bool(&mut out, "aniso_16", copy.graphics.aniso_16);
-        write_bool(&mut out, "weather_fix", copy.graphics.weather_fix);
-        write_str(&mut out, "ui_half", &copy.graphics.ui_half);
-        write_str(&mut out, "low_memory", &copy.graphics.low_memory);
-        write_str(&mut out, "prewarm_tier", &copy.graphics.prewarm_tier);
-        write_str(&mut out, "vram_limit", &copy.graphics.vram_limit);
-        write_str(&mut out, "shader_replace", &copy.graphics.shader_replace);
-        write_u32(&mut out, "stream_budget", copy.graphics.stream_budget);
-        write_u32(&mut out, "card_budget", copy.graphics.card_budget);
-        write_extras(&mut out, copy.extra_keys.get("graphics"));
+        write_bool(out, "hair_tile_shadows", copy.graphics.hair_tile_shadows);
+        write_str(out, "rr_rt_blend", &copy.graphics.rr_rt_blend);
+        write_bool(out, "aniso_16", copy.graphics.aniso_16);
+        write_bool(out, "weather_fix", copy.graphics.weather_fix);
+        write_bool(out, "rain_fix", copy.graphics.rain_fix);
+        if !copy.graphics.water_disturber_order {
+            write_bool(
+                out,
+                "water_disturber_order",
+                copy.graphics.water_disturber_order,
+            );
+        }
+        write_str(out, "ui_half", &copy.graphics.ui_half);
+        write_str(out, "low_memory", &copy.graphics.low_memory);
+        write_str(out, "prewarm_tier", &copy.graphics.prewarm_tier);
+        write_str(out, "vram_limit", &copy.graphics.vram_limit);
+        write_str(out, "shader_replace", &copy.graphics.shader_replace);
+        write_u32(out, "stream_budget", copy.graphics.stream_budget);
+        write_u32(out, "card_budget", copy.graphics.card_budget);
+        write_extras(out, copy.extra_keys.get("graphics"));
 
         // [graphics.game]
-        out.push_str("\n[graphics.game]\n");
+        out.section("graphics.game");
         for (k, v) in &copy.graphics.game {
-            write_str(&mut out, k, v);
+            write_str(out, k, v);
         }
 
         // [controls]
-        out.push_str("\n[controls]\n");
-        write_bool(&mut out, "kbm_enabled", copy.controls.kbm_enabled);
-        write_bool(&mut out, "keyboard_driving", copy.controls.keyboard_driving);
-        write_bool(&mut out, "mixed_input", copy.controls.mixed_input);
-        write_str(&mut out, "prompts", &copy.controls.prompts);
-        write_str(&mut out, "preset", &copy.controls.preset);
-        write_f32(&mut out, "sensitivity", copy.controls.sensitivity);
-        write_bool(&mut out, "invert_y", copy.controls.invert_y);
-        write_bool(&mut out, "native_aim", copy.controls.native_aim);
-        write_bool(&mut out, "menu_mouse", copy.controls.menu_mouse);
-        write_bool(&mut out, "first_person", copy.controls.first_person);
-        write_str(
-            &mut out,
-            "pad_first_person",
-            &copy.controls.pad_first_person,
-        );
-        write_bool(&mut out, "ds_haptics", copy.controls.ds_haptics);
-        write_i32(&mut out, "ds_haptics_gain", copy.controls.ds_haptics_gain);
-        write_bool(&mut out, "ds_triggers", copy.controls.ds_triggers);
+        out.section("controls");
+        write_bool(out, "kbm_enabled", copy.controls.kbm_enabled);
+        write_bool(out, "keyboard_driving", copy.controls.keyboard_driving);
+        write_bool(out, "mixed_input", copy.controls.mixed_input);
+        write_str(out, "prompts", &copy.controls.prompts);
+        write_str(out, "preset", &copy.controls.preset);
         write_u32(
-            &mut out,
+            out,
+            "bindings_rev",
+            copy.controls.bindings_rev.max(CONTROLS_BINDINGS_REV),
+        );
+        write_f32(out, "sensitivity", copy.controls.sensitivity);
+        write_bool(out, "invert_y", copy.controls.invert_y);
+        write_bool(out, "native_aim", copy.controls.native_aim);
+        write_bool(out, "menu_mouse", copy.controls.menu_mouse);
+        write_bool(out, "first_person", copy.controls.first_person);
+        write_u32(out, "first_person_fov", copy.controls.first_person_fov);
+        write_str(out, "pad_first_person", &copy.controls.pad_first_person);
+        write_bool(out, "ds_haptics", copy.controls.ds_haptics);
+        write_i32(out, "ds_haptics_gain", copy.controls.ds_haptics_gain);
+        write_bool(out, "ds_triggers", copy.controls.ds_triggers);
+        write_u32(
+            out,
             "ds_trigger_strength",
             copy.controls.ds_trigger_strength,
         );
-        write_bool(
-            &mut out,
-            "ds_trigger_rumble",
-            copy.controls.ds_trigger_rumble,
-        );
-        write_bool(&mut out, "ds_speaker", copy.controls.ds_speaker);
-        write_i32(&mut out, "ds_speaker_gain", copy.controls.ds_speaker_gain);
-        write_bool(&mut out, "ds_police_radio", copy.controls.ds_police_radio);
-        write_bool(&mut out, "ds_lightbar", copy.controls.ds_lightbar);
-        write_bool(&mut out, "ds_touchpad_map", copy.controls.ds_touchpad_map);
-        write_extras(&mut out, copy.extra_keys.get("controls"));
+        write_bool(out, "ds_trigger_rumble", copy.controls.ds_trigger_rumble);
+        write_bool(out, "ds_speaker", copy.controls.ds_speaker);
+        write_i32(out, "ds_speaker_gain", copy.controls.ds_speaker_gain);
+        write_bool(out, "ds_police_radio", copy.controls.ds_police_radio);
+        write_bool(out, "ds_lightbar", copy.controls.ds_lightbar);
+        write_bool(out, "ds_touchpad_map", copy.controls.ds_touchpad_map);
+        write_extras(out, copy.extra_keys.get("controls"));
 
         // [controls.bindings]
-        out.push_str("\n[controls.bindings]\n");
+        out.section("controls.bindings");
         for (k, v) in &copy.controls.bindings {
-            write_str(&mut out, k, v);
+            write_str(out, k, v);
         }
 
         // [addons]
-        out.push_str("\n[addons]\n");
-        write_bool(&mut out, "ultimate_edition", copy.addons.ultimate_edition);
-        write_bool(&mut out, "vice_city_pack", copy.addons.vice_city_pack);
-        write_array(&mut out, "extra_ids", &copy.addons.extra_ids);
-        write_extras(&mut out, copy.extra_keys.get("addons"));
+        out.section("addons");
+        write_bool(out, "ultimate_edition", copy.addons.ultimate_edition);
+        write_bool(out, "vice_city_pack", copy.addons.vice_city_pack);
+        write_array(out, "extra_ids", &copy.addons.extra_ids);
+        write_extras(out, copy.extra_keys.get("addons"));
 
         // [ui]
-        out.push_str("\n[ui]\n");
-        write_str(&mut out, "overlay_style", &copy.ui.overlay_style);
-        write_str(&mut out, "perf_overlay", &copy.ui.perf_overlay);
-        write_bool(&mut out, "hud_specs", copy.ui.hud_specs);
-        write_bool(&mut out, "pad_chord", copy.ui.pad_chord);
-        write_str(&mut out, "panel_corner", &copy.ui.panel_corner);
-        write_u32(&mut out, "panel_opacity", copy.ui.panel_opacity);
-        write_u32(&mut out, "panel_scale", copy.ui.panel_scale);
-        write_str(&mut out, "panel_color", &copy.ui.panel_color);
-        write_bool(&mut out, "advisor", copy.ui.advisor);
-        write_bool(&mut out, "reduce_motion", copy.ui.reduce_motion);
-        write_bool(&mut out, "check_updates", copy.ui.check_updates);
-        write_bool(&mut out, "prereleases", copy.ui.prereleases);
-        write_extras(&mut out, copy.extra_keys.get("ui"));
+        out.section("ui");
+        write_str(out, "overlay_style", &copy.ui.overlay_style);
+        write_str(out, "perf_overlay", &copy.ui.perf_overlay);
+        write_str(
+            out,
+            "perf_overlay_style",
+            &normalize_perf_overlay_style(&copy.ui.perf_overlay_style),
+        );
+        write_bool(out, "hud_specs", copy.ui.hud_specs);
+        write_bool(out, "shader_toast", copy.ui.shader_toast);
+        write_bool(out, "pad_chord", copy.ui.pad_chord);
+        write_str(out, "panel_corner", &copy.ui.panel_corner);
+        write_u32(out, "panel_opacity", copy.ui.panel_opacity);
+        write_u32(out, "panel_scale", copy.ui.panel_scale);
+        write_str(out, "panel_color", &copy.ui.panel_color);
+        write_bool(out, "advisor", copy.ui.advisor);
+        write_bool(out, "reduce_motion", copy.ui.reduce_motion);
+        write_bool(out, "check_updates", copy.ui.check_updates);
+        write_bool(out, "prereleases", copy.ui.prereleases);
+        write_extras(out, copy.extra_keys.get("ui"));
+
+        // [launcher] (omitted when all defaults and no unknown keys)
+        if copy.launcher != LauncherConfig::default() || copy.extra_keys.contains_key("launcher") {
+            out.section("launcher");
+            write_bool(
+                out,
+                "allow_custom_binary",
+                copy.launcher.allow_custom_binary,
+            );
+            write_extras(out, copy.extra_keys.get("launcher"));
+        }
+
+        // [updates] (omitted when all defaults and no unknown keys)
+        copy.updates.channel = normalize_update_channel(&copy.updates.channel);
+        copy.updates.skipped_version = copy.updates.skipped_version.trim().to_string();
+        if copy.updates != UpdatesSection::default() || copy.extra_keys.contains_key("updates") {
+            out.section("updates");
+            write_bool(out, "check_on_startup", copy.updates.check_on_startup);
+            write_str(out, "channel", &copy.updates.channel);
+            if !copy.updates.skipped_version.is_empty() {
+                write_str(out, "skipped_version", &copy.updates.skipped_version);
+            }
+            write_extras(out, copy.extra_keys.get("updates"));
+        }
+
+        // [mods] (omitted when all defaults and no unknown keys)
+        if copy.mods != ModsSection::default() || copy.extra_keys.contains_key("mods") {
+            out.section("mods");
+            write_bool(out, "clean_launch", copy.mods.clean_launch);
+            write_bool(
+                out,
+                "vise_auto_disable_mnk",
+                copy.mods.vise_auto_disable_mnk,
+            );
+            write_bool(out, "auto_backup_saves", copy.mods.auto_backup_saves);
+            if !copy.mods.vise_release_url.is_empty() {
+                write_str(out, "vise_release_url", &copy.mods.vise_release_url);
+            }
+            if copy.mods.last_vise_check_epoch != 0 {
+                write_u64(
+                    out,
+                    "last_vise_check_epoch",
+                    copy.mods.last_vise_check_epoch,
+                );
+            }
+            write_extras(out, copy.extra_keys.get("mods"));
+        }
+
+        // [achievements] (omitted when all defaults and no unknown keys)
+        copy.achievements.toasts = normalize_achievements_toasts(&copy.achievements.toasts);
+        copy.achievements.position = normalize_achievements_position(&copy.achievements.position);
+        copy.achievements.volume = copy.achievements.volume.min(100);
+        if copy.achievements != AchievementsSection::default()
+            || copy.extra_keys.contains_key("achievements")
+        {
+            out.section("achievements");
+            write_bool(out, "enabled", copy.achievements.enabled);
+            write_str(out, "toasts", &copy.achievements.toasts);
+            write_bool(out, "sound", copy.achievements.sound);
+            write_u32(out, "volume", u32::from(copy.achievements.volume));
+            write_str(out, "position", &copy.achievements.position);
+            write_bool(out, "hide_secrets", copy.achievements.hide_secrets);
+            write_bool(out, "progress_toasts", copy.achievements.progress_toasts);
+            write_extras(out, copy.extra_keys.get("achievements"));
+        }
 
         // [overrides]
-        out.push_str("\n[overrides]\n");
+        out.section("overrides");
         for (k, v) in &copy.overrides {
-            write_str(&mut out, k, v);
+            write_str(out, k, v);
         }
         const HELPFUL_OVERRIDES: &[(&str, &str)] = &[
             (
                 "LARP_TEXTURE_BIAS",
-                "# IN CASE YOU'RE EXPERIENCING FLICKER WITH RR, UNCOMMENT THIS:\n# LARP_TEXTURE_BIAS = \"nvidia\"\n",
+                "# RR FLICKER: texture bias defaults to the NVIDIA DLSS curve (auto). Uncomment for the softer Nyquist curve:\n# LARP_TEXTURE_BIAS = \"nyquist\"\n",
             ),
             (
                 "LARP_DLSS_RR_PRESET",
@@ -641,7 +976,7 @@ impl LmbConfig {
             ),
         ];
         if !copy.overrides.contains_key("LARP_TEXTURE_BIAS") {
-            out.push_str(HELPFUL_OVERRIDES[0].1);
+            out.comment(HELPFUL_OVERRIDES[0].1);
         }
         let missing_helpful: Vec<&str> = HELPFUL_OVERRIDES[1..]
             .iter()
@@ -649,32 +984,39 @@ impl LmbConfig {
             .map(|(_, line)| *line)
             .collect();
         if !missing_helpful.is_empty() {
-            out.push_str("# Helpful optional overrides (uncomment as needed):\n");
+            out.comment("# Helpful optional overrides (uncomment as needed):\n");
             for line in missing_helpful {
-                out.push_str(line);
+                out.comment(line);
             }
         }
 
         // Unknown sections preserved losslessly
         for (sec, kvs) in &copy.extra_sections {
-            out.push('\n');
-            out.push('[');
-            out.push_str(sec);
-            out.push_str("]\n");
-            write_extras(&mut out, Some(kvs));
+            out.section(sec);
+            write_extras(out, Some(kvs));
         }
-
-        out
     }
 
     /// Canonicalize profile name from UI/CLI aliases (`"PS5 Pro"`, `"High End PC"`, `"Cinematic"`, etc.).
     pub fn canonical_profile_name(name: &str) -> Option<&'static str> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "low-end" | "low-end pc" | "low-end (6 gb)" | "low" => Some("low-end"),
+        let norm = name.trim().to_ascii_lowercase().replace('_', "-");
+        match norm.as_str() {
+            "low-end" | "low end" | "low-end pc" | "low end pc" | "low-end (6 gb)" | "low" => {
+                Some("low-end")
+            }
+            "low-spec"
+            | "low spec"
+            | "low-spec (8 gb)"
+            | "low-spec (8 gb / 16 gb ram)"
+            | "low spec (8 gb / 16 gb ram)"
+            | "8gb"
+            | "8gb-16gb" => Some("low-spec"),
             "series-s" | "series s" | "series s (xss)" | "xss" => Some("series-s"),
             "series-x" | "series x" | "series x (xsx)" | "xsx" => Some("series-x"),
             "ps5-pro" | "ps5 pro" => Some("ps5-pro"),
-            "high-end" | "high-end pc" | "high end pc" | "cinematic" | "ultra" => Some("high-end"),
+            "high-end" | "high end" | "high-end pc" | "high end pc" | "cinematic" | "ultra" => {
+                Some("high-end")
+            }
             "default" | "auto" => Some("ps5-pro"),
             "custom" => Some("custom"),
             _ => None,
@@ -685,54 +1027,56 @@ impl LmbConfig {
     /// Restore `vsync` if leaving `auto_vrr`
     /// and avoid the old `Cinematic` `sync_interval = 2` + `alpha_transmission = ultra` self-conflict.
     pub fn apply_profile(&mut self, name: &str) -> Result<()> {
-        let profile = Self::canonical_profile_name(name)
-            .ok_or_else(|| anyhow::anyhow!("Unknown profile: {name}"))?;
+        let trimmed = name.trim();
+        let builtin_name = if larp_settings_core::presets::BUILTIN_PRESETS
+            .iter()
+            .any(|preset| preset.name.eq_ignore_ascii_case(trimmed))
+        {
+            larp_settings_core::presets::BUILTIN_PRESETS
+                .iter()
+                .find(|preset| preset.name.eq_ignore_ascii_case(trimmed))
+                .unwrap()
+                .name
+                .as_str()
+        } else {
+            match Self::canonical_profile_name(trimmed)
+                .ok_or_else(|| anyhow::anyhow!("Unknown profile: {name}"))?
+            {
+                "custom" => {
+                    if self.display.frame_pacing == "auto_vrr" {
+                        self.display.vsync = self.display.vsync_before_auto;
+                        self.display.frame_pacing = "manual".into();
+                    }
+                    self.edit_document(|doc| {
+                        doc.set("meta", "profile", "custom");
+                    });
+                    return Ok(());
+                }
+                "ps5-pro" => "ps5_pro",
+                "series-x" => "series_x",
+                "series-s" => "series_s",
+                "low-spec" | "low-end" => "low_spec_8gb",
+                "high-end" => "high_end_pc",
+                _ => unreachable!(),
+            }
+        };
 
         // Always restore vsync when leaving auto_vrr via a preset switch!
         if self.display.frame_pacing == "auto_vrr" {
             self.display.vsync = self.display.vsync_before_auto;
             self.display.frame_pacing = "manual".into();
         }
-
-        self.meta.profile = profile.into();
-        if profile == "custom" {
-            return Ok(());
-        }
-
-        // Reset only preset-owned keys. Visual preferences such as motion blur
-        // share this table with the preset's quality overrides.
-        for key in graphics_presets::owned_game_keys() {
-            self.graphics.game.remove(key);
-        }
-        self.graphics.tree_tessellation_enabled = false;
-        self.graphics.stream_budget = 0;
-        self.graphics.rt_ultra = "off".into();
-        self.graphics.rt_gi_ultra = false;
-        self.graphics.rr_mode = "default".into();
-        self.graphics.rr_rt_blend = "off".into();
-        self.graphics.hair_tile_shadows = true;
-        self.graphics.aniso_16 = true;
-        self.graphics.weather_fix = true;
-        self.graphics.dlss_preset = "default".into();
-        self.graphics.vram_limit = "off".into();
-
-        let preset = graphics_presets::GRAPHICS_PRESET_TABLE
+        let preset = larp_settings_core::presets::BUILTIN_PRESETS
             .iter()
-            .find(|p| p.name == profile)
-            .ok_or_else(|| anyhow::anyhow!("No preset table for {profile}"))?;
-        self.meta.console = preset.console.into();
-        self.display.frame_rate = preset.frame_rate;
-        self.graphics.upscaler = preset.upscaler.into();
-        self.graphics.upscaler_mode = preset.upscaler_mode.into();
-        self.graphics.frame_generator = "dlss".into();
-        self.graphics.frame_generation = "off".into();
-        self.graphics.reflex = preset.reflex.into();
-        self.graphics.low_memory = "auto".into();
-        self.graphics.ui_half = preset.ui_half.into();
-        self.graphics
-            .game
-            .extend(preset.game.iter().map(|&(key, value)| (key.into(), value.into())));
-        self.dedup_canonical_game_keys();
+            .find(|preset| preset.name == builtin_name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown profile: {name}"))?;
+        self.edit_document(|doc| {
+            larp_settings_core::presets::apply_preset(doc, preset);
+            doc.set("meta", "profile", builtin_name);
+            for key in ["shadow_quality", "sync_interval", "alpha_transmission"] {
+                doc.remove("graphics.game", key);
+            }
+        });
         Ok(())
     }
 
@@ -763,27 +1107,199 @@ impl LmbConfig {
         self.graphics.game.remove("resolution");
     }
 
-    /// Apply a controls preset (`"default"`, `"vodka"`, `"classic"`).
+    /// Canonical Vodka PC bindings matching `larp-hle` `gameinput/mouse.rs` (`VODKA_PRESET`).
+    pub const VODKA_CONTROL_BINDINGS: &'static [(&'static str, &'static str)] = &[
+        ("move_up", "W"),
+        ("move_down", "S"),
+        ("move_left", "A"),
+        ("move_right", "D"),
+        ("walk", "G"),
+        ("sprint", "SPACE"),
+        ("jump", "E"),
+        ("crouch", "SHIFT"),
+        ("reload", "CTRL, BACKSPACE"),
+        ("enter_vehicle", "F"),
+        ("interact", "none"),
+        ("weapon_wheel", "TAB"),
+        ("cover", "Q"),
+        ("look_behind", "C"),
+        ("focus", "CAPSLOCK"),
+        ("confirm", "ENTER"),
+        ("cancel", "BACKSPACE"),
+        ("view", "V, M"),
+        ("menu", "ESC"),
+        ("pause", "P"),
+        ("map", "none"),
+        ("dpad_up", "UP, T"),
+        ("dpad_down", "DOWN"),
+        ("dpad_left", "LEFT"),
+        ("dpad_right", "RIGHT"),
+        ("aim_key", "Z"),
+        ("shoot_key", "X"),
+        ("handbrake", "SPACE"),
+        ("partial_trigger", "ALT"),
+        ("right_stick_mouse", "none"),
+        ("horn", "G"),
+        ("radio_wheel", "Q"),
+        ("headlights", "H"),
+        ("left_stick_drag", "MOUSE4"),
+        ("right_stick_drag", "MOUSE5"),
+        ("flight_throttle_up", "NUMADD"),
+        ("flight_throttle_down", "NUMSUBTRACT"),
+        ("flight_yaw_left", "Q, NUM7"),
+        ("flight_yaw_right", "E, NUM9"),
+        ("flight_pitch_down", "W, NUM8"),
+        ("flight_pitch_up", "S, NUM5"),
+        ("flight_roll_left", "A, NUM4"),
+        ("flight_roll_right", "D, NUM6"),
+        ("flight_fire", "SPACE, NUM0"),
+        ("flight_gear", "G"),
+    ];
+
+    /// Canonical Classic PC bindings matching `larp-hle` `gameinput/mouse.rs` (`CLASSIC_PRESET`).
+    pub const CLASSIC_CONTROL_BINDINGS: &'static [(&'static str, &'static str)] = &[
+        ("move_up", "W"),
+        ("move_down", "S"),
+        ("move_left", "A"),
+        ("move_right", "D"),
+        ("walk", "G"),
+        ("sprint", "SPACE"),
+        ("jump", "MOUSE3, B"),
+        ("crouch", "SHIFT"),
+        ("reload", "CTRL"),
+        ("enter_vehicle", "F, E"),
+        ("interact", "none"),
+        ("weapon_wheel", "TAB"),
+        ("cover", "Q"),
+        ("look_behind", "C"),
+        ("focus", "CAPSLOCK"),
+        ("confirm", "ENTER"),
+        ("cancel", "BACKSPACE"),
+        ("view", "V, M"),
+        ("menu", "ESC"),
+        ("pause", "P"),
+        ("map", "none"),
+        ("dpad_up", "UP, T"),
+        ("dpad_down", "DOWN"),
+        ("dpad_left", "LEFT"),
+        ("dpad_right", "RIGHT"),
+        ("aim_key", "Z"),
+        ("shoot_key", "X"),
+        ("handbrake", "SPACE"),
+        ("right_stick_mouse", "ALT"),
+        ("horn", "G"),
+        ("radio_wheel", "Q"),
+        ("headlights", "H"),
+        ("left_stick_drag", "MOUSE4"),
+        ("right_stick_drag", "MOUSE5"),
+        ("flight_throttle_up", "NUMADD"),
+        ("flight_throttle_down", "NUMSUBTRACT"),
+        ("flight_yaw_left", "Q, NUM7"),
+        ("flight_yaw_right", "E, NUM9"),
+        ("flight_pitch_down", "W, NUM8"),
+        ("flight_pitch_up", "S, NUM5"),
+        ("flight_roll_left", "A, NUM4"),
+        ("flight_roll_right", "D, NUM6"),
+        ("flight_fire", "SPACE, NUM0"),
+        ("flight_gear", "G"),
+    ];
+
+    /// Apply a controls preset (`"default"`, `"vodka"`, `"classic"`, or `"custom"`).
+    /// `"custom"` preserves existing `[controls.bindings]` untouched.
     pub fn apply_controls_preset(&mut self, preset: &str) {
         let p = match preset.trim().to_ascii_lowercase().as_str() {
             "vodka" => "vodka",
             "classic" => "classic",
+            "custom" => "custom",
             _ => "default",
         };
         self.controls.preset = p.into();
+        self.controls.bindings_rev = self.controls.bindings_rev.max(CONTROLS_BINDINGS_REV);
+        if p == "custom" {
+            return;
+        }
         self.controls.bindings.clear();
-        if p == "vodka" {
-            self.controls.bindings.insert("Y".into(), "F".into());
-            self.controls.bindings.insert("X".into(), "E".into());
+        let table: &[(&str, &str)] = match p {
+            "vodka" => Self::VODKA_CONTROL_BINDINGS,
+            "classic" => Self::CLASSIC_CONTROL_BINDINGS,
+            _ => &[],
+        };
+        for &(k, v) in table {
+            self.controls.bindings.insert(k.into(), v.into());
+        }
+    }
+
+    /// Override a single KBM binding in `[controls.bindings]` using canonical `mouse.rs`
+    /// key names, stripping any shadowing legacy alias (`X`/`Y`/`B`/`A`/`LS`/`HalfTrigger`)
+    /// so single-key rebinds always take effect and persist cleanly across launches.
+    pub fn set_control_binding(&mut self, action: &str, keys: &str) {
+        let canonical = action.trim().to_ascii_lowercase();
+        if canonical.is_empty() {
+            return;
+        }
+        let shadowing: &[&str] = match canonical.as_str() {
+            "sprint" => &["a"],
+            "jump" => &["x"],
+            "reload" => &["b"],
+            "enter_vehicle" => &["y"],
+            "weapon_wheel" => &["lb"],
+            "cover" => &["rb"],
+            "crouch" => &["ls", "walkrunsprint"],
+            "look_behind" => &["rs"],
+            "partial_trigger" => &["halftrigger"],
+            _ => &[],
+        };
+        if !shadowing.is_empty() {
             self.controls
                 .bindings
-                .insert("HalfTrigger".into(), "LeftAlt".into());
-            self.controls
+                .retain(|k, _| !shadowing.iter().any(|alias| k.eq_ignore_ascii_case(alias)));
+        }
+        let value = keys.trim();
+        if value.is_empty() {
+            self.controls.bindings.remove(&canonical);
+        } else {
+            self.controls.bindings.insert(canonical, value.into());
+        }
+        self.controls.preset = "custom".into();
+        self.controls.bindings_rev = self.controls.bindings_rev.max(CONTROLS_BINDINGS_REV);
+    }
+
+    /// Align pre-v0.7.1 `lmb.toml` files (missing or `< 2` `[controls] bindings_rev`) with
+    /// engine `mouse.rs` (`LMB_CONTROLS_BINDINGS_REV = 2`): discard stale `[controls.bindings]`
+    /// left behind on built-in presets (`default`/`vodka`/`classic`) and re-seed canonical tables
+    /// before stamping `bindings_rev = 2`, while preserving `preset = "custom"` bindings untouched.
+    fn migrate_legacy_controls_bindings(&mut self) {
+        if self.controls.bindings_rev < CONTROLS_BINDINGS_REV {
+            let preset = self.controls.preset.clone();
+            if matches!(preset.as_str(), "default" | "vodka" | "classic") {
+                self.apply_controls_preset(&preset);
+            } else {
+                self.controls.bindings_rev = CONTROLS_BINDINGS_REV;
+            }
+            return;
+        }
+        self.repair_legacy_preset_bindings();
+    }
+
+    /// Upgrade broken v0.7.0-hf2 stub preset bindings (`Y`/`X`/`HalfTrigger`/`WalkRunSprint`)
+    /// when `preset = "vodka"` or `"classic"` has only those legacy stub keys.
+    fn repair_legacy_preset_bindings(&mut self) {
+        if self.controls.preset == "vodka" && !self.controls.bindings.is_empty() {
+            let is_legacy_stub = self
+                .controls
                 .bindings
-                .insert("WalkRunSprint".into(), "LeftShift".into());
-        } else if p == "classic" {
-            self.controls.bindings.insert("Y".into(), "F".into());
-            self.controls.bindings.insert("X".into(), "R".into());
+                .keys()
+                .all(|k| matches!(k.as_str(), "Y" | "X" | "HalfTrigger" | "WalkRunSprint"))
+                && self.controls.bindings.contains_key("WalkRunSprint");
+            if is_legacy_stub {
+                self.apply_controls_preset("vodka");
+            }
+        } else if self.controls.preset == "classic"
+            && self.controls.bindings.len() == 2
+            && self.controls.bindings.get("Y").map(String::as_str) == Some("F")
+            && self.controls.bindings.get("X").map(String::as_str) == Some("R")
+        {
+            self.apply_controls_preset("classic");
         }
     }
 
@@ -860,6 +1376,12 @@ impl LmbConfig {
         if self.controls.preset != previous.controls.preset {
             changes.push(format!("controls -> {}", self.controls.preset));
         }
+        if self.mods.clean_launch != previous.mods.clean_launch {
+            changes.push(format!("clean_launch -> {}", self.mods.clean_launch));
+        }
+        if self.achievements != previous.achievements {
+            changes.push("achievements updated".into());
+        }
         if self.overrides != previous.overrides {
             changes.push("overrides updated".into());
         }
@@ -888,7 +1410,7 @@ impl LmbConfig {
         }
     }
 
-    fn dedup_canonical_game_keys(&mut self) {
+    pub(crate) fn dedup_canonical_game_keys(&mut self) {
         for k in CANONICAL_GAME_KEYS {
             self.graphics.game.remove(*k);
         }
@@ -903,7 +1425,19 @@ impl LmbConfig {
                         self.meta.schema_version = n;
                     }
                 }
-                "profile" => self.meta.profile = as_string(&val),
+                "profile" => {
+                    let raw = as_string(&val);
+                    let trimmed = raw.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    self.meta.profile =
+                        if matches!(lower.as_str(), "" | "auto" | "default" | "custom") {
+                            lower
+                        } else {
+                            Self::canonical_profile_name(trimmed)
+                                .map(str::to_owned)
+                                .unwrap_or(raw)
+                        };
+                }
                 "console" => self.meta.console = as_string(&val).to_ascii_lowercase(),
                 "game_dir" => self.meta.game_dir = as_string(&val),
                 "setup_done" => {
@@ -957,6 +1491,11 @@ impl LmbConfig {
                         self.display.no_tearing = b;
                     }
                 }
+                "sync_interval" => {
+                    if let Some(n) = as_u32(&val) {
+                        self.display.sync_interval = n.min(4);
+                    }
+                }
                 "hdr" => {
                     if let Some(b) = as_bool(&val) {
                         self.display.hdr = b;
@@ -1003,7 +1542,7 @@ impl LmbConfig {
             "graphics" => match lower_key.as_str() {
                 "upscaler" => self.graphics.upscaler = as_string(&val).to_ascii_lowercase(),
                 "upscaler_mode" => {
-                    self.graphics.upscaler_mode = as_string(&val).to_ascii_lowercase()
+                    self.graphics.upscaler_mode = normalize_upscaler_mode(&as_string(&val))
                 }
                 "rr_mode" => self.graphics.rr_mode = as_string(&val).to_ascii_lowercase(),
                 "dlss_preset" => self.graphics.dlss_preset = as_string(&val).to_ascii_lowercase(),
@@ -1014,7 +1553,8 @@ impl LmbConfig {
                     }
                 }
                 "frame_generator" => {
-                    self.graphics.frame_generator = as_string(&val).to_ascii_lowercase()
+                    let v = as_string(&val).to_ascii_lowercase();
+                    self.graphics.frame_generator = if v == "skodar" { "dlss".into() } else { v };
                 }
                 "frame_generation" => {
                     self.graphics.frame_generation = as_string(&val).to_ascii_lowercase()
@@ -1085,7 +1625,7 @@ impl LmbConfig {
                 }
                 "view_distance" => self.graphics.view_distance = as_string(&val),
                 "movies" => self.graphics.movies = as_string(&val).to_ascii_lowercase(),
-                "tree_tessellation_enabled" => {
+                "tree_tessellation" | "tree_tessellation_enabled" => {
                     if let Some(b) = as_bool(&val) {
                         self.graphics.tree_tessellation_enabled = b;
                     }
@@ -1095,7 +1635,7 @@ impl LmbConfig {
                         self.graphics.hair_tile_shadows = b;
                     }
                 }
-                "rr_rt_blend" => self.graphics.rr_rt_blend = as_string(&val).to_ascii_lowercase(),
+                "rr_rt_blend" => self.graphics.rr_rt_blend = RR_RT_BLEND_RETIRED.into(),
                 "aniso_16" => {
                     if let Some(b) = as_bool(&val) {
                         self.graphics.aniso_16 = b;
@@ -1106,7 +1646,17 @@ impl LmbConfig {
                         self.graphics.weather_fix = b;
                     }
                 }
-                "ui_half" => self.graphics.ui_half = as_string(&val).to_ascii_lowercase(),
+                "rain_fix" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.graphics.rain_fix = b;
+                    }
+                }
+                "water_disturber_order" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.graphics.water_disturber_order = b;
+                    }
+                }
+                "ui_half" => self.graphics.ui_half = normalize_ui_half(&as_string(&val)),
                 "low_memory" => self.graphics.low_memory = as_string(&val).to_ascii_lowercase(),
                 "prewarm_tier" => self.graphics.prewarm_tier = as_string(&val).to_ascii_lowercase(),
                 "vram_limit" => self.graphics.vram_limit = as_string(&val).to_ascii_lowercase(),
@@ -1156,7 +1706,15 @@ impl LmbConfig {
                     }
                 }
                 "prompts" => self.controls.prompts = canonical_prompts(&as_string(&val)),
-                "preset" => self.controls.preset = as_string(&val).to_ascii_lowercase(),
+                "preset" => {
+                    let p = as_string(&val).trim().to_ascii_lowercase();
+                    self.controls.preset = if p == "modern" { "default".into() } else { p };
+                }
+                "bindings_rev" => {
+                    if let Some(n) = as_u32(&val) {
+                        self.controls.bindings_rev = n;
+                    }
+                }
                 "sensitivity" => {
                     if let Some(f) = as_f32(&val) {
                         self.controls.sensitivity = f;
@@ -1181,6 +1739,10 @@ impl LmbConfig {
                     if let Some(b) = as_bool(&val) {
                         self.controls.first_person = b;
                     }
+                }
+                "first_person_fov" => {
+                    self.controls.first_person_fov =
+                        as_u32(&val).map_or(0, first_person_fov_or_default);
                 }
                 "pad_first_person" => {
                     self.controls.set_pad_first_person(&as_string(&val));
@@ -1222,7 +1784,7 @@ impl LmbConfig {
                 }
                 "ds_speaker_gain" => {
                     if let Some(n) = as_i32(&val) {
-                        self.controls.ds_speaker_gain = n;
+                        self.controls.ds_speaker_gain = n.clamp(-12, 12);
                     }
                 }
                 "ds_police_radio" => {
@@ -1275,10 +1837,28 @@ impl LmbConfig {
                         _ => s,
                     };
                 }
-                "perf_overlay" => self.ui.perf_overlay = as_string(&val).to_ascii_lowercase(),
+                "perf_overlay" => {
+                    let s = as_string(&val);
+                    self.ui.perf_overlay = match s.trim().to_ascii_lowercase().as_str() {
+                        "off" | "0" => "off".into(),
+                        "compact" | "small" | "mini" => "mini".into(),
+                        "medium" | "expanded" | "detail" | "detailed" | "full" | "1" => {
+                            "medium".into()
+                        }
+                        other => other.into(),
+                    };
+                }
+                "perf_overlay_style" => {
+                    self.ui.perf_overlay_style = normalize_perf_overlay_style(&as_string(&val));
+                }
                 "hud_specs" => {
                     if let Some(b) = as_bool(&val) {
                         self.ui.hud_specs = b;
+                    }
+                }
+                "shader_toast" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.ui.shader_toast = b;
                     }
                 }
                 "pad_chord" => {
@@ -1286,7 +1866,19 @@ impl LmbConfig {
                         self.ui.pad_chord = b;
                     }
                 }
-                "panel_corner" => self.ui.panel_corner = as_string(&val).to_ascii_lowercase(),
+                "panel_corner" => {
+                    let s = as_string(&val);
+                    self.ui.panel_corner = match s.trim().to_ascii_lowercase().as_str() {
+                        "top-left" | "top_left" | "left" => "top-left".into(),
+                        "top-center" | "top_center" | "top-middle" | "center" => {
+                            "top-center".into()
+                        }
+                        "top-right" | "top_right" | "right" => "top-right".into(),
+                        "bottom-left" | "bottom_left" => "bottom-left".into(),
+                        "bottom-right" | "bottom_right" => "bottom-right".into(),
+                        other => other.into(),
+                    };
+                }
                 "panel_opacity" => {
                     if let Some(n) = as_u32(&val) {
                         self.ui.panel_opacity = n;
@@ -1321,6 +1913,106 @@ impl LmbConfig {
                 _ => {
                     self.extra_keys
                         .entry("ui".into())
+                        .or_default()
+                        .insert(key.into(), val);
+                }
+            },
+            "launcher" => match lower_key.as_str() {
+                "allow_custom_binary" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.launcher.allow_custom_binary = b;
+                    }
+                }
+                _ => {
+                    self.extra_keys
+                        .entry("launcher".into())
+                        .or_default()
+                        .insert(key.into(), val);
+                }
+            },
+            "updates" => match lower_key.as_str() {
+                "check_on_startup" | "check_updates" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.updates.check_on_startup = b;
+                    }
+                }
+                "channel" => {
+                    self.updates.channel = normalize_update_channel(&as_string(&val));
+                }
+                "skipped_version" => {
+                    self.updates.skipped_version = as_string(&val).trim().to_string();
+                }
+                _ => {
+                    self.extra_keys
+                        .entry("updates".into())
+                        .or_default()
+                        .insert(key.into(), val);
+                }
+            },
+            "mods" => match lower_key.as_str() {
+                "clean_launch" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.mods.clean_launch = b;
+                    }
+                }
+                "vise_auto_disable_mnk" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.mods.vise_auto_disable_mnk = b;
+                    }
+                }
+                "auto_backup_saves" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.mods.auto_backup_saves = b;
+                    }
+                }
+                "vise_release_url" => self.mods.vise_release_url = as_string(&val),
+                "last_vise_check_epoch" => {
+                    if let Some(n) = as_u64(&val) {
+                        self.mods.last_vise_check_epoch = n;
+                    }
+                }
+                _ => {
+                    self.extra_keys
+                        .entry("mods".into())
+                        .or_default()
+                        .insert(key.into(), val);
+                }
+            },
+            "achievements" => match lower_key.as_str() {
+                "enabled" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.achievements.enabled = b;
+                    }
+                }
+                "toasts" => {
+                    self.achievements.toasts = normalize_achievements_toasts(&as_string(&val));
+                }
+                "sound" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.achievements.sound = b;
+                    }
+                }
+                "volume" => {
+                    if let Some(n) = as_i32(&val) {
+                        self.achievements.volume = n.clamp(0, 100) as u8;
+                    }
+                }
+                "position" => {
+                    self.achievements.position = normalize_achievements_position(&as_string(&val));
+                }
+                "hide_secrets" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.achievements.hide_secrets = b;
+                    }
+                }
+                "progress_toasts" => {
+                    if let Some(b) = as_bool(&val) {
+                        self.achievements.progress_toasts = b;
+                    }
+                }
+                _ => {
+                    self.extra_keys
+                        .entry("achievements".into())
                         .or_default()
                         .insert(key.into(), val);
                 }
@@ -1571,6 +2263,14 @@ fn as_u32(v: &TomlValue) -> Option<u32> {
     }
 }
 
+fn as_u64(v: &TomlValue) -> Option<u64> {
+    match v {
+        TomlValue::Int(i) => u64::try_from(*i).ok(),
+        TomlValue::Str(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
 fn as_i32(v: &TomlValue) -> Option<i32> {
     match v {
         TomlValue::Int(i) => i32::try_from(*i).ok(),
@@ -1648,51 +2348,106 @@ pub fn format_toml_string(s: &str) -> String {
     }
 }
 
-fn write_str(out: &mut String, k: &str, v: &str) {
-    out.push_str(&format_key(k));
-    out.push_str(" = ");
-    out.push_str(&format_toml_string(v));
-    out.push('\n');
+enum ConfigOutput {
+    Legacy(String),
+    Document {
+        doc: larp_settings_core::toml::LmbDoc,
+        section: String,
+    },
 }
 
-fn write_bool(out: &mut String, k: &str, v: bool) {
-    out.push_str(&format_key(k));
-    out.push_str(if v { " = true\n" } else { " = false\n" });
-}
-
-fn write_u32(out: &mut String, k: &str, v: u32) {
-    out.push_str(&format!("{} = {v}\n", format_key(k)));
-}
-
-fn write_i32(out: &mut String, k: &str, v: i32) {
-    out.push_str(&format!("{} = {v}\n", format_key(k)));
-}
-
-fn write_f32(out: &mut String, k: &str, v: f32) {
-    out.push_str(&format!("{} = {v:.2}\n", format_key(k)));
-}
-
-fn write_array(out: &mut String, k: &str, items: &[String]) {
-    out.push_str(&format_key(k));
-    out.push_str(" = [");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
+impl ConfigOutput {
+    fn section(&mut self, name: &str) {
+        match self {
+            Self::Legacy(text) => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[{name}]\n"));
+            }
+            Self::Document { section, .. } => name.clone_into(section),
         }
-        out.push_str(&format_toml_string(item));
     }
-    out.push_str("]\n");
+
+    fn comment(&mut self, comment: &str) {
+        if let Self::Legacy(text) = self {
+            text.push_str(comment);
+        }
+    }
+
+    fn value(&mut self, key: &str, value: TomlValue, round_float: bool) {
+        use larp_settings_core::toml::LmbValue;
+        match self {
+            Self::Document { doc, section } => {
+                let value = match value {
+                    TomlValue::Bool(value) => LmbValue::Bool(value),
+                    TomlValue::Int(value) => LmbValue::Int(value),
+                    TomlValue::Float(value) if round_float => {
+                        LmbValue::Float((value * 100.).round() / 100.)
+                    }
+                    TomlValue::Float(value) => LmbValue::Float(value),
+                    TomlValue::Str(value) => LmbValue::Str(value),
+                    TomlValue::Array(items) => {
+                        LmbValue::Array(items.into_iter().map(LmbValue::Str).collect())
+                    }
+                };
+                doc.set(section, key, value);
+            }
+            Self::Legacy(text) => {
+                let formatted = match value {
+                    TomlValue::Bool(value) => value.to_string(),
+                    TomlValue::Int(value) => value.to_string(),
+                    TomlValue::Float(value) if round_float => format!("{value:.2}"),
+                    TomlValue::Float(value) => format!("{:?}", value as f32),
+                    TomlValue::Str(value) => format_toml_string(&value),
+                    TomlValue::Array(items) => format!(
+                        "[{}]",
+                        items
+                            .iter()
+                            .map(|item| format_toml_string(item))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
+                text.push_str(&format!("{} = {formatted}\n", format_key(key)));
+            }
+        }
+    }
 }
 
-fn write_extras(out: &mut String, extras: Option<&Map<TomlValue>>) {
-    let Some(map) = extras else { return };
-    for (k, v) in map {
-        match v {
-            TomlValue::Bool(b) => write_bool(out, k, *b),
-            TomlValue::Int(i) => out.push_str(&format!("{} = {i}\n", format_key(k))),
-            TomlValue::Float(f) => out.push_str(&format!("{} = {f:.2}\n", format_key(k))),
-            TomlValue::Str(s) => write_str(out, k, s),
-            TomlValue::Array(a) => write_array(out, k, a),
+fn write_str(out: &mut ConfigOutput, k: &str, v: &str) {
+    out.value(k, TomlValue::Str(v.to_owned()), false);
+}
+
+fn write_bool(out: &mut ConfigOutput, k: &str, v: bool) {
+    out.value(k, TomlValue::Bool(v), false);
+}
+
+fn write_u32(out: &mut ConfigOutput, k: &str, v: u32) {
+    out.value(k, TomlValue::Int(i64::from(v)), false);
+}
+
+fn write_u64(out: &mut ConfigOutput, k: &str, v: u64) {
+    let value = i64::try_from(v).map_or_else(|_| TomlValue::Str(v.to_string()), TomlValue::Int);
+    out.value(k, value, false);
+}
+
+fn write_i32(out: &mut ConfigOutput, k: &str, v: i32) {
+    out.value(k, TomlValue::Int(i64::from(v)), false);
+}
+
+fn write_f32(out: &mut ConfigOutput, k: &str, v: f32) {
+    out.value(k, TomlValue::Float(f64::from(v)), true);
+}
+
+fn write_array(out: &mut ConfigOutput, k: &str, items: &[String]) {
+    out.value(k, TomlValue::Array(items.to_vec()), false);
+}
+
+fn write_extras(out: &mut ConfigOutput, extras: Option<&Map<TomlValue>>) {
+    if let Some(extras) = extras {
+        for (key, value) in extras {
+            out.value(key, value.clone(), true);
         }
     }
 }
@@ -1807,11 +2562,27 @@ my_list = [\"a\", \"b\"]\n";
     fn high_end_profile_has_no_sync_interval_or_clamped_alpha_transmission() {
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("High End PC").unwrap();
-        assert_eq!(cfg.meta.profile, "high-end");
+        assert_eq!(cfg.meta.profile, "high_end_pc");
+        // m3ll0w's Better Larp: presets leave frame generation off.
         assert_eq!(cfg.graphics.frame_generation, "off");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(!cfg.graphics.game.contains_key("alpha_transmission"));
         assert_eq!(cfg.graphics.rr_mode, "default");
+    }
+
+    #[test]
+    fn typed_defaults_follow_the_shared_registry() {
+        use larp_settings_core::registry::{SettingId, setting};
+
+        let cfg = LmbConfig::default();
+        assert_eq!(cfg.graphics.upscaler, setting(SettingId::Upscaler).default);
+        assert_eq!(
+            cfg.graphics.upscaler_mode,
+            setting(SettingId::UpscalerMode).default
+        );
+        assert_eq!(cfg.ui.perf_overlay, setting(SettingId::PerfOverlay).default);
+        let rr = cfg.graphics.upscaler == "dlss-rr";
+        assert_eq!(rr, setting(SettingId::RayReconstruction).default == "on");
     }
 
     #[test]
@@ -1830,110 +2601,270 @@ my_list = [\"a\", \"b\"]\n";
         }
     }
 
-    const PRESET_NAMES: [&str; 5] = ["low-end", "series-s", "series-x", "ps5-pro", "high-end"];
-    const PS5_PRO_QUALITY: &str = "\
-        lighting_quality=high particle_quality=high subsurface_scatter_quality=high tessellation=high \
-        texture_quality=high volumetrics_quality=medium water_quality=high async_compute_enabled=off \
-        damage_models_enabled=on decal_quality=high decoration_resolution_shift=0 deepsurface_quality=high \
-        fur_display_quality=high hair_gpu_memory_budget=high hair_simulation_quality=high \
-        texture_streaming_quality=medium ped_max_texture_quality=high ped_prop_max_texture_quality=high \
-        pom_quality=high shadow_alpha_shadow_quality=high shadow_alpha_tinted_shadows=on shadow_grass_shadows=high \
-        shadow_long_shadows=on shadow_particle_shadows=on vehicle_max_texture_quality=ultra vehicle_hd_count=2 \
-        volumetrics_lighting_quality=medium volumetrics_raymarch_resolution_unclamped=on \
-        water_lighting_quality=high water_simulation_quality=high water_surface_wave_sim_quality=high \
-        weapon_max_texture_quality=medium map_msaa=on vrs_enabled=off timecycle_quality=medium bvh_quality=ultra \
-        rt_directional_shadows=low rt_lod_light_shadows=on rt_dynamic_shadows=on global_illumination_quality=high \
-        reflection_quality=high mirror_quality=high directional_shadow_quality=high local_shadow_quality=high \
-        shadow_soft_shadows=high directional_screen_space_shadow_quality=2";
-    const HIGH_END_QUALITY: &str = "\
-        particle_quality=ultra subsurface_scatter_quality=ultra tessellation=ultra texture_quality=ultra \
-        volumetrics_quality=ultra water_quality=high async_compute_enabled=off damage_models_enabled=on \
-        decal_quality=ultra deepsurface_quality=ultra fur_display_quality=ultra hair_gpu_memory_budget=ultra \
-        hair_simulation_quality=ultra tex_lod_scale_global=4 tex_lod_scale_mat_high=1 tex_lod_scale_mat_med=2 \
-        tex_lod_scale_mat_low=2 tex_lod_scale_buildings=2 tex_lod_scale_objects=2 tex_lod_scale_hd=4 \
-        tex_lod_scale_orphan_hd=4 tex_lod_scale_lod=8 tex_lod_scale_slod1=16 tex_lod_scale_slod2=32 \
-        tex_lod_scale_slod3=64 tex_lod_scale_slod4=128 small_cull_threshold=4 max_tex_upgrades_per_frame=40 \
-        texture_streaming_quality=ultra ped_max_texture_quality=ultra ped_prop_max_texture_quality=ultra \
-        pom_quality=ultra shadow_alpha_shadow_quality=ultra shadow_grass_shadows=ultra shadow_long_shadows=on \
-        shadow_particle_shadows=on ssro_sample_count=8 vehicle_lod_bias=-0.5 vehicle_max_texture_quality=ultra \
-        vehicle_hd_count=8 volumetrics_lighting_quality=ultra volumetrics_raymarch_resolution_unclamped=on \
-        water_lighting_quality=ultra water_simulation_quality=ultra water_surface_wave_sim_quality=ultra \
-        water_tessellation_quality=ultra weapon_max_texture_quality=ultra vrs_enabled=off timecycle_quality=ultra \
-        manual_mip_bias=0 bvh_quality=ultra+ directional_shadow_quality=ultra local_shadow_quality=ultra \
-        shadow_soft_shadows=ultra";
+    #[test]
+    fn vsync_round_trips_without_a_zero_sync_interval_and_keeps_an_explicit_two() {
+        let vsync = LmbConfig::parse("[display]\nvsync = true\n").unwrap();
+        assert!(vsync.display.vsync);
+        assert!(!vsync.serialize().contains("sync_interval"));
+        assert!(!vsync.document().to_toml().contains("sync_interval"));
 
-    fn quality(pairs: &str) -> Map<String> {
-        pairs
-            .split_whitespace()
-            .map(|pair| {
-                let (key, value) = pair.split_once('=').unwrap();
-                (key.to_string(), value.to_string())
-            })
-            .collect()
+        let half_rate = LmbConfig::parse("[display]\nvsync = true\nsync_interval = 2\n").unwrap();
+        assert!(half_rate.serialize().contains("sync_interval = 2\n"));
+        assert_eq!(LmbConfig::parse(&half_rate.serialize()).unwrap(), half_rate);
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_quality_upscaling() {
+        let fresh = LmbConfig::default();
+        assert_eq!(fresh.graphics.upscaler_mode, "quality");
+        assert!(fresh.serialize().contains("upscaler_mode = \"quality\"\n"));
+        assert_eq!(
+            LmbConfig::parse("").unwrap().graphics.upscaler_mode,
+            "quality"
+        );
+    }
+
+    #[test]
+    fn saved_upscaler_modes_survive_the_quality_default() {
+        for mode in [
+            "ultra-perf",
+            "perf",
+            "balanced",
+            "quality",
+            "ultra-quality",
+            "native",
+        ] {
+            let saved = format!("[graphics]\nupscaler_mode = \"{mode}\"\n");
+            let parsed = LmbConfig::parse(&saved).unwrap();
+            assert_eq!(parsed.graphics.upscaler_mode, mode);
+            let rewritten = parsed.serialize();
+            assert!(
+                rewritten.contains(&format!("upscaler_mode = \"{mode}\"\n")),
+                "{mode}"
+            );
+            assert_eq!(LmbConfig::parse(&rewritten).unwrap(), parsed, "{mode}");
+        }
+    }
+
+    #[test]
+    fn sparse_lmb_toml_resolves_the_quality_default_and_keeps_preset_modes() {
+        use larp_settings_core::registry::{SettingId, setting};
+        use larp_settings_core::toml::{LmbDoc, LmbValue};
+        let shared = setting(SettingId::UpscalerMode);
+        let written_mode = |cfg: &LmbConfig| {
+            LmbDoc::parse(&cfg.document().to_toml())
+                .get(shared.section, shared.key)
+                .and_then(LmbValue::scalar_text)
+                .unwrap_or_else(|| shared.default.to_owned())
+        };
+        assert_eq!(LmbConfig::default().graphics.upscaler_mode, shared.default);
+        assert_eq!(written_mode(&LmbConfig::default()), "quality");
+        for (preset, mode) in [
+            ("low-end", "quality"),
+            ("low-spec", "quality"),
+            ("series-s", "balanced"),
+            ("series-x", "quality"),
+            ("ps5-pro", "balanced"),
+            ("high-end", "balanced"),
+        ] {
+            let mut cfg = LmbConfig::default();
+            cfg.apply_profile(preset).unwrap();
+            assert_eq!(cfg.graphics.upscaler_mode, mode, "{preset}");
+            assert_eq!(written_mode(&cfg), mode, "{preset}");
+            let reloaded = LmbConfig::from_document(LmbDoc::parse(&cfg.document().to_toml()));
+            assert_eq!(reloaded.graphics.upscaler_mode, mode, "{preset}");
+        }
+    }
+
+    const PRESET_NAMES: [&str; 6] = [
+        "low-end", "low-spec", "series-s", "series-x", "ps5-pro", "high-end",
+    ];
+
+    #[test]
+    fn ps5_pro_sets_expected_shadows_textures_volumetrics_and_keeps_the_risky_features_off() {
+        use larp_settings_core::toml::LmbDoc;
+        let mut cfg = LmbConfig::default();
+        cfg.apply_profile("ps5-pro").unwrap();
+        let game = |key: &str| cfg.graphics.game.get(key).map(String::as_str);
+        assert_eq!(game("directional_shadow_quality"), Some("high"));
+        assert_eq!(game("local_shadow_quality"), Some("medium"));
+        assert_eq!(game("ped_max_texture_quality"), Some("ultra"));
+        assert_eq!(game("ped_prop_max_texture_quality"), Some("ultra"));
+        assert_eq!(game("weapon_max_texture_quality"), Some("high"));
+        assert_eq!(game("max_tex_upgrades_per_frame"), Some("20"));
+        assert_eq!(game("volumetrics_quality"), Some("high"));
+        assert_eq!(game("vrs_enabled"), Some("false"));
+        assert_eq!(game("async_compute_enabled"), Some("false"));
+        assert!(!cfg.graphics.tree_tessellation_enabled);
+        assert_eq!(game("soft_shadows"), Some("high"));
+        assert_eq!(game("volumetrics_lighting_quality"), Some("medium"));
+        let reread = LmbConfig::from_document(LmbDoc::parse(&cfg.document().to_toml()));
+        assert_eq!(reread, cfg);
     }
 
     #[test]
     fn presets_match_the_shipped_launcher_presets() {
-        for (name, shipped) in [
-            ("low-end", "series-s 30 dlss perf off on off"),
-            ("series-s", "series-s 0 dlss balanced off on default"),
-            ("series-x", "series-x 0 dlss quality off boost default"),
-            ("ps5-pro", "series-x 0 dlss-rr balanced off boost default"),
-            ("high-end", "series-x 0 dlss-rr balanced off boost default"),
+        use larp_settings_core::presets::{BUILTIN_PRESETS, detect_active_preset};
+        for (
+            name,
+            builtin_id,
+            console,
+            upscaler,
+            mode,
+            fg,
+            reflex,
+            low_mem,
+            ui_half,
+            stream_budget,
+            vram_limit,
+        ) in [
+            (
+                "low-end",
+                "low_spec_8gb",
+                "series-s",
+                "dlss",
+                "quality",
+                "off",
+                "on",
+                "on",
+                "default",
+                3600,
+                "85",
+            ),
+            (
+                "low-spec",
+                "low_spec_8gb",
+                "series-s",
+                "dlss",
+                "quality",
+                "off",
+                "on",
+                "on",
+                "default",
+                3600,
+                "85",
+            ),
+            (
+                "series-s", "series_s", "series-s", "dlss", "balanced", "off", "on", "auto",
+                "default", 0, "off",
+            ),
+            (
+                "series-x", "series_x", "series-x", "dlss", "quality", "off", "boost", "auto",
+                "default", 0, "off",
+            ),
+            (
+                "ps5-pro", "ps5_pro", "series-x", "dlss-rr", "balanced", "off", "boost", "auto",
+                "default", 0, "off",
+            ),
+            (
+                "high-end",
+                "high_end_pc",
+                "series-x",
+                "dlss-rr",
+                "balanced",
+                "off",
+                "boost",
+                "auto",
+                "default",
+                0,
+                "off",
+            ),
         ] {
-            let mut shipped = shipped.split(' ');
-            let mut next = || shipped.next().unwrap();
-            let mut want = LmbConfig::default();
-            want.meta.profile = name.into();
-            want.meta.console = next().into();
-            want.display.frame_rate = next().parse().unwrap();
-            want.graphics.upscaler = next().into();
-            want.graphics.upscaler_mode = next().into();
-            want.graphics.rr_mode = "default".into();
-            want.graphics.frame_generator = "dlss".into();
-            want.graphics.frame_generation = next().into();
-            want.graphics.reflex = next().into();
-            want.graphics.low_memory = "auto".into();
-            want.graphics.ui_half = next().into();
-            assert_eq!(shipped.next(), None, "{name}");
-            want.graphics.stream_budget = 0;
-            want.graphics.card_budget = 0;
-            want.graphics.tree_tessellation_enabled = false;
-            want.graphics.game = match name {
-                "ps5-pro" => quality(PS5_PRO_QUALITY),
-                "high-end" => quality(HIGH_END_QUALITY),
-                _ => Map::new(),
-            };
             let mut cfg = LmbConfig::default();
             cfg.apply_profile(name).unwrap();
-            assert_eq!(cfg, want, "{name}");
+            assert_eq!(cfg.meta.console, console, "{name}");
+            assert_eq!(cfg.graphics.upscaler, upscaler, "{name}");
+            assert_eq!(cfg.graphics.upscaler_mode, mode, "{name}");
+            assert_eq!(cfg.graphics.rr_mode, "default", "{name}");
+            assert_eq!(cfg.graphics.frame_generator, "dlss", "{name}");
+            assert_eq!(cfg.graphics.frame_generation, fg, "{name}");
+            assert_eq!(cfg.graphics.reflex, reflex, "{name}");
+            assert_eq!(cfg.graphics.low_memory, low_mem, "{name}");
+            assert_eq!(cfg.graphics.ui_half, ui_half, "{name}");
+            assert_eq!(cfg.graphics.stream_budget, stream_budget, "{name}");
+            assert_eq!(cfg.graphics.card_budget, 0, "{name}");
+            assert_eq!(cfg.graphics.vram_limit, vram_limit, "{name}");
+            assert!(!cfg.graphics.tree_tessellation_enabled, "{name}");
+            assert_eq!(
+                detect_active_preset(&cfg.document(), &BUILTIN_PRESETS[..]),
+                builtin_id,
+                "{name}"
+            );
         }
-        assert_eq!(quality(PS5_PRO_QUALITY).len(), 46);
-        assert_eq!(quality(HIGH_END_QUALITY).len(), 54);
+
+        // PS5 Pro -> High End PC parity: all 11 RT/lighting keys remain at >= PS5 Pro quality.
+        let mut cfg = LmbConfig::default();
+        cfg.apply_profile("ps5-pro").unwrap();
+        cfg.apply_profile("high-end").unwrap();
+        let doc = cfg.document();
+        for (section, key, expected) in [
+            ("raw_block", "lighting_quality", "ultra"),
+            ("raw_block", "rt_directional_shadows", "low"),
+            ("raw_block", "rt_lod_light_shadows", "true"),
+            ("raw_block", "rt_dynamic_shadows", "true"),
+            ("raw_block", "global_illumination_quality", "high"),
+            ("graphics", "reflection_quality", "ultra"),
+            ("raw_block", "mirror_quality", "ultra"),
+            ("raw_block", "shadow_alpha_tinted_shadows", "true"),
+            ("raw_block", "map_msaa", "true"),
+            ("raw_block", "directional_screen_space_shadow_quality", "3"),
+            ("raw_block", "decoration_resolution_shift", "0"),
+        ] {
+            assert_eq!(
+                doc.get(section, key)
+                    .and_then(larp_settings_core::toml::LmbValue::scalar_text)
+                    .as_deref(),
+                Some(expected),
+                "High-End PC parity mismatch on [{section}] {key}"
+            );
+        }
     }
 
     #[test]
     fn switching_presets_leaves_nothing_behind_from_the_previous_preset() {
+        use larp_settings_core::toml::LmbValue;
         for from in PRESET_NAMES {
             for to in PRESET_NAMES {
                 let mut want = LmbConfig::default();
-                want.graphics
-                    .game
-                    .insert("motion_blur".into(), "off".into());
-                want.graphics.card_budget = 512; // the player's own: a preset keeps it
+                want.display.frame_rate = 120;
+                want.display.hdr_paper_white = 250;
+                want.graphics.card_budget = 512;
                 let mut cfg = want.clone();
                 want.apply_profile(to).unwrap();
                 cfg.apply_profile(from).unwrap();
+                cfg.edit_document(|doc| {
+                    doc.set("graphics", "lod_scale", "4");
+                    doc.set("graphics", "view_distance", "1.5");
+                    doc.set("graphics", "rt_ultra", "max");
+                    doc.set("graphics", "rr_raw", LmbValue::Bool(true));
+                    doc.set("raw_block", "grass_lod", "ultra");
+                    doc.set("raw_block", "alpha_transmission", "ultra");
+                });
                 cfg.graphics.stream_budget = 4096;
                 cfg.graphics.low_memory = "on".into();
                 cfg.graphics.ui_half = "half".into();
                 cfg.graphics.rr_mode = "quality".into();
-                for key in ["shadow_quality", "sync_interval", "alpha_transmission"] {
-                    cfg.graphics.game.insert(key.into(), "stale".into());
-                }
                 cfg.apply_profile(to).unwrap();
                 assert_eq!(cfg, want, "{from} -> {to}");
-                assert_eq!(cfg.graphics.game["motion_blur"], "off", "{from} -> {to}");
+                assert_eq!(cfg.display.frame_rate, 120, "{from} -> {to}");
+                assert_eq!(cfg.display.hdr_paper_white, 250, "{from} -> {to}");
+                assert_eq!(cfg.graphics.card_budget, 512, "{from} -> {to}");
+                let doc = cfg.document();
+                assert!(doc.get("graphics", "lod_scale").is_none(), "{from} -> {to}");
+                assert!(
+                    doc.get("graphics", "view_distance").is_none(),
+                    "{from} -> {to}"
+                );
+                let beer_rr = matches!(to, "ps5-pro" | "high-end").then_some(LmbValue::Bool(true));
+                assert_eq!(
+                    doc.get("graphics", "rr_raw"),
+                    beer_rr.as_ref(),
+                    "{from} -> {to}"
+                );
+                assert!(
+                    doc.get("raw_block", "grass_lod").is_none(),
+                    "{from} -> {to}"
+                );
             }
         }
     }
@@ -1943,9 +2874,85 @@ my_list = [\"a\", \"b\"]\n";
         let mut cfg = LmbConfig::default();
         cfg.apply_controls_preset("vodka");
         assert_eq!(cfg.controls.preset, "vodka");
-        assert_eq!(cfg.controls.bindings["Y"], "F");
-        assert_eq!(cfg.controls.bindings["X"], "E");
-        assert_eq!(cfg.controls.bindings["HalfTrigger"], "LeftAlt");
+        assert_eq!(cfg.controls.bindings["enter_vehicle"], "F");
+        assert_eq!(cfg.controls.bindings["jump"], "E");
+        assert_eq!(cfg.controls.bindings["crouch"], "SHIFT");
+        assert_eq!(cfg.controls.bindings["reload"], "CTRL, BACKSPACE");
+        assert_eq!(cfg.controls.bindings["sprint"], "SPACE");
+        assert_eq!(cfg.controls.bindings["partial_trigger"], "ALT");
+        assert_eq!(cfg.controls.bindings["right_stick_mouse"], "none");
+        // Must never emit shadowing legacy uppercase aliases or bogus WalkRunSprint key.
+        for bad in ["Y", "X", "HalfTrigger", "WalkRunSprint"] {
+            assert!(
+                !cfg.controls.bindings.contains_key(bad),
+                "unexpected legacy key {bad}"
+            );
+        }
+
+        // Classic preset matches mouse.rs CLASSIC_PRESET.
+        cfg.apply_controls_preset("classic");
+        assert_eq!(cfg.controls.preset, "classic");
+        assert_eq!(cfg.controls.bindings["enter_vehicle"], "F, E");
+        assert_eq!(cfg.controls.bindings["jump"], "MOUSE3, B");
+        assert_eq!(cfg.controls.bindings["reload"], "CTRL");
+        assert_eq!(cfg.controls.bindings["right_stick_mouse"], "ALT");
+        assert!(!cfg.controls.bindings.contains_key("partial_trigger"));
+
+        // Individual binding override persists cleanly across round-trip and switches preset to custom.
+        cfg.apply_controls_preset("vodka");
+        cfg.set_control_binding("reload", "R");
+        assert_eq!(cfg.controls.preset, "custom");
+        assert_eq!(cfg.controls.bindings["reload"], "R");
+        assert_eq!(cfg.controls.bindings["enter_vehicle"], "F");
+        let reparsed = LmbConfig::parse(&cfg.serialize()).unwrap();
+        assert_eq!(reparsed.controls.preset, "custom");
+        assert_eq!(reparsed.controls.bindings["reload"], "R");
+        assert_eq!(reparsed.controls.bindings["enter_vehicle"], "F");
+
+        // Re-applying "custom" preserves existing bindings without clobbering.
+        let mut custom = reparsed.clone();
+        custom.apply_controls_preset("custom");
+        assert_eq!(custom.controls.bindings["reload"], "R");
+
+        // Broken v0.7.0-hf2 Vodka stub (even with stray stale custom key) upgrades cleanly on parse.
+        let legacy_vodka = LmbConfig::parse(
+            "[controls]\npreset = \"vodka\"\n[controls.bindings]\nY = \"F\"\nX = \"E\"\nHalfTrigger = \"LeftAlt\"\nWalkRunSprint = \"LeftShift\"\nreload = \"T\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_vodka.controls.bindings_rev, CONTROLS_BINDINGS_REV);
+        assert_eq!(legacy_vodka.controls.bindings["enter_vehicle"], "F");
+        assert_eq!(legacy_vodka.controls.bindings["jump"], "E");
+        assert_eq!(legacy_vodka.controls.bindings["partial_trigger"], "ALT");
+        assert_eq!(legacy_vodka.controls.bindings["reload"], "CTRL, BACKSPACE");
+        assert!(!legacy_vodka.controls.bindings.contains_key("WalkRunSprint"));
+
+        // Pre-v0.7.1 default preset WITHOUT bindings_rev discards stale [controls.bindings]
+        // (matching engine mouse.rs:7269-7294) instead of resurrecting them when rev=2 is saved.
+        let legacy_default = LmbConfig::parse(
+            "[controls]\npreset = \"default\"\n[controls.bindings]\njump = \"G\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_default.controls.preset, "default");
+        assert_eq!(legacy_default.controls.bindings_rev, CONTROLS_BINDINGS_REV);
+        assert!(legacy_default.controls.bindings.is_empty());
+
+        // Clean v0.7.1 bindings_rev = 2 with preset = "default" preserves explicit overrides.
+        let rev2_default = LmbConfig::parse(
+            "[controls]\npreset = \"default\"\nbindings_rev = 2\n[controls.bindings]\njump = \"E\"\nreload = \"T\"\n",
+        )
+        .unwrap();
+        assert_eq!(rev2_default.controls.bindings_rev, 2);
+        assert_eq!(rev2_default.controls.bindings["jump"], "E");
+        assert_eq!(rev2_default.controls.bindings["reload"], "T");
+
+        // Pre-v0.7.1 preset = "custom" preserves user bindings while upgrading bindings_rev to 2.
+        let legacy_custom = LmbConfig::parse(
+            "[controls]\npreset = \"custom\"\n[controls.bindings]\njump = \"E\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_custom.controls.preset, "custom");
+        assert_eq!(legacy_custom.controls.bindings_rev, CONTROLS_BINDINGS_REV);
+        assert_eq!(legacy_custom.controls.bindings["jump"], "E");
 
         cfg.addons.ultimate_edition = true;
         cfg.addons.vice_city_pack = true;
@@ -1957,14 +2964,89 @@ my_list = [\"a\", \"b\"]\n";
     }
 
     #[test]
+    fn override_edits_replace_every_spelling_the_file_used() {
+        use larp_settings_core::toml::LmbDoc;
+        let source = "[overrides]\nlarp_owned = \"9PN4LLBR8RCH\"\nLarp_Owned = \"NONE\"\nlarp_custom_flag = \"hello\"\nLARP_KEEP = \"1\"\n";
+        let keys = |cfg: &LmbConfig| -> Vec<String> {
+            LmbDoc::parse(&cfg.document().to_toml())
+                .section("overrides")
+                .map(|(key, _)| key.to_owned())
+                .collect()
+        };
+        let reload =
+            |cfg: &LmbConfig| LmbConfig::from_document(LmbDoc::parse(&cfg.document().to_toml()));
+        let loaded = LmbConfig::from_document(LmbDoc::parse(source));
+        assert_eq!(loaded.overrides["LARP_OWNED"], "9PN4LLBR8RCH");
+        assert_eq!(
+            keys(&loaded),
+            ["LARP_KEEP", "Larp_Owned", "larp_custom_flag", "larp_owned"],
+            "an untouched override keeps the spelling of its file"
+        );
+
+        let mut removed = loaded.clone();
+        removed.overrides.remove("LARP_OWNED");
+        assert_eq!(keys(&removed), ["LARP_KEEP", "larp_custom_flag"]);
+        assert!(!reload(&removed).overrides.contains_key("LARP_OWNED"));
+
+        let mut updated = loaded.clone();
+        updated
+            .overrides
+            .insert("LARP_OWNED".into(), "9PLVSSH8849X".into());
+        updated
+            .overrides
+            .insert("LARP_CUSTOM_FLAG".into(), "bye".into());
+        assert_eq!(
+            keys(&updated),
+            ["LARP_CUSTOM_FLAG", "LARP_KEEP", "LARP_OWNED"]
+        );
+        let reloaded = reload(&updated);
+        assert_eq!(reloaded.overrides["LARP_OWNED"], "9PLVSSH8849X");
+        assert_eq!(reloaded.overrides["LARP_CUSTOM_FLAG"], "bye");
+        assert_eq!(reloaded.overrides["LARP_KEEP"], "1");
+
+        let disk = LmbConfig::from_document(LmbDoc::parse(
+            &source.replace("\"hello\"", "\"changed elsewhere\""),
+        ));
+        let mut mine = removed.clone();
+        mine.rebase_document(&loaded, &disk);
+        assert_eq!(keys(&mine), ["LARP_KEEP", "larp_custom_flag"]);
+        assert_eq!(mine.overrides["LARP_CUSTOM_FLAG"], "changed elsewhere");
+        assert!(!mine.overrides.contains_key("LARP_OWNED"));
+
+        let mut renamed = loaded.clone();
+        renamed.overrides.remove("LARP_KEEP");
+        renamed.overrides.insert("larp_keep".into(), "2".into());
+        assert_eq!(
+            reload(&renamed).overrides.get("LARP_KEEP"),
+            Some(&"2".into())
+        );
+    }
+
+    #[test]
     fn controller_polish_defaults_match_the_engine() {
         let cfg = LmbConfig::default();
         assert!(cfg.controls.ds_touchpad_map);
         assert!(!cfg.controls.first_person);
         assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(cfg.ui.pad_chord);
+        assert_eq!(cfg.controls.bindings_rev, CONTROLS_BINDINGS_REV);
         let text = cfg.serialize();
+        assert_eq!(text.matches("bindings_rev = 2").count(), 1);
+        let reparsed = LmbConfig::parse(&text).unwrap();
+        assert_eq!(reparsed.controls.bindings_rev, CONTROLS_BINDINGS_REV);
+        assert!(
+            !reparsed
+                .extra_keys
+                .get("controls")
+                .is_some_and(|m| m.contains_key("bindings_rev")),
+            "bindings_rev must not leak into extra_keys"
+        );
+        assert_eq!(reparsed.serialize().matches("bindings_rev = 2").count(), 1);
+        let future = LmbConfig::parse("[controls]\nbindings_rev = 3\n").unwrap();
+        assert_eq!(future.controls.bindings_rev, 3);
+        assert!(future.serialize().contains("bindings_rev = 3"));
         for line in [
+            "bindings_rev = 2",
             "ds_touchpad_map = true",
             "first_person = false",
             "pad_first_person = \"off\"",
@@ -2012,7 +3094,7 @@ my_list = [\"a\", \"b\"]\n";
         assert_eq!(default.display.hdr_brightness, 1.0);
         assert_eq!(default.display.hdr_brightness_override(), None);
         assert!(!default.serialize().contains("hdr_brightness"));
-        assert_eq!(default.graphics.sharpen_mode, "nis");
+        assert_eq!(default.graphics.sharpen_mode, "cas");
         assert_eq!(default.controls.pad_first_person, "off");
 
         for (input, expected) in [
@@ -2022,12 +3104,12 @@ my_list = [\"a\", \"b\"]\n";
             ("9", 4.0),
         ] {
             let cfg = LmbConfig::parse(&format!(
-                "[display]\nhdr_brightness = {input}\n[graphics]\nsharpen_mode = 'CAS'\n[controls]\npad_first_person = 'off'"
+                "[display]\nhdr_brightness = {input}\n[graphics]\nsharpen_mode = 'CAS'\n[controls]\npad_first_person = 'stick_clicks'"
             ))?;
             assert_eq!(cfg.display.hdr_brightness, expected);
             assert_eq!(cfg.display.hdr_brightness_override(), Some(expected));
             assert_eq!(cfg.graphics.sharpen_mode, "cas");
-            assert_eq!(cfg.controls.pad_first_person, "off");
+            assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
             assert_eq!(LmbConfig::parse(&cfg.serialize())?, cfg);
         }
 
@@ -2067,6 +3149,40 @@ future_ui_flag = \"keep\"\n";
         ] {
             assert_eq!(out.lines().filter(|l| *l == line).count(), 1, "{line}");
         }
+        assert_eq!(LmbConfig::parse(&out).unwrap(), cfg);
+    }
+
+    #[test]
+    fn first_person_fov_defaults_to_the_games_own_and_keeps_only_60_to_120() {
+        let cfg = LmbConfig::default();
+        assert_eq!(cfg.controls.first_person_fov, 0);
+        assert!(cfg.serialize().lines().any(|l| l == "first_person_fov = 0"));
+        let read = |raw: &str| {
+            LmbConfig::parse(&format!("[controls]\nfirst_person_fov = {raw}\n"))
+                .unwrap()
+                .controls
+                .first_person_fov
+        };
+        for (raw, want) in [
+            ("60", 60),
+            ("95", 95),
+            ("120", 120),
+            ("\"90\"", 90),
+            ("0", 0),
+            ("59", 0),
+            ("121", 0),
+            ("-1", 0),
+            ("\"wide\"", 0),
+            ("true", 0),
+        ] {
+            assert_eq!(read(raw), want, "{raw}");
+        }
+        let mut cfg = LmbConfig::parse("[graphics.game]\nfirst_person_fov = 80\n").unwrap();
+        assert!(!cfg.graphics.game.contains_key("first_person_fov"));
+        assert_eq!(cfg.controls.first_person_fov, 0);
+        cfg.controls.first_person_fov = 95;
+        let out = cfg.serialize();
+        assert!(out.lines().any(|l| l == "first_person_fov = 95"));
         assert_eq!(LmbConfig::parse(&out).unwrap(), cfg);
     }
 
@@ -2111,13 +3227,89 @@ future_ui_flag = \"keep\"\n";
     }
 
     #[test]
+    fn low_spec_preset_applies_8gb_16gb_recipe_and_round_trips() -> Result<()> {
+        assert_eq!(
+            LmbConfig::canonical_profile_name("Low Spec (8 GB / 16 GB RAM)"),
+            Some("low-spec")
+        );
+        let mut cfg = LmbConfig::default();
+        cfg.apply_profile("low-spec")?;
+        assert_eq!(cfg.meta.profile, "low_spec_8gb");
+        assert_eq!(cfg.meta.console, "series-s");
+        assert_eq!(cfg.graphics.stream_budget, 3600);
+        assert_eq!(cfg.graphics.upscaler, "dlss");
+        assert_eq!(cfg.graphics.upscaler_mode, "quality");
+        assert_eq!(cfg.graphics.rr_rt_blend, "off");
+        assert_eq!(cfg.graphics.low_memory, "on");
+        assert_eq!(cfg.graphics.ui_half, "default");
+        assert_eq!(cfg.graphics.vram_limit, "85");
+        assert!(!cfg.graphics.tree_tessellation_enabled);
+        let reparsed = LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
+            &cfg.document().to_toml(),
+        ));
+        assert_eq!(reparsed, cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn resolutions_16_10_and_ultra_quality_round_trip_without_downgrade() {
+        for res in ["1920x1200", "2560x1600"] {
+            assert!(SUPPORTED_RESOLUTIONS.contains(&res), "{res}");
+            let mut cfg = LmbConfig::default();
+            cfg.set_resolution(res);
+            cfg.graphics.upscaler_mode = "ultra-quality".into();
+            let parsed = LmbConfig::parse(&cfg.serialize()).unwrap();
+            assert_eq!(parsed.display.resolution, res);
+            assert_eq!(parsed.graphics.upscaler_mode, "ultra-quality");
+        }
+        for alias in ["ultra-quality", "ultra_quality", "Ultra Quality"] {
+            let parsed =
+                LmbConfig::parse(&format!("[graphics]\nupscaler_mode = \"{alias}\"\n")).unwrap();
+            assert_eq!(parsed.graphics.upscaler_mode, "ultra-quality", "{alias}");
+        }
+        for legacy in [
+            "default", "auto", "off", "0", "on", "1", "true", "strip", "raw", "0.5",
+        ] {
+            let parsed =
+                LmbConfig::parse(&format!("[graphics]\nrr_rt_blend = \"{legacy}\"\n")).unwrap();
+            assert_eq!(parsed.graphics.rr_rt_blend, "off", "{legacy}");
+            assert!(
+                parsed.serialize().contains("rr_rt_blend = \"off\""),
+                "{legacy}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_half_resolution_ui_loads_as_default_and_off_stays_off() {
+        for (saved, expected) in [
+            ("half", "default"),
+            ("Half", "default"),
+            ("on", "default"),
+            ("1", "default"),
+            ("default", "default"),
+            ("off", "off"),
+            ("0", "off"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[graphics]\nui_half = \"{saved}\"\n")).unwrap();
+            assert_eq!(parsed.graphics.ui_half, expected, "{saved}");
+        }
+        let half =
+            larp_settings_core::registry::setting(larp_settings_core::registry::SettingId::UiHalf);
+        assert!(!half.accepts("half"));
+        assert!(half.accepts("default") && half.accepts("off"));
+    }
+
+    #[test]
     fn rr_rt_blend_defaults_off_and_overrides_include_commented_guide() {
         let mut cfg = LmbConfig::default();
         assert_eq!(cfg.graphics.rr_rt_blend, "off");
         let out = cfg.serialize();
         assert!(out.contains("rr_rt_blend = \"off\""));
-        assert!(out.contains("# IN CASE YOU'RE EXPERIENCING FLICKER WITH RR, UNCOMMENT THIS:"));
-        assert!(out.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
+        assert!(out.contains(
+            "# RR FLICKER: texture bias defaults to the NVIDIA DLSS curve (auto). Uncomment for the softer Nyquist curve:\n# LARP_TEXTURE_BIAS = \"nyquist\"\n"
+        ));
+        assert!(!out.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
         assert!(out.contains("# LARP_DLSS_RR_PRESET = \"d\""));
         assert!(out.contains("# LARP_PREWARM_TIER = \"fast\""));
         assert_eq!(LmbConfig::parse(&out).unwrap(), cfg);
@@ -2132,8 +3324,281 @@ future_ui_flag = \"keep\"\n";
             .insert("LARP_TEXTURE_BIAS".into(), "nvidia".into());
         let with_bias = cfg.serialize();
         assert!(with_bias.contains("LARP_TEXTURE_BIAS = \"nvidia\"\n"));
-        assert!(!with_bias.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
+        assert!(!with_bias.contains("# LARP_TEXTURE_BIAS"));
         assert!(with_bias.contains("# LARP_DLSS_RR_PRESET = \"d\""));
-        assert_eq!(LmbConfig::parse(&with_bias).unwrap(), cfg);
+        let parsed_with_bias = LmbConfig::parse(&with_bias).unwrap();
+        assert_eq!(parsed_with_bias.overrides, cfg.overrides);
+        assert_eq!(parsed_with_bias.graphics.rr_rt_blend, "off");
+        let reloaded = LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
+            &cfg.document().to_toml(),
+        ));
+        assert_eq!(reloaded.document(), cfg.document());
+    }
+
+    #[test]
+    fn mods_section_defaults_omission_and_round_trip() -> Result<()> {
+        let def = LmbConfig::default();
+        assert!(!def.mods.clean_launch);
+        assert!(def.mods.vise_auto_disable_mnk);
+        assert!(def.mods.auto_backup_saves);
+        assert!(def.mods.vise_release_url.is_empty());
+        assert_eq!(def.mods.last_vise_check_epoch, 0);
+        let default_toml = def.serialize();
+        assert!(!default_toml.contains("[mods]"));
+        assert_eq!(LmbConfig::parse(&default_toml)?, def);
+
+        let mut custom = def.clone();
+        custom.mods.clean_launch = true;
+        custom.mods.vise_auto_disable_mnk = false;
+        custom.mods.auto_backup_saves = false;
+        custom.mods.vise_release_url = "https://example.test/vise/latest".into();
+        custom.mods.last_vise_check_epoch = 1_766_000_000;
+        let toml = custom.serialize();
+        assert!(toml.contains("[mods]"));
+        assert!(toml.contains("clean_launch = true"));
+        assert!(toml.contains("vise_auto_disable_mnk = false"));
+        assert!(toml.contains("auto_backup_saves = false"));
+        assert!(toml.contains("last_vise_check_epoch = 1766000000"));
+        assert_eq!(LmbConfig::parse(&toml)?, custom);
+
+        let with_unknown = LmbConfig::parse(
+            r#"[mods]
+clean_launch = on
+future_mod_flag = "keep"
+"#,
+        )?;
+        assert!(with_unknown.mods.clean_launch);
+        assert!(with_unknown.mods.vise_auto_disable_mnk);
+        assert!(with_unknown.mods.auto_backup_saves);
+        let rt = with_unknown.serialize();
+        assert!(rt.contains(r#"future_mod_flag = "keep""#));
+        assert_eq!(LmbConfig::parse(&rt)?, with_unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn achievements_section_defaults_omission_and_round_trip() -> Result<()> {
+        let def = LmbConfig::default();
+        assert!(def.achievements.enabled);
+        assert_eq!(def.achievements.toasts, "auto");
+        assert!(def.achievements.sound);
+        assert_eq!(def.achievements.volume, 50);
+        assert_eq!(def.achievements.position, "top_center");
+        assert!(def.achievements.hide_secrets);
+        assert!(!def.achievements.progress_toasts);
+
+        let default_toml = def.serialize();
+        assert!(!default_toml.contains("[achievements]"));
+        assert_eq!(LmbConfig::parse(&default_toml)?, def);
+
+        let mut custom = def.clone();
+        custom.achievements.enabled = false;
+        custom.achievements.toasts = "on".into();
+        custom.achievements.sound = false;
+        custom.achievements.volume = 85;
+        custom.achievements.position = "bottom_right".into();
+        custom.achievements.hide_secrets = false;
+        custom.achievements.progress_toasts = true;
+        let toml = custom.serialize();
+        assert!(toml.contains("[achievements]"));
+        assert!(toml.contains("enabled = false"));
+        assert!(toml.contains(r#"toasts = "on""#));
+        assert!(toml.contains("sound = false"));
+        assert!(toml.contains("volume = 85"));
+        assert!(toml.contains(r#"position = "bottom_right""#));
+        assert!(toml.contains("hide_secrets = false"));
+        assert!(toml.contains("progress_toasts = true"));
+        assert_eq!(LmbConfig::parse(&toml)?, custom);
+
+        let normalized = LmbConfig::parse(
+            r#"[achievements]
+enabled = 1
+toasts = "OFF"
+sound = off
+volume = 140
+position = "bottom-center"
+hide_secrets = 0
+progress_toasts = on
+future_ach_flag = "keep"
+"#,
+        )?;
+        assert!(normalized.achievements.enabled);
+        assert_eq!(normalized.achievements.toasts, "off");
+        assert!(!normalized.achievements.sound);
+        assert_eq!(normalized.achievements.volume, 100);
+        assert_eq!(normalized.achievements.position, "bottom_center");
+        assert!(!normalized.achievements.hide_secrets);
+        assert!(normalized.achievements.progress_toasts);
+        let rt = normalized.serialize();
+        assert!(rt.contains(r#"future_ach_flag = "keep""#));
+        assert_eq!(LmbConfig::parse(&rt)?, normalized);
+
+        // Unified toast alias parity with engine (`auto` | `on`/`always`/`yes`/`force`/`true`/`1` | `off`/`never`/`no`/`false`/`0`).
+        for (raw, expected) in [
+            ("auto", "auto"),
+            ("AUTO", "auto"),
+            ("on", "on"),
+            ("always", "on"),
+            ("ALWAYS", "on"),
+            ("yes", "on"),
+            ("force", "on"),
+            ("true", "on"),
+            ("1", "on"),
+            ("off", "off"),
+            ("never", "off"),
+            ("NEVER", "off"),
+            ("no", "off"),
+            ("false", "off"),
+            ("0", "off"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[achievements]\ntoasts = \"{raw}\"\n"))?;
+            assert_eq!(parsed.achievements.toasts, expected, "alias {raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retired_skodar_frame_generator_migrates_to_dlss_on_parse() -> Result<()> {
+        let cfg = LmbConfig::parse("[graphics]\nframe_generator = \"skodar\"\n")?;
+        assert_eq!(cfg.graphics.frame_generator, "dlss");
+        let upper = LmbConfig::parse("[graphics]\nframe_generator = \"Skodar\"\n")?;
+        assert_eq!(upper.graphics.frame_generator, "dlss");
+        Ok(())
+    }
+
+    #[test]
+    fn updates_section_defaults_omission_sync_and_round_trip() -> Result<()> {
+        let def = LmbConfig::default();
+        assert!(def.updates.check_on_startup);
+        assert!(def.ui.check_updates);
+        assert_eq!(def.updates.channel, "auto");
+        assert!(def.updates.skipped_version.is_empty());
+
+        let default_toml = def.serialize();
+        assert!(!default_toml.contains("[updates]"));
+        assert_eq!(LmbConfig::parse(&default_toml)?, def);
+
+        let mut custom = def.clone();
+        custom.ui.check_updates = false;
+        custom.updates.check_on_startup = false;
+        custom.updates.channel = "experimental".into();
+        custom.updates.skipped_version = "v0.7.1".into();
+        let toml = custom.serialize();
+        assert!(toml.contains("[updates]"));
+        assert!(toml.contains("check_on_startup = false"));
+        assert!(toml.contains(r#"channel = "experimental""#));
+        assert!(toml.contains(r#"skipped_version = "v0.7.1""#));
+        assert_eq!(LmbConfig::parse(&toml)?, custom);
+
+        let legacy_off = LmbConfig::parse("[ui]\ncheck_updates = false\n")?;
+        assert!(!legacy_off.ui.check_updates);
+        assert!(!legacy_off.updates.check_on_startup);
+
+        let updates_only = LmbConfig::parse(
+            "[updates]\ncheck_on_startup = false\nchannel = \"preview\"\nskipped_version = \" v0.7.2 \"\nfuture_flag = true\n",
+        )?;
+        assert!(!updates_only.updates.check_on_startup);
+        assert!(!updates_only.ui.check_updates);
+        assert_eq!(updates_only.updates.channel, "experimental");
+        assert_eq!(updates_only.updates.skipped_version, "v0.7.2");
+        let rt = updates_only.serialize();
+        assert!(rt.contains("future_flag = true"));
+        assert_eq!(LmbConfig::parse(&rt)?, updates_only);
+        Ok(())
+    }
+
+    #[test]
+    fn hdr_defaults_match_engine_vanilla_edid_peak_and_203_paper_white() -> Result<()> {
+        let def = LmbConfig::default();
+        assert_eq!(def.display.hdr_tonemap, "vanilla");
+        assert_eq!(def.display.hdr_peak_nits, 0);
+        assert_eq!(def.display.hdr_paper_white, 203);
+
+        let serialized = def.serialize();
+        assert!(serialized.contains(r#"hdr_tonemap = "vanilla""#));
+        assert!(serialized.contains("hdr_peak_nits = 0"));
+        assert!(serialized.contains("hdr_paper_white = 203"));
+
+        let parsed = LmbConfig::parse(&serialized)?;
+        assert_eq!(parsed.display.hdr_tonemap, "vanilla");
+        assert_eq!(parsed.display.hdr_peak_nits, 0);
+        assert_eq!(parsed.display.hdr_paper_white, 203);
+        assert_eq!(parsed, def);
+        Ok(())
+    }
+
+    #[test]
+    fn perf_overlay_aliases_and_panel_corner_normalize_on_parse() {
+        for (raw, expected) in [
+            ("off", "off"),
+            ("0", "off"),
+            (" OFF ", "off"),
+            ("mini", "mini"),
+            ("small", "mini"),
+            ("compact", "mini"),
+            (" Compact ", "mini"),
+            ("medium", "medium"),
+            ("expanded", "medium"),
+            ("detail", "medium"),
+            ("detailed", "medium"),
+            ("full", "medium"),
+            ("1", "medium"),
+            (" DETAILED ", "medium"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[ui]\nperf_overlay = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.ui.perf_overlay, expected, "{raw:?}");
+        }
+        for (raw, expected) in [
+            ("top-left", "top-left"),
+            ("left", "top-left"),
+            ("TOP-RIGHT", "top-right"),
+            ("right", "top-right"),
+            ("bottom-left", "bottom-left"),
+            ("bottom-right", "bottom-right"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[ui]\npanel_corner = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.ui.panel_corner, expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn sync_interval_overlay_schema_hdr_and_dualsense_gain_round_trip() {
+        let def = LmbConfig::default();
+        assert_eq!(def.display.sync_interval, 0);
+        assert_eq!(def.ui.perf_overlay_style, "modern");
+        assert_eq!(def.ui.panel_corner, "top-right");
+        assert!(def.ui.shader_toast);
+
+        // User-edited [graphics.game] sync_interval = "2" is adopted into [display] and preserved across presets.
+        let mut parsed = LmbConfig::parse(
+            "[graphics.game]\nsync_interval = \"2\"\n[display]\nhdr_tonemap = \"renodx\"\nhdr_paper_white = 203\n[controls]\nds_speaker = false\nds_speaker_gain = 12\n[ui]\nperf_overlay_style = \"v0.6.3\"\npanel_corner = \"top-center\"\nshader_toast = false\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.display.sync_interval, 2);
+        assert!(!parsed.graphics.game.contains_key("sync_interval"));
+        assert_eq!(parsed.display.hdr_tonemap, "renodx");
+        assert_eq!(parsed.display.hdr_paper_white, 203);
+        assert!(!parsed.controls.ds_speaker);
+        assert_eq!(parsed.controls.ds_speaker_gain, 12);
+        assert_eq!(parsed.ui.perf_overlay_style, "classic");
+        assert_eq!(parsed.ui.panel_corner, "top-center");
+        assert!(!parsed.ui.shader_toast);
+
+        // Switching presets must NOT wipe [display] sync_interval.
+        parsed.apply_profile("high-end").unwrap();
+        assert_eq!(parsed.display.sync_interval, 2);
+
+        let serialized = parsed.serialize();
+        assert!(serialized.contains("sync_interval = 2"));
+        assert!(serialized.contains(r#"perf_overlay_style = "classic""#));
+        assert!(serialized.contains(r#"panel_corner = "top-center""#));
+        assert!(serialized.contains("shader_toast = false"));
+        let again = LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
+            &parsed.document().to_toml(),
+        ));
+        assert_eq!(again, parsed);
+        let legacy_again = LmbConfig::parse(&serialized).unwrap();
+        assert_eq!(legacy_again.display, parsed.display);
+        assert_eq!(legacy_again.ui, parsed.ui);
     }
 }

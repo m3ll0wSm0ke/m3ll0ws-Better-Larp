@@ -4,8 +4,7 @@ use std::sync::LazyLock;
 pub(super) fn rtx50(gpu: &discover::Hardware) -> bool {
     static RTX50: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)GeForce RTX\s*50\d\d").unwrap());
-    gpu.arch_name() == "blackwell"
-        || gpu.gpu.as_deref().is_some_and(|name| RTX50.is_match(name))
+    gpu.arch_name() == "blackwell" || gpu.gpu.as_deref().is_some_and(|name| RTX50.is_match(name))
 }
 
 fn enabled(value: &str) -> bool {
@@ -116,9 +115,10 @@ impl Mfg {
                 .get("LARP_MFG_UNLOCKER")
                 .or(flag.as_ref())
                 .filter(|v| !v.is_empty())
-                .map_or(installed && menu == Some(true) && !skodar && !frame_warp, |s| {
-                    enabled(s)
-                });
+                .map_or(
+                    installed && menu == Some(true) && !skodar && !frame_warp,
+                    |s| enabled(s),
+                );
         let beside = root.join("bin/winmm.dll");
         let dual = requested && selected.as_ref().is_some_and(|path| {
             beside.is_file()
@@ -170,7 +170,16 @@ pub(super) fn options(o: &Map<String>, out: &mut Map<String>, mfg: &Mfg) {
                 .or_insert_with(|| "0".into());
         }
         for key in ["hdr_paper_white", "hdr_tonemap", "hdr_max_nits"] {
-            if o[key] != "display" {
+            let val = o[key].trim();
+            if key == "hdr_max_nits"
+                && (val.is_empty()
+                    || val == "0"
+                    || val.eq_ignore_ascii_case("auto")
+                    || val.eq_ignore_ascii_case("display"))
+            {
+                continue;
+            }
+            if !val.eq_ignore_ascii_case("display") {
                 out.entry(format!("LARP_{}", key.to_ascii_uppercase()))
                     .or_insert_with(|| o[key].clone());
             }
@@ -219,15 +228,26 @@ pub(super) fn find_dlss_nr_dir(
         candidates.push(root.join("bin/dlssnr/standard"));
     }
     candidates.push(root.join("bin/dlssnr"));
+    candidates.push(root.join("dlssnr").join(build));
+    candidates.push(root.join("dlssnr"));
+    candidates.push(root.join("bin/dlss-nr-compat"));
     candidates.push(root.join("bin/dlss"));
     candidates
         .into_iter()
         .find(|d| d.join("nvngx_dlssnr.dll").is_file())
 }
 
-pub(super) fn dlss_nr(root: &Path, o: &Map<String>, gpu: &discover::Hardware, out: &mut Map<String>) {
-    if o.get("dlss_nr").is_some_and(|v| v.eq_ignore_ascii_case("on")) {
-        out.entry("LARP_DLSS_NR".into()).or_insert_with(|| "1".into());
+pub(super) fn dlss_nr(
+    root: &Path,
+    o: &Map<String>,
+    gpu: &discover::Hardware,
+    out: &mut Map<String>,
+) {
+    if o.get("dlss_nr")
+        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+    {
+        out.entry("LARP_DLSS_NR".into())
+            .or_insert_with(|| "1".into());
     }
     if !out.get("LARP_DLSS_NR").is_some_and(|v| enabled(v)) {
         return;

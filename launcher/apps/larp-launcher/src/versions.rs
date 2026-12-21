@@ -37,7 +37,7 @@ impl Entry {
                 || self
                     .online
                     .as_ref()
-                    .is_some_and(|r| r.asset_url.is_some() && r.asset_sha256.is_some()))
+                    .is_some_and(|r| r.asset_url.is_some() && (r.asset_sha256.is_some() || r.checksums_url.is_some())))
     }
 }
 
@@ -87,7 +87,7 @@ pub fn merge(current: &str, stored: Vec<Stored>, online: Vec<ReleaseInfo>) -> Ve
     }
     for r in online {
         // Only engines this launcher can start are offered.
-        if matches!(check_engine_version(&r.tag), EngineCompat::V07(_)) {
+        if matches!(check_engine_version(&r.tag), EngineCompat::V08(_) | EngineCompat::V07(_)) {
             slot(&r.tag, &|e| e.online = Some(r.clone()));
         }
     }
@@ -191,10 +191,18 @@ pub fn install(
         }
         (None, Some(r)) => {
             let url = r.asset_url.as_ref().context("No package in this release")?;
-            let sha = r
-                .asset_sha256
-                .clone()
-                .context("This release has no checksum, so it cannot be verified")?;
+            let sha = match (&r.asset_sha256, &r.checksums_url) {
+                (Some(sha), _) => sha.clone(),
+                // Larp More Better 0.8 releases may name the package's checksum in SHA256SUMS.txt only.
+                (None, Some(sums)) => {
+                    let text = client.get_bytes(sums, 2 << 20).context("Could not get SHA256SUMS.txt")?;
+                    let text = std::str::from_utf8(&text).context("SHA256SUMS.txt is not text")?;
+                    let name = r.asset_name.as_deref().context("No package in this release")?;
+                    updater::lookup_sha256(&updater::parse_sha256sums(text)?, name)
+                        .context("SHA256SUMS.txt does not list this package, so it cannot be verified")?
+                }
+                (None, None) => bail!("This release has no checksum, so it cannot be verified"),
+            };
             (
                 client.get_with_progress(url, MAX_PACKAGE as usize, progress)?,
                 sha,
@@ -237,6 +245,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn releases_from_1_4_on_are_offered_with_the_earlier_ones() {
+        let release = |tag: &str| ReleaseInfo {
+            tag: tag.into(),
+            version: tag.trim_start_matches('v').into(),
+            notes: String::new(),
+            prerelease: false,
+            html_url: None,
+            asset_name: None,
+            asset_url: None,
+            asset_sha256: None,
+            asset_parts: vec![],
+            checksums_url: None,
+            total_bytes: None,
+            source: None,
+        };
+        let list = merge("1.3.0", vec![], ["v1.5.0", "v1.4.0", "v1.3.0", "v0.7.0-better.9.9"].map(release).into());
+        let offered: Vec<_> = list.iter().filter(|e| e.online.is_some()).map(|e| e.version.as_str()).collect();
+        assert_eq!(offered, ["1.5.0", "1.4.0", "1.3.0", "0.7.0-better.9.9"]);
+    }
+
     fn package(version: &str, files: &[(&str, &str)]) -> Result<Vec<u8>> {
         let manifest = format!("{{\"version\":\"{version}\"}}");
         let mut all = vec![
@@ -274,6 +303,11 @@ mod tests {
                 asset_url: Some("https://example.invalid/a.zip".into()),
                 asset_sha256: Some(format!("{:x}", Sha256::digest(zip))),
                 prerelease: false,
+                html_url: None,
+                asset_parts: vec![],
+                checksums_url: None,
+                total_bytes: None,
+                source: None,
             }),
         }
     }

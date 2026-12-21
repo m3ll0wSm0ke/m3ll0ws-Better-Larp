@@ -2,6 +2,7 @@ use crate::achievements::{AchievementNotice, AchievementSettingsView, Achievemen
 use crate::bundle::BundleNotice;
 use crate::line::Line;
 use crate::settings::{SettingId, Settings, When};
+use crate::truth::PipelineBase;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GamePauseState {
@@ -34,9 +35,12 @@ pub enum ToastKind {
     AutoFixed,
     Undone,
     SettingSaved(SettingId, When),
+    BeerRrEnabled,
     ApplyFailed(SettingId),
     SaveFailed(SettingId),
     BundleCapturing,
+    PresetExported(Line<192>),
+    ExportFailed,
     Bundle(BundleNotice),
     Screenshot(ScreenshotNotice),
     Achievement(AchievementNotice),
@@ -65,7 +69,7 @@ pub enum LockReason {
 impl LockReason {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Override => "Locked by [overrides]",
+            Self::Override => "Overridden by [overrides]",
             Self::Benchmark => "Locked by benchmark",
             Self::Launch => "Locked by launch flag",
         }
@@ -74,18 +78,25 @@ impl LockReason {
 
 /// A multiplayer join code as the menu holds it: fixed size, so a frame allocates nothing (`tests/no_alloc.rs`).
 pub type JoinCode = crate::line::Line<128>;
+/// Saved preset files the Graphics Preset row offers after the five built in.
+pub const SAVED_PRESET_SLOTS: usize = 4;
 
 pub trait OverlayHost {
     fn apply_live_setting(
         &mut self,
         id: SettingId,
-        value: u8,
+        value: u16,
         when: When,
     ) -> Result<When, HostError>;
-    fn persist_setting(&mut self, id: SettingId, value: u8) -> Result<(), HostError>;
-    fn undo_last(&mut self, restored: &[(SettingId, u8)]);
+    fn persist_setting(&mut self, id: SettingId, value: u16) -> Result<(), HostError>;
+    fn undo_last(&mut self, restored: &[(SettingId, u16)]);
     fn current_display_info(&self) -> DisplayInfo;
     fn trigger_toast(&mut self, kind: ToastKind);
+
+    /// The startup pipeline the truth checker resolves sheet values against; `None` shows no banners.
+    fn pipeline_base(&self) -> Option<PipelineBase> {
+        None
+    }
 
     /// When a change to `id` takes effect in this host.
     fn timing(&self, id: SettingId) -> When {
@@ -93,13 +104,24 @@ pub trait OverlayHost {
     }
 
     /// The value the host now holds for `id`, read back after a linked setting changed it.
-    fn current(&self, _id: SettingId) -> Option<u8> {
+    fn current(&self, _id: SettingId) -> Option<u16> {
         None
     }
 
-    /// Asks the host to open its full settings menu; returns whether it will.
-    fn open_full_menu(&mut self) -> bool {
-        false
+    /// Exact display text when `id` holds an off-grid custom value (`!settings.is_known(id)`),
+    /// e.g. `"3600 MB"`, `"90 FPS"`, `"240 nits"`.
+    fn custom_label(&self, _id: SettingId) -> Option<Line<32>> {
+        None
+    }
+
+    /// Names of the saved presets the Graphics Preset row offers after the five built in; empty slots are skipped.
+    fn saved_preset_names(&self) -> [Option<Line<32>>; SAVED_PRESET_SLOTS] {
+        [None; SAVED_PRESET_SLOTS]
+    }
+
+    /// Writes the current settings as a preset file and returns its name.
+    fn export_preset(&mut self) -> Result<Line<192>, HostError> {
+        Err(HostError::Unavailable)
     }
 
     /// Every value the host now holds, read again each time the sheet opens; `None` keeps the sheet's own.

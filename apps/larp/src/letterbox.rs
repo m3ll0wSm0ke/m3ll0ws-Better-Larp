@@ -110,7 +110,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
     let res = larp_core::NATIVE_OUTPUT
         .get()
         .copied()
-        .or_else(larp_hle::settings::requested_resolution);
+        .or_else(larp_hle::settings::effective_resolution);
     if !should_apply(mode, res) {
         if mode == Mode::Off {
             tracing::info!("letterbox: removal disabled by env");

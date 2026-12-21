@@ -1564,7 +1564,7 @@ mod tests {
     #[test]
     fn native_rt_defaults_on_and_gates_non_nvidia_or_opt_out() {
         let raw = std::env::var(crate::perf_flags::RT_NVAPI_NATIVE).ok();
-        assert_eq!(native_rt_requested(), crate::perf_flags::flag_on_default_on(raw.as_deref()));
+        assert_eq!(native_rt_requested(), crate::perf_flags::flag_on_with_default(raw.as_deref(), !crate::host::on_wine()));
         crate::perf_flags::with_forced(crate::perf_flags::RT_NVAPI_NATIVE, false, || {
             assert!(!native_rt_requested());
         });
@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA Blackwell hardware)"]
+    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA hardware)"]
     fn gb202_silicon_verified_cvv_and_oob_queues() {
         use windows::Win32::Graphics::{
             Direct3D::D3D_FEATURE_LEVEL_12_0,

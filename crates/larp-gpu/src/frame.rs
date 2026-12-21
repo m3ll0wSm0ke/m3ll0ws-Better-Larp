@@ -10,6 +10,8 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod settings_facts;
+
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -478,10 +480,13 @@ fn title_with_focus(title: Duration) -> Duration {
     )
 }
 
+const MOST_HOLD_SHORTENING_PER_CENT: u128 = 1;
+
 #[inline]
 fn held_to_vblanks(interval: Duration) -> Duration {
     match VBLANK_HOLD_NS.load(Ordering::Acquire) {
         0 => interval,
+        ns if u128::from(ns) * 100 < interval.as_nanos() * (100 - MOST_HOLD_SHORTENING_PER_CENT) => interval,
         ns => interval.min(Duration::from_nanos(ns)),
     }
 }
@@ -1030,6 +1035,35 @@ pub(crate) mod tests {
         assert_eq!(held, (Duration::from_micros(33_300), Duration::from_micros(33_333), Duration::from_micros(33_300), generation + 1));
         assert_eq!(longer, (Duration::from_micros(33_333), Duration::from_micros(33_333)));
         assert_eq!(released, (Duration::from_micros(33_333), Duration::from_micros(33_333)));
+    }
+
+    #[test]
+    fn a_vblank_hold_far_shorter_than_the_paced_interval_never_speeds_the_schedule_up() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_override = PACING_OVERRIDE_NS.swap(0, Ordering::AcqRel);
+        let focused = WINDOW_FOCUSED.swap(true, Ordering::AcqRel);
+        let old_clock = clock().take();
+        let schedule = |title: Duration, hold: Option<Duration>| {
+            *clock() = Some(Clock::new(Instant::now(), title, 0, 1));
+            hold_to_vblanks(hold);
+            let scheduled = clock_interval();
+            hold_to_vblanks(None);
+            scheduled
+        };
+        let thirty = Duration::from_nanos(33_333_333);
+        let two_at_240 = Duration::from_nanos(8_325_000);
+        let stale = schedule(thirty, Some(two_at_240));
+        let matched = schedule(Duration::from_nanos(8_333_333), Some(two_at_240));
+        let at_60 = schedule(thirty, Some(Duration::from_nanos(33_300_000)));
+        let unlimited = schedule(Duration::from_millis(1), None);
+
+        *clock() = old_clock;
+        PACING_OVERRIDE_NS.store(old_override, Ordering::Release);
+        WINDOW_FOCUSED.store(focused, Ordering::Release);
+        assert_eq!(stale, thirty);
+        assert_eq!(matched, two_at_240);
+        assert_eq!(at_60, Duration::from_nanos(33_300_000));
+        assert_eq!(unlimited, Duration::from_millis(1));
     }
 
     #[test]

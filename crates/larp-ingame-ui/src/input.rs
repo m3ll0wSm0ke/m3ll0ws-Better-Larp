@@ -201,12 +201,17 @@ pub enum Action {
     NextTab,
     FixOrUndo,
     ToggleMode,
-    FullMenu,
     Scroll(i8),
     Click { x: f32, y: f32, displayed: Stamp },
     Hover { x: f32, y: f32 },
     Device(Device),
+    Search,
+    Type(u8),
 }
+
+/// The backspace byte [`Action::Type`] carries to remove the query's last character.
+pub const BACKSPACE: u8 = 0x08;
+const SLASH: u8 = 0xBF;
 
 const ACTIONS: usize = 8;
 
@@ -291,6 +296,7 @@ pub struct Routed {
 pub struct RouteCtx {
     pub sheet_open: bool,
     pub pause: GamePauseState,
+    pub searching: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +411,17 @@ fn pad_dir(b: PadButton) -> Option<Dir> {
         PadButton::DpadDown => Some(Dir::Down),
         PadButton::DpadLeft => Some(Dir::Left),
         PadButton::DpadRight => Some(Dir::Right),
+        _ => None,
+    }
+}
+
+fn typed(key: Key) -> Option<u8> {
+    match key {
+        Key::M => Some(b'm'),
+        Key::X => Some(b'x'),
+        Key::Other(code @ 0x41..=0x5A) => Some(code.to_ascii_lowercase()),
+        Key::Other(code @ (0x30..=0x39 | 0x20 | BACKSPACE)) => Some(code),
+        Key::Other(0xBD) => Some(b'-'),
         _ => None,
     }
 }
@@ -663,18 +680,24 @@ impl InputController {
                 out.push(Action::CycleHud);
                 return Verdict::Consume;
             }
-            Key::F10 if ctx.sheet_open || ctx.pause.allows_sheet() => {
+            Key::F10 | Key::ShiftF10 if ctx.sheet_open || ctx.pause.allows_sheet() => {
                 out.push(Action::ToggleSheet);
-                return Verdict::Consume;
-            }
-            Key::ShiftF10 if ctx.sheet_open || ctx.pause.allows_sheet() => {
-                out.push(Action::FullMenu);
                 return Verdict::Consume;
             }
             _ => {}
         }
         if !ctx.sheet_open {
             return Verdict::Pass;
+        }
+        if ctx.searching
+            && let Some(c) = typed(key)
+        {
+            out.push(Action::Type(c));
+            return Verdict::Consume;
+        }
+        if key == Key::Other(SLASH) {
+            out.push(Action::Search);
+            return Verdict::Consume;
         }
         if let Some(d) = key_dir(key) {
             out.push(Action::Nav(d));
@@ -886,14 +909,17 @@ mod tests {
     const PLAYING: RouteCtx = RouteCtx {
         sheet_open: false,
         pause: GamePauseState::Playing,
+        searching: false,
     };
     const OPEN: RouteCtx = RouteCtx {
         sheet_open: true,
         pause: GamePauseState::Playing,
+        searching: false,
     };
     const PAUSED: RouteCtx = RouteCtx {
         sheet_open: false,
         pause: GamePauseState::NativePauseMenu,
+        searching: false,
     };
 
     fn pad(t: f64, button: PadButton, down: bool) -> InputEvent {
@@ -1217,6 +1243,7 @@ mod tests {
             let ctx = RouteCtx {
                 sheet_open: false,
                 pause,
+                searching: false,
             };
             let mut c = InputController::new();
             let (r, a) = c.route(key(0.0, Key::F10, true), ctx);
@@ -1260,18 +1287,19 @@ mod tests {
     }
 
     #[test]
-    fn shift_f10_asks_for_the_full_menu_open_or_closed_and_never_toggles() {
+    fn shift_f10_toggles_the_drawer_like_f10() {
         for ctx in [PLAYING, OPEN, PAUSED] {
             let mut c = InputController::new();
             let (r, a) = c.route(key(0.0, Key::ShiftF10, true), ctx);
             assert_eq!(r.verdict, Verdict::Consume);
-            assert_eq!(a.as_slice(), &[Action::FullMenu]);
-            assert_eq!(toggles(&a), 0);
+            assert_eq!(a.as_slice(), &[Action::ToggleSheet]);
+            assert_eq!(toggles(&a), 1);
             assert_eq!(verdict(&mut c, key(0.1, Key::ShiftF10, false), ctx), Verdict::Consume);
         }
         let cutscene = RouteCtx {
             sheet_open: false,
             pause: GamePauseState::Cutscene,
+            searching: false,
         };
         let mut c = InputController::new();
         let (r, a) = c.route(key(0.0, Key::ShiftF10, true), cutscene);

@@ -917,7 +917,10 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
         return true;
     }
     let full_path_lower = full_path.to_ascii_lowercase();
-    (full_path_lower.contains("\\models\\dlssg\\") || full_path_lower.contains("/models/dlssg/"))
+    (full_path_lower.contains("\\models\\dlssg\\")
+        || full_path_lower.contains("/models/dlssg/")
+        || full_path_lower.contains("\\models\\dlss_g\\")
+        || full_path_lower.contains("/models/dlss_g/"))
         && file_name_lower.ends_with(".bin")
 }
 
@@ -1677,5 +1680,46 @@ mod tests {
             ("ota_b", true, None),
         ];
         assert_eq!(retain_newest_ota_providers(unversioned), vec!["local_dll", "ota_a"]);
+    }
+
+    #[test]
+    fn is_dlssg_provider_path_matches_both_dlssg_and_dlss_g_ota_folders() {
+        assert!(is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\20316672\files\160_E658700.bin",
+            "160_E658700.bin",
+        ));
+        assert!(is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss_g\versions\20316672\files\160_E658700.bin",
+            "160_E658700.bin",
+        ));
+        assert!(is_dlssg_provider_path(
+            "/ProgramData/NVIDIA/NGX/models/dlss_g/versions/20316672/files/160_E658700.bin",
+            "160_E658700.bin",
+        ));
+        assert!(!is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\20316672\files\160_E658700.bin",
+            "160_E658700.bin",
+        ));
+    }
+
+    #[test]
+    fn summarize_providers_ignores_older_versioned_gate_missing_when_newest_is_unlocked() {
+        let summary = summarize_providers(&[
+            (Some([310, 9, 16, 0]), ProviderVerdict::Unlocked { max_gen: 3 }),
+            (Some([310, 2, 1, 0]), ProviderVerdict::GateMissing),
+        ])
+        .expect("summary");
+        assert!(summary.patched);
+        assert!(!summary.missing);
+        assert_eq!(summary.max_gen, 3);
+
+        // Unknown-version loaded provider with missing gate conservatively holds patched = false.
+        let unknown_ver = summarize_providers(&[
+            (Some([310, 9, 16, 0]), ProviderVerdict::Unlocked { max_gen: 3 }),
+            (None, ProviderVerdict::GateMissing),
+        ])
+        .expect("summary");
+        assert!(!unknown_ver.patched);
+        assert!(unknown_ver.missing);
     }
 }

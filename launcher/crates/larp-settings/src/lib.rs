@@ -3,9 +3,6 @@ pub use semver;
 pub use serde_json::Value;
 use sha2::{Digest, Sha256};
 pub type Map<T> = std::collections::BTreeMap<String, T>;
-/// Shared with the engine: one preset table for the launcher and the game's menu.
-#[path = "../../../../crates/larp-hle/src/settings/graphics_presets.rs"]
-pub mod graphics_presets;
 pub mod schema;
 pub use schema::*;
 pub fn digest(data: &[u8]) -> String {
@@ -85,6 +82,7 @@ pub mod conflicts;
 pub mod legacy;
 pub mod lmb_config;
 pub mod pacing;
+pub mod preset_io;
 pub mod resolve;
 pub mod restart;
 pub mod store;

@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -141,12 +141,10 @@ pub enum Generator {
     Mvfg,
     /// DittoSR's, through its runtime, on the same path as AMD's.
     Ditto,
-    /// Streamline drives the generated frames and its swap chain presents them.
-    Skodar,
 }
 
 impl Generator {
-    const ALL: [Generator; 5] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Skodar];
+    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
 
     fn index(self) -> usize {
         self as usize
@@ -158,7 +156,6 @@ impl Generator {
             Generator::Fsr => "FSR",
             Generator::Mvfg => "MVFG",
             Generator::Ditto => "DittoSR",
-            Generator::Skodar => "Skodar",
         }
     }
 
@@ -175,7 +172,7 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 5 Skodar, 0 the default.
+/// 4 DittoSR, 0 the default (legacy 5 Skodar aliases 1 DLSS / unified Streamline).
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 static AWAITED_GENERATOR: AtomicU32 = AtomicU32::new(0);
@@ -184,7 +181,7 @@ static AWAITED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// each generates to one of the title's, or why it is not there.
 /// (`crate::mfg::effective_max_generated` is applied dynamically so late
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
-static OFFERED: [OnceLock<Result<u32, String>>; 5] = [const { OnceLock::new() }; 5];
+static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -192,7 +189,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
 static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
-static GAVE_UP: [OnceLock<String>; 5] = [const { OnceLock::new() }; 5];
+static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// Frame generation does without [`prepare`] only where the layer does not
 /// answer the title's upscaler.
@@ -213,12 +210,6 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    if generator == Generator::Skodar {
-        if !crate::dlss::on() {
-            return Err(NO_UPSCALER.to_owned());
-        }
-        return crate::skodar::offered().map(|most| most.clamp(1, MOST_GENERATED));
-    }
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
     Ok(match generator {
         Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
@@ -226,10 +217,10 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     })
 }
 
-/// The generator [`ask_generator`] named; DLSS, named or by default, gives way
-/// to FSR where only FSR can generate (RTX 20 and 30, AMD, Intel), unless
-/// Streamline presents (an unlocker let DLSS through).
-fn chosen() -> Generator {
+/// The generator [`ask_generator`] named; unless it named one (Auto), DLSS where
+/// it can generate (or Streamline presents), else FSR where it can. DLSS 5 can
+/// still hand DLSS's frame generation to FSR (below).
+pub fn chosen() -> Generator {
     let named = chosen_from(
         ASKED_GENERATOR.load(Relaxed),
         can(Generator::Dlss) || crate::slfg::live(),
@@ -253,10 +244,10 @@ fn chosen() -> Generator {
 
 fn chosen_from(asked: u32, dlss: bool, fsr: bool) -> Generator {
     match asked {
+        1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        5 if !framewarp::wanted() => Generator::Skodar,
         _ if !dlss && fsr => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -265,10 +256,13 @@ fn chosen_from(asked: u32, dlss: bool, fsr: bool) -> Generator {
 #[cfg(test)]
 #[test]
 fn dlss_gives_way_to_fsr_only_where_the_card_cannot_run_it() {
-    for asked in [0, 1] {
-        assert_eq!(chosen_from(asked, false, true), Generator::Fsr, "RTX 30, asked {asked}");
-        assert_eq!(chosen_from(asked, true, true), Generator::Dlss, "RTX 40, asked {asked}");
-        assert_eq!(chosen_from(asked, false, false), Generator::Dlss, "nothing there, asked {asked}");
+    // Auto (Larp More Better 0.8's default backend).
+    assert_eq!(chosen_from(0, false, true), Generator::Fsr, "RTX 30, auto");
+    assert_eq!(chosen_from(0, true, true), Generator::Dlss, "RTX 40, auto");
+    assert_eq!(chosen_from(0, false, false), Generator::Dlss, "nothing there, auto");
+    // DLSS picked by name stays DLSS, as in 0.8.
+    for (dlss, fsr) in [(false, true), (true, true), (false, false)] {
+        assert_eq!(chosen_from(1, dlss, fsr), Generator::Dlss, "{dlss} {fsr}");
     }
     assert_eq!(chosen_from(2, true, true), Generator::Fsr);
     assert_eq!(chosen_from(3, false, true), Generator::Mvfg);
@@ -301,7 +295,11 @@ fn awaits_restart(proxied: bool, awaited: u32, asked: u32) -> bool {
 
 fn generator_code(which: Option<u32>) -> u32 {
     match which {
-        Some(n @ (1..=5)) => n,
+        Some(n @ (1..=4)) => n,
+        // Legacy `skodar` (choice 5) aliases unified Streamline DLSS-G (`Generator::Dlss`).
+        Some(5) => 1,
+        // Intel XeSS FG (choice 6) owns the swap chain via `crate::xefg` and is distinct from DLSS.
+        Some(6) => 6,
         _ => 0,
     }
 }
@@ -328,23 +326,35 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     let count = count.min(MOST_GENERATED);
-    if ASKED.swap(count, Relaxed) != count {
+    let prev = ASKED.swap(count, Relaxed);
+    if crate::xefg::presents() {
+        crate::xefg::ask_live(count);
+    }
+    if prev != count {
         crate::hudless::update_wanted();
+        if count == 0 {
+            invalidate_inputs(false);
+        }
     }
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; legacy 5 Skodar
+/// aliases unified Streamline DLSS-G; `None`: the default, DLSS where it can
+/// generate, else FSR), from any thread at any time; taken at the title's next
+/// present.
 pub fn ask_generator(which: Option<u32>) {
+    if which == Some(5) {
+        static SAID_SKODAR: Once = Once::new();
+        SAID_SKODAR.call_once(|| {
+            tracing::info!("frame generation: 'skodar' is retired and now aliases the unified Streamline DLSS-G backend");
+        });
+    }
+    let code = generator_code(which);
     AWAITED_GENERATOR.store(0, Relaxed);
-    ASKED_GENERATOR.store(generator_code(which), Relaxed);
-}
-
-/// Skodar owns the swap chain and must be selected before device creation.
-pub fn skodar_asked() -> bool {
-    ASKED_GENERATOR.load(Relaxed) == Generator::Skodar as u32 + 1 && !framewarp::wanted()
+    if ASKED_GENERATOR.swap(code, Relaxed) != code {
+        invalidate_inputs(true);
+    }
 }
 
 pub fn dlss_generator_selected() -> bool {
@@ -379,10 +389,13 @@ fn only_the_default_or_dlss_generator_takes_streamline_by_default() {
 #[cfg(test)]
 #[test]
 fn only_a_generator_other_than_dlss_crosses_the_streamline_proxy() {
-    for which in [None, Some(0), Some(Generator::Dlss as u32 + 1), Some(6)] {
+    for which in [None, Some(0), Some(Generator::Dlss as u32 + 1), Some(5), Some(7)] {
         assert!(!generator_crosses_presenter(true, which), "{which:?}");
         assert!(!generator_crosses_presenter(false, which), "{which:?}");
     }
+    // XeSS FG (choice 6) is distinct from DLSS and crosses the Streamline proxy.
+    assert!(generator_crosses_presenter(true, Some(6)));
+    assert!(!generator_crosses_presenter(false, Some(6)));
     for generator in Generator::ALL.into_iter().filter(|g| *g != Generator::Dlss) {
         let which = Some(generator as u32 + 1);
         assert!(generator_crosses_presenter(true, which), "{}", generator.name());
@@ -425,13 +438,11 @@ fn streamline_is_asked_for_no_frames_once_another_generator_is_selected() {
         return;
     }
     ASKED.store(2, Relaxed);
-    for (generator, of_dlss) in [(None, 2), (Some(1), 2), (Some(2), 0), (Some(3), 0), (Some(4), 0), (Some(5), 0), (Some(1), 2)] {
+    for (generator, of_dlss) in [(None, 2), (Some(1), 2), (Some(2), 0), (Some(3), 0), (Some(4), 0), (Some(5), 2), (Some(1), 2)] {
         ask_generator(generator);
         assert_eq!((asked(), asked_of_dlss()), (2, of_dlss), "{generator:?}");
     }
 }
-
-pub(crate) const SKODAR_BUFFERS: u32 = 3;
 
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
@@ -471,7 +482,6 @@ pub fn status() -> String {
             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
-            Generator::Skodar => format!("Skodar {}x (Streamline swap chain)", count + 1),
         }
     };
     if asked > most {
@@ -685,6 +695,32 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+#[derive(Clone, Copy)]
+pub(crate) struct TitleFrameInputs {
+    camera: Option<Camera>,
+    late_input: Option<framewarp::Input>,
+}
+
+impl TitleFrameInputs {
+    pub(crate) fn capture() -> Self {
+        Self {
+            camera: CAMERA_SOURCE.get().and_then(|read| read()),
+            late_input: framewarp::sample(),
+        }
+    }
+
+    pub(crate) fn replay<T>(self, run: impl FnOnce() -> T) -> T {
+        let previous = TITLE_FRAME_INPUTS.replace(Some(self));
+        let result = run();
+        TITLE_FRAME_INPUTS.set(previous);
+        result
+    }
+}
+
+thread_local! {
+    static TITLE_FRAME_INPUTS: std::cell::Cell<Option<TitleFrameInputs>> = const { std::cell::Cell::new(None) };
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
@@ -704,7 +740,6 @@ pub fn prepare() -> Vec<String> {
             Generator::Fsr => available_fsr(),
             Generator::Mvfg => available_mvfg(),
             Generator::Ditto => available_ditto(),
-            Generator::Skodar => crate::skodar::offered(),
         });
         let found = offered_by(generator);
         let name = generator.name();
@@ -713,7 +748,7 @@ pub fn prepare() -> Vec<String> {
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
                 match generator {
-                    Generator::Dlss | Generator::Mvfg | Generator::Ditto | Generator::Skodar => String::new(),
+                    Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
@@ -759,9 +794,16 @@ fn available_dlss() -> Result<u32, String> {
         return Err(format!("frame generation needs a newer driver (at least {:?}.{:?})", driver.0, driver.1));
     }
     if available != Some(1) {
+        let legacy_hint = if matches!(crate::mfg::arch(), crate::mfg::Arch::AmpereTuring)
+            && !crate::mfg::external_loaded()
+        {
+            "; RTX 20/30 lacks hardware DLSS Frame Generation — switch to FSR FG, XeSS FG, MVFG, or enable external MFG Unlocker with Streamline"
+        } else {
+            ""
+        };
         return Err(format!(
             "frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult \
-             {}; the model nvngx_dlssg.dll is looked for in {})",
+             {}; the model nvngx_dlssg.dll is looked for in {}{legacy_hint})",
             init_result_text(init_result),
             models_place(crate::dlss::model_folder().is_some())
         ));
@@ -1068,6 +1110,7 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    pub synced_view: Option<View>,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -1094,17 +1137,136 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    synced_view: Option<View>,
     late_input: Option<framewarp::Input>,
     /// Which dispatch they are of, counted while neural rendering reads them at the present (`crate::nr::present`).
     serial: u64,
     nr_epoch: u64,
 }
 
+/// Copy-slot pool for depth + motion vectors (`COPY_SLOTS = 12` matches Vodka
+/// headroom for record-ahead lists, submitted inputs, and Streamline/pacer holds).
+const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<VecDeque<Arc<InputCopies>>> = Mutex::new(VecDeque::new());
-const MAX_COPIES: usize = 8;
 
-static SKODAR_COPIES: Mutex<VecDeque<Arc<InputCopies>>> = Mutex::new(VecDeque::new());
-const MAX_SKODAR_COPIES: usize = 8;
+// Deferred retirement and capture epochs (ported from Vodka #2918 / 0e53bc9).
+// `PENDING` serializes queue changes and publication; `COPIES` never nests with
+// `PENDING`. A recorder thread may outlive an FG toggle-off or generator switch.
+static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_DIRTY: AtomicBool = AtomicBool::new(false);
+static TRIM: AtomicBool = AtomicBool::new(false);
+
+fn current_inputs<'a, T>(lock: &'a Mutex<T>, epoch: &AtomicU64, captured: u64) -> Option<MutexGuard<'a, T>> {
+    let guard = held(lock);
+    (epoch.load(Acquire) == captured).then_some(guard)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Stale,
+    Accepted,
+}
+
+fn publish_current<T>(
+    lock: &Mutex<T>,
+    epoch: &AtomicU64,
+    captured: u64,
+    demand: impl FnOnce() -> bool,
+    publish: impl FnOnce(&mut T),
+) -> Publication {
+    let Some(mut guard) = current_inputs(lock, epoch, captured) else {
+        return Publication::Stale;
+    };
+    if !demand() {
+        return Publication::Stale;
+    }
+    publish(&mut guard);
+    Publication::Accepted
+}
+
+fn shared_inputs() -> bool {
+    crate::xefg::presents() || framewarp::wanted() || crate::mv_flicker::enabled()
+}
+
+fn keep_inputs(boundary: bool, active: bool, shared: bool, requested: u32) -> bool {
+    active || shared || (!boundary && requested != 0)
+}
+
+/// Invalidates in-flight/pending input capture across an FG toggle-off,
+/// generator boundary, or resize: bumps `INPUT_EPOCH` (`Release`) so stale
+/// pre-toggle recorder submissions never publish inputs after toggle-off, clears
+/// `PENDING`/`SUBMITTED`, and arms lazy `COPIES` trimming.
+pub(crate) fn invalidate_inputs(boundary: bool) {
+    let mut pending = held(&PENDING);
+    let active = generated_each() != 0 || native_armed();
+    let requested = asked();
+    if keep_inputs(boundary, active, shared_inputs(), requested) {
+        return;
+    }
+    if !CAPTURE_DIRTY.swap(false, Acquire) && !boundary {
+        return;
+    }
+    INPUT_EPOCH.fetch_add(1, Release);
+    let old = std::mem::take(&mut *pending);
+    PENDING_ANY.store(false, Relaxed);
+    let submitted = held(&SUBMITTED).take();
+    held(&SL_EARLIER).take();
+    WATCHDOG_RESET_PENDING.store(true, Release);
+    TRIM.store(true, Release);
+    drop(pending);
+    drop((old, submitted));
+}
+
+fn trim_copies<T: Send + 'static>(
+    pool: &Mutex<VecDeque<Arc<T>>>,
+    retry: &AtomicBool,
+    idle: impl FnOnce() -> bool,
+    retire_fn: impl FnOnce(Vec<Arc<T>>),
+) {
+    let mut guard = match pool.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    if !idle() {
+        return;
+    }
+    let mut detached = Vec::new();
+    let mut kept = VecDeque::with_capacity(guard.len());
+    while let Some(pair) = guard.pop_front() {
+        if Arc::strong_count(&pair) == 1 {
+            detached.push(pair);
+        } else {
+            kept.push_back(pair);
+        }
+    }
+    *guard = kept;
+    retry.store(!guard.is_empty(), Release);
+    drop(guard);
+    if !detached.is_empty() {
+        retire_fn(detached);
+    }
+}
+
+/// Lazily trims idle `COPIES` textures (retiring them cleanly off-lock via
+/// `host::retire`) whenever FG stays off and no shared consumer wants inputs.
+pub(crate) fn clean_idle_inputs() {
+    if generated_each() != 0 || native_armed() || shared_inputs() || asked() != 0 {
+        return;
+    }
+    if CAPTURE_DIRTY.load(Acquire) {
+        invalidate_inputs(false);
+    }
+    if TRIM.load(Acquire) {
+        let epoch = INPUT_EPOCH.load(Acquire);
+        trim_copies(
+            &COPIES,
+            &TRIM,
+            || INPUT_EPOCH.load(Acquire) == epoch && !wants_inputs() && asked() == 0,
+            |detached| crate::host::retire(detached),
+        );
+    }
+}
 
 fn format_bytes_per_pixel(fmt: i32) -> u64 {
     match fmt {
@@ -1116,11 +1278,9 @@ fn format_bytes_per_pixel(fmt: i32) -> u64 {
     }
 }
 
-/// Estimated VRAM bytes held in `SKODAR_COPIES` (`for_skodar == true`) or
-/// `COPIES` (`for_skodar == false`) for 1 Hz `fg_state` telemetry.
-pub(crate) fn input_copies_vram_bytes(for_skodar: bool) -> u64 {
-    let pool = if for_skodar { &SKODAR_COPIES } else { &COPIES };
-    let set = held(pool);
+/// Estimated VRAM bytes held in `COPIES` for 1 Hz `fg_state` telemetry.
+pub(crate) fn input_copies_vram_bytes() -> u64 {
+    let set = held(&COPIES);
     set.iter()
         .map(|c| {
             c.made_for
@@ -1139,6 +1299,46 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// The last submitted dispatch, until present. `Some(None)` is an explicit
 /// miss: a recovery before that same present cannot reuse pre-miss history.
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
+static SUBMITTED_GEN: AtomicU64 = AtomicU64::new(0);
+/// Tracks whether any newly submitted frame (or missed upscale / invalidation) carried a reset
+/// since the last watchdog observation, independent of `carry_reset` on `SUBMITTED` (which stays
+/// sticky when FG is off and nobody calls `take_submitted()`).
+static WATCHDOG_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn watchdog_inputs_from(inputs: &Inputs, submit_gen: u64, reset: bool) -> crate::mv_flicker::WatchdogInputs {
+    crate::mv_flicker::WatchdogInputs {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        hold: inputs.copies.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        planes: inputs.planes,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        submit_gen,
+    }
+}
+
+fn note_watchdog_submitted_reset(incoming_reset: bool) {
+    if incoming_reset {
+        WATCHDOG_RESET_PENDING.store(true, Release);
+    }
+}
+
+fn take_watchdog_reset() -> bool {
+    WATCHDOG_RESET_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Non-destructively peeks the most recently submitted depth + motion-vector inputs for
+/// `crate::mv_flicker` without ever consuming `SUBMITTED`.
+pub(crate) fn peek_submitted_for_watchdog() -> Option<crate::mv_flicker::WatchdogInputs> {
+    let guard = held(&SUBMITTED);
+    let inputs = guard.as_ref()?.as_ref()?;
+    let submit_gen = SUBMITTED_GEN.load(Acquire);
+    let reset = take_watchdog_reset();
+    Some(watchdog_inputs_from(inputs, submit_gen, reset))
+}
 
 fn take_submitted() -> Option<Inputs> {
     held(&SUBMITTED).take().flatten()
@@ -1208,18 +1408,26 @@ fn wants_inputs() -> bool {
 
 fn others_want_inputs() -> bool {
     generated_each() != 0
-        || ((native_armed() || crate::slfg::live() || (skodar_asked() && crate::skodar::ready())) && asked() != 0)
-        || crate::xefg::presents()
-        || framewarp::wanted()
+        || ((native_armed() || crate::slfg::live()) && asked() != 0)
+        || shared_inputs()
+}
+
+fn capture_epoch() -> Option<u64> {
+    let epoch = INPUT_EPOCH.load(Acquire);
+    if !wants_inputs() {
+        return None;
+    }
+    CAPTURE_DIRTY.store(true, Release);
+    Some(epoch)
 }
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
-static GENERATED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
-static FAILED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
@@ -1229,7 +1437,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
-static FEATURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -1250,13 +1458,12 @@ fn take_pooled<T>(set: &mut VecDeque<Arc<T>>, limit: usize, fits: impl Fn(&T) ->
     if set.len() >= limit { Pooled::Full } else { Pooled::Room }
 }
 
-fn copies_refused(for_skodar: bool, limit: usize) {
+fn copies_refused(limit: usize) {
     COPIES_REFUSED.fetch_add(1, Relaxed);
     static SAID: Once = Once::new();
     SAID.call_once(|| {
         tracing::warn!(
             limit,
-            skodar = for_skodar,
             "frame generation: every copy of depth and motion vectors is still in flight, so this frame goes without generated frames"
         );
     });
@@ -1297,17 +1504,20 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 
 /// Our copies for a depth and a motion vector texture of the title: the
 /// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let for_skodar = skodar_asked() && crate::skodar::ready();
-    let (pool, limit) = if for_skodar { (&SKODAR_COPIES, MAX_SKODAR_COPIES) } else { (&COPIES, MAX_COPIES) };
-    let mut set = held(pool);
+    let mut set = current_inputs(&COPIES, &INPUT_EPOCH, epoch)?;
+    if !wants_inputs() {
+        return None;
+    }
+    // Arm lazy trim before reusing or allocating so a toggle-off always reclaims idle slots.
+    TRIM.store(true, Release);
     let keys = [depth_key, vectors_key];
-    match take_pooled(&mut set, limit, |c| c.made_for == keys) {
+    match take_pooled(&mut set, COPY_SLOTS, |c| c.made_for == keys) {
         Pooled::Reused(copies) => return Some(copies),
         Pooled::Full => {
-            copies_refused(for_skodar, limit);
+            copies_refused(COPY_SLOTS);
             return None;
         }
         Pooled::Room => {}
@@ -1343,16 +1553,16 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline (`crate::slfg`) and Intel XeSS FG (`crate::xefg`) tag the same copies.
-    if !wants_inputs() {
-        return;
-    }
-    let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
-        pending_input(title_list, None);
+    let Some(epoch) = capture_epoch() else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else {
-        pending_input(title_list, None);
+    let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+        pending_input(epoch, title_list, None);
+        return;
+    };
+    let Some(copies) = input_copies(epoch, depth, vectors) else {
+        pending_input(epoch, title_list, None);
         return;
     };
     const COPY_SOURCE: u32 = 0x800;
@@ -1404,32 +1614,35 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        late_input: framewarp::sample(),
+        synced_view: d.synced_view,
+        camera: TITLE_FRAME_INPUTS.get().map_or_else(|| CAMERA_SOURCE.get().and_then(|read| read()), |inputs| inputs.camera),
+        late_input: TITLE_FRAME_INPUTS.get().map_or_else(framewarp::sample, |inputs| inputs.late_input),
         serial: SERIAL.fetch_add(1, Relaxed) + 1,
         nr_epoch: crate::nr::present::epoch(),
     };
-    pending_input(title_list, Some(inputs));
+    pending_input(epoch, title_list, Some(inputs));
 }
 
 /// Replaces inputs from an earlier dispatch on `title_list` with a miss marker,
 /// clearing the submitted slot only if the list actually reaches submission.
 pub(crate) fn missed_upscale(title_list: Option<This>) {
-    if let Some(title_list) = title_list && wants_inputs() {
-        pending_input(title_list, None);
+    if let Some(title_list) = title_list && let Some(epoch) = capture_epoch() {
+        pending_input(epoch, title_list, None);
     }
 }
 
-fn pending_input(title_list: This, mut inputs: Option<Inputs>) {
-    let key = title_list as usize;
+fn pending_input(epoch: u64, title_list: This, mut inputs: Option<Inputs>) {
+    let key = if title_list.is_null() { 0 } else { crate::list::submitted_key(title_list) as usize };
     if key == 0 {
         return;
     }
-    let mut pending = held(&PENDING);
-    let prior = pending.iter_mut().find(|(k, _)| *k == key).map(|(_, item)| item);
-    carry_reset(prior, &mut inputs, |i| &mut i.reset);
-    record_pending(&mut pending, key, inputs);
-    PENDING_ANY.store(true, Relaxed);
+    publish_current(&PENDING, &INPUT_EPOCH, epoch, wants_inputs, |pending| {
+        CAPTURE_DIRTY.store(true, Release);
+        let prior = pending.iter_mut().find(|(k, _)| *k == key).map(|(_, item)| item);
+        carry_reset(prior, &mut inputs, |i| &mut i.reset);
+        record_pending(pending, key, inputs);
+        PENDING_ANY.store(true, Relaxed);
+    });
 }
 
 fn record_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize, inputs: Option<T>) {
@@ -1467,10 +1680,13 @@ pub(crate) fn submitted(lists: &[This]) {
     let mut pending = held(&PENDING);
     for &list in lists {
         if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+            let incoming_reset = inputs.as_ref().map_or(true, |i| i.reset);
+            note_watchdog_submitted_reset(incoming_reset);
             let mut submitted = held(&SUBMITTED);
             // A dispatch (or miss) no present took: its reset still counts.
             carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
             *submitted = Some(inputs);
+            SUBMITTED_GEN.fetch_add(1, Release);
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -1480,6 +1696,7 @@ pub(crate) fn submitted(lists: &[This]) {
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) jitter: [f32; 2],
@@ -1510,6 +1727,7 @@ fn xefg_inputs(i: Inputs) -> XefgInputs {
     XefgInputs {
         depth,
         vectors,
+        render: i.render,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -1628,6 +1846,7 @@ pub(crate) struct View {
     /// Radians.
     pub(crate) fov: f32,
     pub(crate) aspect: f32,
+    pub(crate) synced: bool,
 }
 
 impl View {
@@ -1640,7 +1859,7 @@ impl View {
         Self::of_parts(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
     }
 
-    fn of_parts(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
+    pub(crate) fn of_parts(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1694,11 +1913,159 @@ impl View {
             far: far_clamped,
             fov: fov as f32,
             aspect: aspect as f32,
+            synced: false,
+        })
+    }
+
+    /// Validate the CBV lens against the actual upscale, then retain its
+    /// verified unjittered projection and world eye without a rounded view
+    /// translation. H negates view Z for both the pose and the projection.
+    pub(crate) fn synced(
+        camera: &crate::rrraw::hit::Camera,
+        planes: [f32; 2],
+        fov: f32,
+        render: [u32; 2],
+        depth_inverted: bool,
+        title_jitter: [f32; 2],
+    ) -> Option<Self> {
+        fn reject(check: &'static str, detail: std::fmt::Arguments<'_>) -> Option<View> {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(check, detail = %detail, "LARP_FG_CAMERA=synced rejected CBV camera (said once)");
+            }
+            None
+        }
+
+        if render.contains(&0)
+            || planes.iter().any(|p| p.is_nan())
+            || !fov.is_finite()
+            || !camera.view_to_world.iter().flatten().all(|x| x.is_finite())
+            || !camera.world_to_view.iter().flatten().all(|x| x.is_finite())
+            || !camera.position.iter().all(|x| x.is_finite())
+            || !camera.projection.iter().flatten().all(|x| x.is_finite())
+            || !camera.jitter.iter().all(|x| x.is_finite())
+        {
+            return reject(
+                "nonfinite",
+                format_args!("render={render:?} planes={planes:?} fov={fov}"),
+            );
+        }
+        let cam_jitter = camera.jitter_pixels(render);
+        if !crate::rrraw::hit::jitter_matches(cam_jitter, title_jitter) {
+            return reject(
+                "jitter",
+                format_args!("actual={cam_jitter:?} expected={title_jitter:?} render={render:?}"),
+            );
+        }
+        let mut projection = camera.projection.map(|row| row.map(f64::from));
+        projection[2] = projection[2].map(|p| -p);
+        let (sx, sy, a, b) = (projection[0][0], projection[1][1], projection[2][2], projection[3][2]);
+        let render_aspect = f64::from(render[0]) / f64::from(render[1]);
+        let cam_aspect = if sx > 0.0 && sy > 0.0 { sy / sx } else { f64::NAN };
+        if !(cam_aspect.is_finite() && cam_aspect > 0.1 && cam_aspect < 10.0)
+            || (cam_aspect - render_aspect).abs() > 0.03 * render_aspect
+        {
+            return reject(
+                "aspect",
+                format_args!(
+                    "actual={cam_aspect:.6} expected={render_aspect:.6} sx={sx:.6} sy={sy:.6} render={render:?}"
+                ),
+            );
+        }
+        let near = f64::from(planes[0].min(planes[1]));
+        let far = f64::from(planes[0].max(planes[1]));
+        let Some((expected, _, far_clamped)) = perspective_lh(near, far, f64::from(fov), cam_aspect, depth_inverted)
+        else {
+            return reject(
+                "nonfinite",
+                format_args!("perspective_lh rejected near={near} far={far} fov={fov} aspect={cam_aspect:.6}"),
+            );
+        };
+        let (expected_sx, expected_sy) = (expected[0][0], expected[1][1]);
+        if (sx - expected_sx).abs() > 1e-3 * expected_sx.abs()
+            || (sy - expected_sy).abs() > 1e-3 * expected_sy.abs()
+        {
+            return reject(
+                "sy",
+                format_args!(
+                    "actual=({sx:.6}, {sy:.6}) expected=({expected_sx:.6}, {expected_sy:.6}) fov={fov:.6} aspect={cam_aspect:.6}"
+                ),
+            );
+        }
+        if (projection[2][3] - 1.0).abs() > 1e-5 || projection[3][3].abs() > 1e-5 {
+            return reject(
+                "offdiag",
+                format_args!(
+                    "p[2][3]={} (expected 1.0) p[3][3]={} (expected 0.0)",
+                    projection[2][3], projection[3][3]
+                ),
+            );
+        }
+        for (r, row) in projection.iter().enumerate() {
+            for (c, &actual) in row.iter().enumerate() {
+                if matches!((r, c), (0, 0) | (1, 1) | (2, 2) | (2, 3) | (3, 2) | (3, 3)) {
+                    continue;
+                }
+                if actual.abs() > 1e-4 {
+                    return reject("offdiag", format_args!("p[{r}][{c}]={actual} expected=0.0"));
+                }
+            }
+        }
+        let (expected_a, expected_b) = (expected[2][2], expected[3][2]);
+        let b_ok = b.abs() > 1e-12 && (b - expected_b).abs() <= 1e-3 * expected_b.abs();
+        let a_matches_expected = (a - expected_a).abs() <= 1e-3 * expected_a.abs().max(1e-3);
+        let a_matches_infinite_rz = depth_inverted && a.abs() <= 1e-4 && (b - near).abs() <= 1e-3 * near;
+        if !b_ok || !(a_matches_expected || a_matches_infinite_rz) {
+            return reject(
+                "depth",
+                format_args!(
+                    "actual=(a={a:.6e}, b={b:.6e}) expected=(a={expected_a:.6e}, b={expected_b:.6e}) near={near:.6e} far={far:.6e} inv={depth_inverted}"
+                ),
+            );
+        }
+        let from_clip = [
+            [1.0 / sx, 0.0, 0.0, 0.0],
+            [0.0, 1.0 / sy, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / b],
+            [0.0, 0.0, 1.0, -a / b],
+        ];
+        if !from_clip.iter().flatten().all(|v| v.is_finite()) {
+            return reject("nonfinite", format_args!("from_clip nonfinite sx={sx} sy={sy} a={a} b={b}"));
+        }
+        let mut to_world = camera.view_to_world.map(|row| row.map(f64::from));
+        to_world[2] = to_world[2].map(|x| -x);
+        to_world[3][..3].copy_from_slice(&camera.position.map(f64::from));
+        let mut from_world = camera.world_to_view.map(|row| row.map(f64::from));
+        for row in &mut from_world[..3] {
+            row[2] = -row[2];
+        }
+        for c in 0..3 {
+            from_world[3][c] = -(0..3).map(|r| to_world[3][r] * from_world[r][c]).sum::<f64>();
+        }
+        Some(View {
+            to_world,
+            from_world,
+            to_clip: projection,
+            from_clip,
+            near: near as f32,
+            far: far_clamped,
+            fov,
+            aspect: cam_aspect as f32,
+            synced: true,
         })
     }
 
     /// This camera's clip space to `other`'s.
     pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
+        if self.synced && other.synced {
+            let mut to_world = self.to_world;
+            let mut from_world = other.from_world;
+            for axis in 0..3 {
+                to_world[3][axis] -= other.to_world[3][axis];
+                from_world[3][axis] = 0.0;
+            }
+            return mul(&mul(&self.from_clip, &mul(&to_world, &from_world)), &other.to_clip);
+        }
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
@@ -1713,7 +2080,7 @@ impl View {
 /// World-to-view and unjittered view-to-clip matrices (row-major, row vectors) for DLSS Ray
 /// Reconstruction (`crate::dlss`), or `None` if no matching camera record is available.
 pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
-    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let camera = TITLE_FRAME_INPUTS.get().map_or_else(|| CAMERA_SOURCE.get().and_then(|read| read()), |inputs| inputs.camera)?;
     let view = View::of_parts(&camera, planes, fov, depth_inverted)?;
     Some([single(&view.from_world), single(&view.to_clip)])
 }
@@ -2922,7 +3289,6 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Result<Feature,
         .and_then(|h| h.video_memory_segments()[0])
         .map(|s| s[1]);
     let of = match made.generator {
-        Generator::Skodar => Err(MakeFailed::Refused),
         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
         generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
             generator.library(),
@@ -3462,13 +3828,8 @@ mod give_up_tests {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    {
-        let mut pending = held(&PENDING);
-        pending.clear();
-        PENDING_ANY.store(false, Relaxed);
-    }
-    *held(&SUBMITTED) = None;
-    held(&COPIES).clear();
+    invalidate_inputs(true);
+    clean_idle_inputs();
 }
 
 fn parse_native_tag_drop_grace(raw: Option<&str>) -> u32 {
@@ -3590,7 +3951,6 @@ fn maybe_emit_native_fg_state(
         Generator::Fsr => "fsr",
         Generator::Mvfg => "mvfg",
         Generator::Ditto => "ditto",
-        Generator::Skodar => "skodar",
     };
     let last_err = if generator == Generator::Dlss { LAST_NGX_ERROR.load(Relaxed) } else { 0 };
     let status_owned;
@@ -3614,7 +3974,7 @@ fn maybe_emit_native_fg_state(
     let vram_bytes = NGX_FEATURE_VRAM_BYTES
         .load(Relaxed)
         .saturating_add(pictures_bytes)
-        .saturating_add(input_copies_vram_bytes(false))
+        .saturating_add(input_copies_vram_bytes())
         .saturating_add(crate::hudless::estimated_vram_bytes());
     let snap = crate::slfg::abi::FgStateSnapshot {
         backend,
@@ -3671,12 +4031,12 @@ fn switch(
         } else {
             PENDING_RETIRE.store(false, Relaxed);
         }
-        forget_inputs();
         NATIVE_ARMED.store(false, Relaxed);
         NGX_FEATURE_VRAM_BYTES.store(0, Relaxed);
         LAST_NGX_ERROR.store(0, Relaxed);
         set_generated_each(0);
         RUNNING.store(0, Relaxed);
+        forget_inputs();
         crate::pacing::unpaced!(info, "frame generation: off; the title's frames are presented as they are");
         return 0;
     }
@@ -3824,52 +4184,25 @@ fn present_frame(
         }
     }
     let warp_wanted = framewarp::wanted();
-    // Do NOT return early while Skodar still reports driver-active (`RUNNING == Skodar`)
-    // or while native FG is armed (`native_armed()`, e.g. paused on Map Screen).
-    if asked() == 0
-        && generated_each() == 0
-        && !native_armed()
-        && !warp_wanted
-        && running() != Some(Generator::Skodar)
-    {
+    // Do NOT return early while native FG is armed (`native_armed()`, e.g. paused on Map Screen).
+    if asked() == 0 && generated_each() == 0 && !native_armed() && !warp_wanted {
+        clean_idle_inputs();
         return false;
     }
     let hudless = crate::hudless::presented(&shown.texture);
     let asked_raw = asked();
     let (generator, count) = wanted();
     static CAP: Mutex<Option<DisplayCap>> = Mutex::new(None);
-    let (target, cap_dynamic_target) = if count == 0 {
-        ((generator, 0), None)
+    let target = if count == 0 {
+        (generator, 0)
     } else {
         let mut cap_guard = held(&CAP);
         let cap = cap_guard.get_or_insert_with(DisplayCap::default);
         let limited = cap.limit(swap_chain, count);
-        let dyn_target = if limited == 0 { None } else { cap.dynamic_target() };
-        ((generator, limited), dyn_target)
+        (generator, limited)
     };
-    if target.0 == Generator::Skodar && crate::skodar::ready() {
-        present_skodar(
-            host,
-            swap_chain,
-            (shown, over, hudless),
-            window,
-            format,
-            plain,
-            target,
-            cap_dynamic_target,
-        );
-        return false;
-    }
-    if running() == Some(Generator::Skodar) {
-        if !skodar_off_for_switch() {
-            return false;
-        }
-        crate::reflex::provider_reset();
-        *held(&SKODAR_EARLIER) = None;
-        set_generated_each(0);
-        RUNNING.store(0, Relaxed);
-    }
     if target.1 == 0 && generated_each() == 0 && !native_armed() && !warp_wanted {
+        clean_idle_inputs();
         return false;
     }
     let mut presenting = held(&PRESENTING);
@@ -3950,13 +4283,14 @@ fn present_frame(
         maybe_emit_native_fg_state(generator, asked_raw, each, paused, cur_pic_bytes);
         return out;
     };
-    let recorded_view = streamline_use_camera()
-        .then(|| inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)))
-        .flatten();
-    let has_real_camera = recorded_view.is_some();
-    let Some(view) = recorded_view.or_else(|| {
-        View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted)
-    }) else {
+    let gap = inputs_gap();
+    let title_view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let Some(PresentViews { fg_view: view, has_real_camera, warp_view }) = select_present_views(
+        title_view,
+        inputs.synced_view,
+        || View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted),
+        fg_camera_mode(),
+    ) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -4030,7 +4364,7 @@ fn present_frame(
         picture,
         render: feature_render,
         flags: match generator {
-            Generator::Dlss | Generator::Mvfg | Generator::Skodar => 0,
+            Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
             }
@@ -4060,7 +4394,7 @@ fn present_frame(
     };
     let pic_bytes = p.pictures_bytes();
     let motion = inputs.late_input.map(|input| {
-        let current = framewarp::Stamp { view, input };
+        let current = framewarp::Stamp { view: warp_view, input };
         let prior = p.warp_earlier.replace(current);
         framewarp::Motion::new(prior.unwrap_or(current), current, &mut p.warp_omega, inputs.reset || prior.is_none())
     });
@@ -4120,8 +4454,8 @@ fn present_frame(
             return out;
         }
     }
-    let base_reset = p.anew || inputs.reset || p.earlier.is_none();
-    let earlier = p.earlier.unwrap_or(view);
+    let base_reset = p.anew || inputs.reset || p.earlier.is_none() || gap;
+    let earlier = p.earlier.filter(|_| has_real_camera);
     let mut feature = p.feature.clone().filter(|f| each != 0 && f.made_for == wanted);
     // Drain and release any superseded `NgxFeature` BEFORE creating the replacement
     // so two ~800 MB NGX heaps never overlap in VRAM (`FreeMemOnReleaseFeature = 1`).
@@ -4165,14 +4499,17 @@ fn present_frame(
     let mut prepared = false;
     let mut reset = base_reset;
     let generated_slice = &pictures.generated[..each as usize];
-    let identity_m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let mut burst_copy: Option<crate::bug_bundle::BurstCopy> = None;
+    let mut mvf_ticket: Option<crate::mv_flicker::PresentTicket> = None;
+    let mvf_submit_gen = SUBMITTED_GEN.load(Acquire);
+    let mvf_present_seq = crate::qa_remote::present_seq().wrapping_add(1);
     let slot_read = p.batches[slot].as_ref().map_or(0, |b| b.read);
     let after_shown = slot_read.max(p.warp_read);
     let run_outcome = p.run(host, after_shown, |list| {
         if each != 0 && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().and_then(Result::ok);
+            reset |= feature.is_some();
         }
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
@@ -4245,14 +4582,7 @@ fn present_frame(
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
-                        let (clip_to_earlier, earlier_to_clip) = if has_real_camera {
-                            (
-                                single(&view.clip_to_clip_of(&earlier)),
-                                single(&earlier.clip_to_clip_of(&view)),
-                            )
-                        } else {
-                            (identity_m, identity_m)
-                        };
+                        let [clip_to_earlier, earlier_to_clip] = fg_reprojection(&view, earlier.as_ref(), reset);
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
@@ -4360,10 +4690,40 @@ fn present_frame(
                     )]);
                 }
             }
+            if crate::mv_flicker::enabled() {
+                let mvf_in = watchdog_inputs_from(&inputs, mvf_submit_gen, inputs.reset | take_watchdog_reset());
+                let (mvf_color, mvf_state, mvf_fmt) = if let Some(h) = ordinary_hudless {
+                    let hd = h.GetDesc();
+                    if hd.Width == u64::from(size[0]) && hd.Height == size[1] {
+                        (h, D3D12_RESOURCE_STATE_COPY_DEST, hd.Format)
+                    } else {
+                        (&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, format)
+                    }
+                } else {
+                    (&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, format)
+                };
+                mvf_ticket = crate::mv_flicker::record_present(
+                    host,
+                    list,
+                    mvf_color,
+                    mvf_state,
+                    size,
+                    mvf_fmt,
+                    title_frame,
+                    mvf_present_seq,
+                    Some(&mvf_in),
+                );
+            }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
         true
     });
+    if run_outcome.submitted() {
+        crate::mv_flicker::commit_direct_fence(mvf_ticket, p.fence.clone(), p.sent);
+    } else {
+        crate::mv_flicker::abort_ticket(mvf_ticket);
+    }
+    crate::mv_flicker::drain_completed(crate::host::finished());
     // What the list names, until it has run.
     if !prepared && let Some(warp) = warp.as_mut() {
         warp.invalidate();
@@ -4536,408 +4896,6 @@ fn bare_used_allows_no_ui(warp_wanted: bool) -> bool {
     warp_wanted && framewarp::with_fg()
 }
 
-/// Skodar: the camera of the last frame given to Streamline (for how the
-/// camera moved to the next); our lists for the colour without the
-/// interface; and the textures it is drawn into, taken in turn (as the input
-/// copies: Streamline reads them after the present) with the size and format
-/// they were made for.
-// Keep the submitted tags alive across the driver's asynchronous presents
-// (bounded to 2 prior presents + current = 3 in flight, matching SKODAR_BUFFERS = 3).
-const SKODAR_KEEP: usize = 2;
-type SkodarTags = (
-    Arc<InputCopies>,
-    Option<Arc<ID3D12Resource>>,
-    Option<ID3D12Resource>,
-    Option<ID3D12Resource>,
-);
-static SKODAR_KEPT: Mutex<VecDeque<Option<SkodarTags>>> = Mutex::new(VecDeque::new());
-static SKODAR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
-static SKODAR_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
-static SKODAR_HUDLESS: Mutex<Option<(Vec<ID3D12Resource>, usize, [u32; 2], i32)>> = Mutex::new(None);
-static SKODAR_UI_POOL: Mutex<Option<(Vec<ID3D12Resource>, usize, [u32; 2], i32)>> = Mutex::new(None);
-
-/// Fallback multi-plane (`!over.is_empty()`) RT pool for Skodar HUDless drawing,
-/// capped to `SKODAR_BUFFERS` (3) instead of 9. Never allocated on the standard
-/// 1-plane (`over.is_empty()`) path, which tags `hudless::presented()` directly
-/// in `D3D12_RESOURCE_STATE_COPY_DEST` (`0x400`) and saves ~300–450 MB VRAM + 1 GPU
-/// command-list submission per frame.
-fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    let mut slot = held(&SKODAR_HUDLESS);
-    if slot.as_ref().is_none_or(|(_, _, w, f)| *w != window || *f != format.0) {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(window[0]),
-            Height: window[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ..Default::default()
-        };
-        let count = SKODAR_BUFFERS as usize;
-        let made = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        if let Some((before, ..)) = slot.replace((made, 0, window, format.0)) {
-            crate::host::retire(before);
-        }
-    }
-    let (textures, next, _, _) = slot.as_mut()?;
-    let at = *next % textures.len();
-    *next = at + 1;
-    Some(textures[at].clone())
-}
-
-fn skodar_ui_copy_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    let mut slot = held(&SKODAR_UI_POOL);
-    if slot.as_ref().is_none_or(|(_, _, w, f)| *w != window || *f != format.0) {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(window[0]),
-            Height: window[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_NONE,
-            ..Default::default()
-        };
-        let count = SKODAR_BUFFERS as usize;
-        let made = (0..count).map(|_| texture(&desc, OVER_REST)).collect::<Option<Vec<_>>>()?;
-        if let Some((before, ..)) = slot.replace((made, 0, window, format.0)) {
-            crate::host::retire(before);
-        }
-    }
-    let (textures, next, _, _) = slot.as_mut()?;
-    let at = *next % textures.len();
-    *next = at + 1;
-    Some(textures[at].clone())
-}
-
-/// Multi-plane (`!over.is_empty()`) fallback ONLY: draws the title's underlying
-/// scene picture `shown` (without `over` UI planes) into `SKODAR_HUDLESS` and,
-/// when `LARP_FG_UI_ALPHA=1` on verified matching-extent SDR 1-overlay frames,
-/// copies `over[0]` for `BUFFER_UI_COLOR_AND_ALPHA (23)`. Never runs when
-/// `over.is_empty()`.
-#[allow(clippy::too_many_arguments)]
-fn skodar_multiplane_hudless_and_ui(
-    host: &Host,
-    swap_chain: &IDXGISwapChain3,
-    shown: &crate::resource::HostTexture,
-    over: &[Over],
-    window: [u32; 2],
-    format: DXGI_FORMAT,
-) -> (Option<ID3D12Resource>, Option<ID3D12Resource>) {
-    if over.is_empty() {
-        return (None, None);
-    }
-    let target = match skodar_hudless_texture(window, format) {
-        Some(t) => t,
-        None => return (None, None),
-    };
-    let opt_ui_src = (crate::hudless::ui_alpha_enabled() && !crate::hdr::hdr_active() && over.len() == 1)
-        .then(|| {
-            let (desc, key) = describe(&over[0].0.texture);
-            (key.0 == u64::from(window[0]) && key.1 == window[1]).then_some((over[0].0, desc.Format))
-        })
-        .flatten();
-    let opt_ui_dst = opt_ui_src.and_then(|(_, ui_fmt)| skodar_ui_copy_texture(window, ui_fmt));
-    let mut side = held(&SKODAR_SIDE);
-    if side.is_none() {
-        *side = Presenting::new(host, swap_chain, None, (window, format));
-    }
-    let Some(p) = side.as_mut() else {
-        return (None, None);
-    };
-    if p.swap_chain != *swap_chain {
-        p.swap_chain = swap_chain.clone();
-    }
-    let mut drawn = false;
-    let run_outcome = p.run(host, 0, |list| {
-        // SAFETY: an open list of ours; `shown` and optional `over[0]` are
-        // bracketed to shader/copy read layouts and restored.
-        unsafe {
-            list.ResourceBarrier(&[transition(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-            crate::barriers::record_textures(list, &read);
-            drawn = crate::planes::record(host, list, &target, window, format, &shown.texture, format, false);
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
-            if let (Some((ui_src, _)), Some(ui_dst)) = (opt_ui_src, opt_ui_dst.as_ref()) {
-                let (u_read, u_unread) = crate::barriers::bracket(ui_src, crate::barriers::ACCESS_COPY_SOURCE);
-                crate::barriers::record_textures(list, &u_read);
-                list.ResourceBarrier(&[transition(ui_dst, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ui_dst, &ui_src.texture);
-                list.ResourceBarrier(&[transition(ui_dst, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-                crate::barriers::record_textures(list, &u_unread);
-            }
-        }
-        true
-    });
-    if run_outcome != RunOutcome::NotSubmitted {
-        p.hold_for_run(
-            run_outcome,
-            Box::new((
-                target.clone(),
-                opt_ui_dst.clone(),
-                opt_ui_src.map(|(s, _)| s.texture.clone()),
-                shown.texture.clone(),
-            )),
-        );
-    }
-    if run_outcome.submitted() && drawn {
-        (Some(target), opt_ui_dst)
-    } else {
-        (None, None)
-    }
-}
-
-/// Pure helper returning whether Skodar's 1-plane path bypasses the RT pool/blit
-/// and what `generated_each` count `present_skodar` publishes.
-const fn skodar_uses_direct_hudless(over_is_empty: bool) -> bool {
-    over_is_empty
-}
-
-const fn skodar_published_each(on: bool, count: u32, generating_now: u32) -> u32 {
-    if !on {
-        return 0;
-    }
-    let g = if generating_now > 0 { generating_now } else { 1 };
-    if count > 0 && count < g { count } else { g }
-}
-
-/// The title's camera for Skodar ([`crate::skodar::Camera`]) from its view
-/// this frame and the frame before's (the same where there was none).
-fn skodar_camera(view: &View, before: &View) -> crate::skodar::Camera {
-    let [right, up, forward, position] = view.axes();
-    crate::skodar::Camera {
-        view_to_clip: single(&view.to_clip),
-        clip_to_view: single(&view.from_clip),
-        clip_to_prev_clip: single(&view.clip_to_clip_of(before)),
-        prev_clip_to_clip: single(&before.clip_to_clip_of(view)),
-        position,
-        up,
-        right,
-        forward,
-        near: view.near,
-        far: view.far,
-        fov: view.fov,
-        aspect: view.aspect,
-    }
-}
-
-fn skodar_reset(reset: bool, has_camera: bool, has_earlier_camera: bool) -> bool {
-    reset || (has_camera && !has_earlier_camera)
-}
-
-/// [`present`] with Skodar: the frame's depth and motion vectors are tagged
-/// (with the title's camera and the colour without the interface, where
-/// there are) and Streamline's swap chain makes and paces the generated
-/// frames at the host's own present. The
-/// caller presents, through Streamline's proxy. (the
-/// larp-framegen build's.)
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn present_skodar(
-    host: &Host,
-    swap_chain: &IDXGISwapChain3,
-    (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<Arc<ID3D12Resource>>),
-    window: [u32; 2],
-    format: DXGI_FORMAT,
-    plain: bool,
-    (generator, wanted): (Generator, u32),
-    cap_dynamic_target: Option<u32>,
-) {
-    {
-        // Our own generator's pictures, if it ran, are let go first.
-        let mut presenting = held(&PRESENTING);
-        if presenting.is_some() {
-            switch(&mut presenting, host, swap_chain, None, (window, format), (Generator::Fsr, 0));
-        }
-    }
-    let _zone = larp_tracy::zone!("frame generation: Skodar present");
-    TITLE_FRAMES.fetch_add(1, Relaxed);
-    let inputs = take_submitted();
-    let (pending, count) = if plain { (0, 0) } else { crate::skodar::gated(wanted) };
-    if count > 0 && inputs.is_none() {
-        NO_INPUTS.fetch_add(1, Relaxed);
-    }
-    if plain && wanted > 0 {
-        STEPPED_ASIDE.fetch_add(1, Relaxed);
-    }
-    if inputs.as_ref().is_some_and(|i| i.reset) {
-        RESETS.fetch_add(1, Relaxed);
-    }
-    let mut earlier = held(&SKODAR_EARLIER);
-    // The title's camera, as its viewport record gives it for the dispatch.
-    let view = inputs.as_ref().and_then(|i| {
-        streamline_use_camera()
-            .then(|| i.camera.as_ref().and_then(|camera| View::of(camera, i)))
-            .flatten()
-    });
-    let camera = view.as_ref().map(|view| skodar_camera(view, earlier.as_ref().unwrap_or(view)));
-    // Standard 1-plane path (`over.is_empty()`): tag `hudless::presented()`
-    // directly in `COPY_DEST` (`0x400`) with zero intermediate RT pool or blit!
-    let (direct_hudless, fallback_hudless, ui_plane_copy) = if pending > 0 && inputs.is_some() {
-        if skodar_uses_direct_hudless(over.is_empty()) {
-            let direct = hudless_copy.filter(|color| {
-                // SAFETY: live captured HUDless texture.
-                let desc = unsafe { color.GetDesc() };
-                [desc.Width as u32, desc.Height] == window
-            });
-            (direct, None, None)
-        } else {
-            let (rt, ui_copy) =
-                skodar_multiplane_hudless_and_ui(host, swap_chain, shown, over, window, format);
-            (None, rt, ui_copy)
-        }
-    } else {
-        (None, None, None)
-    };
-    let hudless_tag = direct_hudless
-        .as_deref()
-        .map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
-        .or_else(|| fallback_hudless.as_ref().map(|t| (t, PICTURE_REST.0 as u32)));
-    let ui_tag = ui_plane_copy.as_ref().map(|t| (t, OVER_REST.0 as u32));
-    let frame = inputs.as_ref().map(|i| crate::skodar::Frame {
-        depth: &i.copies.depth,
-        vectors: &i.copies.vectors,
-        render: i.render,
-        vectors_size: i.vectors_size,
-        vectors_scale: i.vectors_scale,
-        jitter: i.jitter,
-        reset: skodar_reset(i.reset, camera.is_some(), earlier.is_some()),
-        planes: i.planes,
-        fov: i.fov,
-        depth_inverted: i.depth_inverted,
-        vectors_jittered: i.vectors_jittered,
-        camera,
-        hudless: hudless_tag,
-        ui: ui_tag,
-    });
-    let on = crate::skodar::present(
-        crate::reflex::presenting(),
-        frame.as_ref(),
-        window,
-        SKODAR_BUFFERS,
-        (pending, count),
-        plain,
-        (format.0, cap_dynamic_target),
-    );
-    // The camera generated from, for the next frame; none after a frame not
-    // generated to (the next starts anew).
-    *earlier = if on { view } else { None };
-    drop(earlier);
-    // What Streamline was given outlives its work on the card
-    // ([`SKODAR_KEPT`]).
-    {
-        let mut kept = held(&SKODAR_KEPT);
-        if on || frame.is_some() {
-            kept.push_back(inputs.as_ref().map(|i| {
-                (
-                    i.copies.clone(),
-                    direct_hudless,
-                    fallback_hudless,
-                    ui_plane_copy,
-                )
-            }));
-            while kept.len() > SKODAR_KEEP {
-                if let Some(Some(tags)) = kept.pop_front() {
-                    crate::host::retire(tags);
-                }
-            }
-        } else if !kept.is_empty() {
-            crate::host::retire(std::mem::take(&mut *kept));
-        }
-    }
-    // Report `each = 0` whenever Skodar is `DLSSG_OFF` (`!on`, e.g. on the Map / Pause
-    // screen) so `reflex.rs` never throttles 1x menus at `refresh / M`, while keeping
-    // `RUNNING == Skodar` when `wanted > 0 && skodar::ready()` so `wants_inputs()`,
-    // `hudless`, and generator-switch retry stay armed.
-    let each = skodar_published_each(on, count, crate::skodar::generating());
-    let keep_running = on || (wanted > 0 && crate::skodar::ready());
-    let index = generator.index();
-    if on {
-        GENERATED[index].fetch_add(u64::from(each), Relaxed);
-    } else if count > 0 && inputs.is_some() {
-        FAILED[index].fetch_add(1, Relaxed);
-    }
-    let before = set_generated_each(each);
-    RUNNING.store(if keep_running { index as u32 + 1 } else { 0 }, Relaxed);
-    say_generated_each(before, each, on);
-}
-
-#[inline(never)]
-fn say_generated_each(before: u32, each: u32, on: bool) {
-    if before == each || crate::pacing::active() {
-        return;
-    }
-    tracing::info!(generated_each = each, streamline_on = on, "Skodar frame generation: {each} generated to each frame of the title");
-}
-
-#[cfg(test)]
-#[test]
-fn a_skodar_count_change_reaches_the_real_writer_only_while_the_cap_is_off() {
-    use crate::pacing::CapRequest;
-    larp_core::logging::init();
-    let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cycle = || {
-        crate::pacing::counting::allocations(|| {
-            for each in 0..8 {
-                say_generated_each(each % 2, (each + 1) % 2, true);
-            }
-        })
-        .1
-    };
-    let mut counted = Vec::with_capacity(2);
-    for cap in [CapRequest::Auto, CapRequest::Off] {
-        crate::pacing::testing::force(Some(cap));
-        let silent = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), cycle);
-        counted.push((cap, silent, cycle()));
-    }
-    crate::pacing::testing::force(None);
-    let [(auto, auto_silent, auto_written), (off, off_silent, off_written)] = counted[..] else { panic!("{counted:?}") };
-    assert_eq!((auto, off), (CapRequest::Auto, CapRequest::Off));
-    assert_eq!(auto_written, auto_silent, "{counted:?}");
-    assert!(off_written >= off_silent + 8, "{counted:?}");
-}
-
-#[inline(never)]
-fn skodar_off_for_switch() -> bool {
-    let off = crate::skodar::resizing();
-    if !off {
-        crate::pacing::unpaced!(warn, "frame generation: Skodar disable failed during generator switch; keeping Skodar state and retrying next frame");
-    }
-    off
-}
-
-#[inline(never)]
-fn skodar_off_for_resize() -> bool {
-    let off = crate::skodar::resizing();
-    if !off {
-        crate::pacing::unpaced!(warn, "frame generation: deferring resize/replacement because Skodar DLSS-G disable failed");
-    }
-    off
-}
-
-#[cfg(test)]
-#[test]
-fn a_skodar_off_refused_in_its_backoff_reaches_the_real_writer_only_while_the_cap_is_off() {
-    let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::pacing::testing::reset();
-    let counted = crate::skodar::testing::in_resize_off_backoff(|| {
-        crate::slfg::tests::allocations_per_site([
-            || (0..8).for_each(|_| assert!(!skodar_off_for_switch())),
-            || (0..8).for_each(|_| assert!(!skodar_off_for_resize())),
-        ])
-    });
-    let [(auto, auto_silent, auto_written), (off, off_silent, off_written)] = counted[..] else { panic!("{counted:?}") };
-    assert_eq!((auto, off), (crate::pacing::CapRequest::Auto, crate::pacing::CapRequest::Off));
-    assert_eq!(auto_written, auto_silent, "{counted:?}");
-    for (written, silent) in off_written.into_iter().zip(off_silent) {
-        assert!(written >= silent + 8, "{counted:?}");
-    }
-}
-
 /// The swap chain's buffers are about to be made again (or its window replaced):
 /// drains all FG, Frame Warp, Skodar helper, and dedicated `PresentQueue` work
 /// before releasing GPU resources. Returns [`crate::present_queue::DrainOutcome`];
@@ -4953,19 +4911,9 @@ pub(crate) fn before_resize(
 ) -> crate::present_queue::DrainOutcome {
     use crate::present_queue::DrainOutcome;
     display_changed();
-    if !skodar_off_for_resize() {
-        return DrainOutcome::TimedOut;
-    }
+    invalidate_inputs(true);
     crate::reflex::provider_reset();
-    *held(&SKODAR_EARLIER) = None;
     let mut overall = DrainOutcome::Drained;
-    if let Some(side_drain) = drain_outside_lock(&SKODAR_SIDE, |p| p.wait(Some(host)), replacing_window, park_presenting) {
-        overall = overall.combine(side_drain);
-    }
-    if overall != DrainOutcome::Drained {
-        return overall;
-    }
-    discard_skodar_hudless();
     let fg = drain_outside_lock(
         &PRESENTING,
         |p| {
@@ -5037,16 +4985,7 @@ fn drain_outside_lock<T>(
     Some(outcome)
 }
 
-fn discard_skodar_hudless() {
-    let hudless = held(&SKODAR_HUDLESS).take();
-    if let Some((textures, ..)) = hudless {
-        crate::host::retire(textures);
-    }
-    let ui = held(&SKODAR_UI_POOL).take();
-    if let Some((textures, ..)) = ui {
-        crate::host::retire(textures);
-    }
-}
+
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
@@ -5241,8 +5180,8 @@ pub(crate) fn report(frames: f64) {
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
-    let [dlss, fsr, mvfg, ditto, skodar] = Generator::ALL.map(|g| g.index());
-    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto), ("Skodar", skodar)] {
+    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
+    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
         tracing::debug!(
             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
              since the start {} contexts made",
@@ -5305,8 +5244,8 @@ pub(crate) struct ForStreamline {
     /// projection of the dispatch's planes and field of view, the camera's
     /// motion left to the motion vectors).
     pub camera: bool,
-    view: View,
-    earlier: View,
+    pub history: StreamlineHistory,
+    earlier: Option<View>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -5316,22 +5255,119 @@ pub(crate) struct ForStreamline {
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
+const GAP_FLOOR_US: u64 = 100_000;
+
+static LAST_INPUTS_US: AtomicU64 = AtomicU64::new(0);
+static USUAL_US: AtomicU64 = AtomicU64::new(0);
+static GAP_RESETS: AtomicU64 = AtomicU64::new(0);
+
+fn history_gap(last: &AtomicU64, usual: &AtomicU64, now_us: u64) -> Option<u64> {
+    let now_us = now_us.max(1);
+    let before = last.swap(now_us, Relaxed);
+    if before == 0 {
+        return None;
+    }
+    let interval = now_us.saturating_sub(before);
+    let typical = usual.load(Relaxed);
+    if interval > GAP_FLOOR_US.max(typical.saturating_mul(3)) {
+        return Some(interval);
+    }
+    usual.store(if typical == 0 { interval } else { (typical * 7 + interval) / 8 }, Relaxed);
+    None
+}
+
+fn inputs_gap() -> bool {
+    let Some(gap_us) = history_gap(&LAST_INPUTS_US, &USUAL_US, crate::host::now_us()) else {
+        return false;
+    };
+    if GAP_RESETS.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            gap_ms = gap_us / 1000,
+            usual_ms = USUAL_US.load(Relaxed) / 1000,
+            "frame generation: history starts anew after a hitch, menu or load between frames with inputs (said 8 times at most)"
+        );
+    }
+    true
+}
+
 /// The view of the last frame given to Streamline, and whether it was the
 /// title's camera.
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
 
-/// `LARP_FG_CAMERA=real` (default) passes exact left-handed per-frame title
-/// camera transforms to Streamline DLSS-G; `LARP_FG_CAMERA=projection` leaves
-/// camera motion solely to motion vectors (v1.2.6-rc.1 fallback).
-fn streamline_use_camera() -> bool {
-    static REAL: OnceLock<bool> = OnceLock::new();
-    *REAL.get_or_init(|| {
-        !std::env::var("LARP_FG_CAMERA")
-            .ok()
-            .as_deref()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| matches!(v.as_str(), "projection" | "static" | "identity" | "0" | "off"))
-    })
+struct PresentViews {
+    /// View passed to Frame Generation (projection-only by default, or the
+    /// title's real camera when `LARP_FG_CAMERA=real`).
+    fg_view: View,
+    /// True iff `fg_view` came from the title's real camera record.
+    has_real_camera: bool,
+    /// View passed to Reflex 2 Frame Warp (always prefers the real title camera
+    /// pose even when FG defaults to projection-only).
+    warp_view: View,
+}
+
+fn select_present_views(
+    title_view: Option<View>,
+    synced_view: Option<View>,
+    projection_only: impl FnOnce() -> Option<View>,
+    mode: FgCameraMode,
+) -> Option<PresentViews> {
+    let recorded = mode.view(synced_view, || title_view);
+    let has_real_camera = recorded.is_some();
+    if let (FgCameraMode::Synced, Some(fg_view)) = (mode, recorded) {
+        let warp_view = title_view.or_else(projection_only)?;
+        return Some(PresentViews { fg_view, has_real_camera, warp_view });
+    }
+    let fg_view = recorded.or_else(projection_only)?;
+    let warp_view = title_view.unwrap_or(fg_view);
+    Some(PresentViews { fg_view, has_real_camera, warp_view })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FgCameraMode {
+    Projection,
+    Synced,
+    Real,
+}
+
+impl FgCameraMode {
+    fn view(self, gpu: Option<View>, cpu: impl FnOnce() -> Option<View>) -> Option<View> {
+        match self {
+            Self::Projection => None,
+            Self::Synced => gpu,
+            Self::Real => cpu(),
+        }
+    }
+}
+
+fn parse_fg_camera_mode(raw: Option<&str>) -> FgCameraMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("synced" | "gpu") => FgCameraMode::Synced,
+        Some("real" | "camera" | "1" | "on" | "true") => FgCameraMode::Real,
+        _ => FgCameraMode::Projection,
+    }
+}
+
+fn fg_camera_mode() -> FgCameraMode {
+    static MODE: OnceLock<FgCameraMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_fg_camera_mode(std::env::var("LARP_FG_CAMERA").ok().as_deref()))
+}
+
+pub(crate) fn wants_synced_camera() -> bool {
+    fg_camera_mode() == FgCameraMode::Synced && wants_inputs()
+}
+
+pub(crate) fn note_synced_camera(hit: bool) {
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    let (hits, fallback) = if hit {
+        (HITS.fetch_add(1, Relaxed) + 1, MISSES.load(Relaxed))
+    } else {
+        (HITS.load(Relaxed), MISSES.fetch_add(1, Relaxed) + 1)
+    };
+    let total = hits + fallback;
+    if total == 1 || total.is_multiple_of(600) {
+        tracing::info!(hits, fallback, "LARP_FG_CAMERA=synced");
+    }
 }
 
 impl View {
@@ -5356,69 +5392,79 @@ impl View {
             far: far_clamped,
             fov,
             aspect: aspect as f32,
+            synced: false,
         })
     }
 }
 
-fn take_streamline_submitted<T>(
-    submitted: &Mutex<Option<Option<T>>>,
-    earlier: &Mutex<Option<(View, bool)>>,
-) -> Option<T> {
-    let inputs = held(submitted).take().flatten();
-    if inputs.is_none() {
-        *held(earlier) = None;
-    }
-    inputs
-}
-
-fn step_streamline_earlier(
-    earlier_slot: &mut Option<(View, bool)>,
+#[derive(Clone, Copy)]
+pub(crate) struct StreamlineHistory {
     view: View,
     camera: bool,
-    reset: bool,
-) -> Option<View> {
-    // A change between the title's camera and projection-only, or an explicit
-    // or carried reset (such as a missed upscale), starts anew.
-    let earlier = (!reset)
-        .then_some(*earlier_slot)
-        .flatten()
-        .filter(|(_, was)| *was == camera)
-        .map(|(v, _)| v);
-    *earlier_slot = Some((view, camera));
-    earlier
+    epoch: u64,
+}
+
+impl StreamlineHistory {
+    pub(crate) fn commit(self) {
+        if let Some(mut slot) = current_inputs(&SL_EARLIER, &INPUT_EPOCH, self.epoch) {
+            *slot = Some((self.view, self.camera));
+        }
+    }
+}
+
+fn take_streamline_frame<T>(
+    submitted: &Mutex<Option<Option<T>>>,
+    earlier: &Mutex<Option<(View, bool)>>,
+) -> (Option<T>, Option<(View, bool)>) {
+    let inputs = held(submitted).take().flatten();
+    let previous = held(earlier).take();
+    (inputs, previous)
+}
+
+fn eligible_streamline_earlier(previous: Option<(View, bool)>, camera: bool, reset: bool) -> Option<View> {
+    previous.filter(|&(_, was)| !reset && was == camera).map(|(view, _)| view)
+}
+
+const FG_IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn fg_reprojection(view: &View, earlier: Option<&View>, reset: bool) -> [[[f32; 4]; 4]; 2] {
+    match earlier.filter(|_| !reset) {
+        Some(earlier) => [single(&view.clip_to_clip_of(earlier)), single(&earlier.clip_to_clip_of(view))],
+        None => [FG_IDENTITY; 2],
+    }
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Always consumes the submitted frame even
 /// while generation is off so stale inputs do not leak across toggles.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let inputs = take_streamline_submitted(&SUBMITTED, &SL_EARLIER)?;
-    if !enabled {
-        *held(&SL_EARLIER) = None;
-        return None;
-    }
+    let epoch = INPUT_EPOCH.load(Acquire);
+    // Taking the old view makes a dropped candidate equivalent to a gap.
+    let (inputs, previous) = take_streamline_frame(&SUBMITTED, &SL_EARLIER);
+    let inputs = inputs.filter(|_| enabled && INPUT_EPOCH.load(Acquire) == epoch)?;
+    let gap = inputs_gap();
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
         if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            *held(&SL_EARLIER) = None;
             return None;
         }
     }
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
-        *held(&SL_EARLIER) = None;
         return None;
     }
-    let recorded = streamline_use_camera()
-        .then(|| inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)))
-        .flatten();
+    let recorded = fg_camera_mode().view(inputs.synced_view, || {
+        inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs))
+    });
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted)) else {
         NO_CAMERA.fetch_add(1, Relaxed);
-        *held(&SL_EARLIER) = None;
         return None;
     };
-    let mut earlier_slot = held(&SL_EARLIER);
-    let earlier = step_streamline_earlier(&mut earlier_slot, view, camera, inputs.reset);
-    drop(earlier_slot);
+    let earlier = eligible_streamline_earlier(previous, camera, inputs.reset || gap);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -5428,11 +5474,11 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         camera,
-        view,
-        earlier: earlier.unwrap_or(view),
+        history: StreamlineHistory { view, camera, epoch },
+        earlier,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || earlier.is_none(),
+        reset: inputs.reset || gap || earlier.is_none(),
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -5441,26 +5487,24 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
 
 impl ForStreamline {
     /// Streamline's common constants of the frame in exact left-handed
-    /// row-vector layout: real per-frame camera transforms + clip-to-clip
-    /// reprojection when the title's camera is available, and clean history
-    /// resets across resolution or mode changes.
+    /// row-vector layout: projection-only with identity clip-to-clip matrices
+    /// by default (`LARP_FG_CAMERA=projection`, leaving camera motion to the
+    /// motion vectors), or real per-frame camera transforms + clip-to-clip
+    /// reprojection when opted in via `LARP_FG_CAMERA=real` and the title's
+    /// camera is available, with clean history resets across resolution or
+    /// mode changes.
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
-        let [right, up, forward, at] = self.view.axes();
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (clip_to_prev, prev_to_clip) = if self.camera {
-            (
-                single(&self.view.clip_to_clip_of(&self.earlier)),
-                single(&self.earlier.clip_to_clip_of(&self.view)),
-            )
-        } else {
-            (identity, identity)
-        };
+        let view = &self.history.view;
+        let [right, up, forward, at] = view.axes();
+        let reset = self.reset || reset_history;
+        let earlier = self.earlier.as_ref().filter(|_| self.camera);
+        let [clip_to_prev, prev_to_clip] = fg_reprojection(view, earlier, reset);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: single(&self.view.to_clip),
-            clip_to_camera_view: single(&self.view.from_clip),
-            clip_to_lens_clip: identity,
+            camera_view_to_clip: single(&view.to_clip),
+            clip_to_camera_view: single(&view.from_clip),
+            clip_to_lens_clip: FG_IDENTITY,
             clip_to_prev_clip: clip_to_prev,
             prev_clip_to_clip: prev_to_clip,
             jitter_offset: self.jitter,
@@ -5470,15 +5514,15 @@ impl ForStreamline {
             camera_up: up,
             camera_right: right,
             camera_fwd: forward,
-            camera_near: self.view.near,
-            camera_far: self.view.far,
-            camera_fov: self.view.fov,
-            camera_aspect_ratio: self.view.aspect,
+            camera_near: view.near,
+            camera_far: view.far,
+            camera_fov: view.fov,
+            camera_aspect_ratio: view.aspect,
             motion_vectors_invalid_value: f32::MAX, // Streamline's INVALID_FLOAT.
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
@@ -5489,7 +5533,154 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod camera_math_tests {
-    use super::{M4, View, mul, ngx_motion_params, perspective_lh, skodar_reset};
+    use super::{M4, View, mul, ngx_motion_params, perspective_lh};
+
+    use super::{FgCameraMode, FG_IDENTITY, fg_reprojection, select_present_views, single};
+
+    #[test]
+    fn synced_uses_the_gpu_view_and_reprojects_a_relative_eye_at_5000_metres() {
+        let planes = [0.15, 5000.0];
+        let render = [2560, 1440];
+        let projection = View::projection_only(planes, 1.0, render, true).unwrap();
+        let mut rh_projection = single(&projection.to_clip);
+        rh_projection[2] = rh_projection[2].map(|x| -x);
+        let (s, c) = 0.37_f32.sin_cos();
+        let rh_inverse = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let rh_rotation = std::array::from_fn(|r| std::array::from_fn(|c| rh_inverse[c][r]));
+        let mut camera = crate::rrraw::hit::Camera {
+            world_to_view: rh_rotation,
+            view_to_world: rh_inverse,
+            position: [5000.0, 0.0, 0.0],
+            projection: rh_projection,
+            jitter: [0.0; 2],
+        };
+        let previous = View::synced(&camera, planes, 1.0, render, true, [0.0; 2]).unwrap();
+        camera.position[0] = f32::from_bits(5000.0f32.to_bits() + 1);
+        let current = View::synced(&camera, planes, 1.0, render, true, [0.0; 2]).unwrap();
+        let picked = select_present_views(None, Some(current), || Some(projection), FgCameraMode::Synced).unwrap();
+        assert_eq!(picked.fg_view.axes()[3], camera.position);
+        assert_eq!(picked.fg_view.axes()[2], [-s, 0.0, -c]);
+        assert_eq!(picked.warp_view.axes(), projection.axes());
+
+        let relative = f64::from(camera.position[0]) - 5000.0;
+        let expected = current.to_clip[0][0] * relative * f64::from(c) / current.to_clip[3][2];
+        let to_previous = current.clip_to_clip_of(&previous);
+        let from_previous = previous.clip_to_clip_of(&current);
+        assert!((to_previous[2][0] - expected).abs() < 1e-12);
+        assert!((from_previous[2][0] + expected).abs() < 1e-12);
+        for (r, row) in mul(&to_previous, &from_previous).iter().enumerate() {
+            for (col, &value) in row.iter().enumerate() {
+                assert!((value - f64::from(FG_IDENTITY[r][col])).abs() < 1e-6);
+            }
+        }
+        assert!(View::synced(&camera, planes, 1.0, render, true, [0.25, 0.0]).is_none());
+
+        let missing = select_present_views(Some(previous), None, || Some(projection), FgCameraMode::Synced).unwrap();
+        assert!(!missing.has_real_camera);
+        assert_eq!(missing.fg_view.axes(), projection.axes());
+        let earlier = super::eligible_streamline_earlier(Some((current, true)), missing.has_real_camera, false);
+        assert!(earlier.is_none());
+        assert_eq!(fg_reprojection(&missing.fg_view, earlier.as_ref(), true), [FG_IDENTITY; 2]);
+        let steady = super::eligible_streamline_earlier(Some((missing.fg_view, false)), false, false);
+        assert!(steady.is_some(), "continuous fallback does not reset again");
+    }
+
+    fn test_rh_camera_with_projection(lh_projection: M4) -> crate::rrraw::hit::Camera {
+        let mut rh_projection = single(&lh_projection);
+        rh_projection[2] = rh_projection[2].map(|x| -x);
+        let (s, c) = 0.25_f32.sin_cos();
+        let rh_inverse = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let rh_rotation = std::array::from_fn(|r| std::array::from_fn(|col| rh_inverse[col][r]));
+        crate::rrraw::hit::Camera {
+            world_to_view: rh_rotation,
+            view_to_world: rh_inverse,
+            position: [123.0, 45.0, -67.0],
+            projection: rh_projection,
+            jitter: [0.0; 2],
+        }
+    }
+
+    #[test]
+    fn synced_accepts_4k_balanced_rounded_render_size_with_16_9_cbv() {
+        let planes = [0.15, 5000.0];
+        let fov = 1.0;
+        let render = [2224, 1248];
+        let true_aspect = 16.0 / 9.0;
+        let (lh_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), true_aspect, true).unwrap();
+        let camera = test_rh_camera_with_projection(lh_proj);
+        let view = View::synced(&camera, planes, fov, render, true, [0.0; 2]).expect("2224x1248 16:9 CBV must pass");
+        assert!(view.synced);
+        assert!((view.aspect - (16.0_f32 / 9.0)).abs() < 1e-5);
+        for (r, row) in mul(&view.to_clip, &view.from_clip).iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
+                assert!((val - f64::from(FG_IDENTITY[r][c])).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn synced_accepts_1440p_balanced_with_small_offdiagonal_noise() {
+        let planes = [0.15, 5000.0];
+        let fov = 1.0;
+        let render = [1488, 832];
+        let true_aspect = 16.0 / 9.0;
+        let (lh_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), true_aspect, true).unwrap();
+        let mut camera = test_rh_camera_with_projection(lh_proj);
+        camera.projection[0][1] = 1e-7;
+        camera.projection[1][0] = -1e-7;
+        camera.projection[2][0] = 1e-7;
+        camera.projection[3][1] = -1e-7;
+        let view = View::synced(&camera, planes, fov, render, true, [0.0; 2])
+            .expect("1488x832 16:9 CBV with 1e-7 off-diagonal noise must pass");
+        assert!(view.synced);
+        assert!((view.aspect - (16.0_f32 / 9.0)).abs() < 1e-5);
+
+        camera.projection[0][1] = 1e-2;
+        assert!(View::synced(&camera, planes, fov, render, true, [0.0; 2]).is_none());
+    }
+
+    #[test]
+    fn synced_accepts_infinite_reversed_z_cbv_with_finite_dlss_planes() {
+        let planes = [0.15, 10000.0];
+        let fov = 1.0;
+        let render = [2224, 1248];
+        let true_aspect = 16.0 / 9.0;
+        let (lh_inf_proj, _, _) = perspective_lh(0.15, f64::INFINITY, f64::from(fov), true_aspect, true).unwrap();
+        assert_eq!(lh_inf_proj[2][2], 0.0);
+        assert_eq!(lh_inf_proj[3][2], 0.15);
+        let camera = test_rh_camera_with_projection(lh_inf_proj);
+        let view = View::synced(&camera, planes, fov, render, true, [0.0; 2])
+            .expect("infinite reversed-Z CBV with finite planes must pass");
+        assert!(view.synced);
+        assert_eq!(view.to_clip[2][2], 0.0);
+        assert!((view.to_clip[3][2] - 0.15).abs() < 1e-6);
+        for (r, row) in mul(&view.to_clip, &view.from_clip).iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
+                assert!((val - f64::from(FG_IDENTITY[r][c])).abs() < 1e-6);
+            }
+        }
+        // Standard-Z dispatch must still reject a reversed-Z CBV.
+        assert!(View::synced(&camera, planes, fov, render, false, [0.0; 2]).is_none());
+    }
+
+    #[test]
+    fn synced_rejects_wrong_aspect_and_mismatched_jitter() {
+        let planes = [0.15, 5000.0];
+        let fov = 1.0;
+        let render = [2224, 1248];
+        // 1:1 shadow/reflection cube camera vs 16:9 render size.
+        let (cube_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), 1.0, true).unwrap();
+        let cube_camera = test_rh_camera_with_projection(cube_proj);
+        assert!(View::synced(&cube_camera, planes, fov, render, true, [0.0; 2]).is_none());
+
+        // Valid 16:9 camera with mismatched jitter.
+        let (main_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), 16.0 / 9.0, true).unwrap();
+        let main_camera = test_rh_camera_with_projection(main_proj);
+        assert!(View::synced(&main_camera, planes, fov, render, true, [0.25, 0.0]).is_none());
+
+        // Valid 16:9 camera with mismatched FOV.
+        assert!(View::synced(&main_camera, planes, 1.2, render, true, [0.0; 2]).is_none());
+    }
 
     #[test]
     fn ngx_motion_params_normalize_scale_and_keep_pixel_jitter() {
@@ -5506,16 +5697,6 @@ mod camera_math_tests {
         ]);
     }
 
-    #[test]
-    fn skodar_resets_on_dispatch_reset_or_first_title_camera() {
-        for has_earlier_camera in [false, true] {
-            assert!(!skodar_reset(false, false, has_earlier_camera));
-            assert!(skodar_reset(true, false, has_earlier_camera));
-            assert!(skodar_reset(true, true, has_earlier_camera));
-        }
-        assert!(skodar_reset(false, true, false));
-        assert!(!skodar_reset(false, true, true));
-    }
 
     fn mul_vec(v: [f64; 4], m: &M4) -> [f64; 4] {
         [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum())
@@ -5575,7 +5756,7 @@ mod camera_math_tests {
                 [-dot(pos, right), -dot(pos, up), -dot(pos, forward), 1.0],
             ];
             let (to_clip, from_clip, far) = perspective_lh(0.15, 5000.0, 1.0, 16.0 / 9.0, true).unwrap();
-            View { to_world, from_world, to_clip, from_clip, near: 0.15, far, fov: 1.0, aspect: 16.0 / 9.0 }
+            View { to_world, from_world, to_clip, from_clip, near: 0.15, far, fov: 1.0, aspect: 16.0 / 9.0, synced: false }
         };
         let prev = make_view(0.0, [0.0, 2.0, 0.0]);
         let curr = make_view(0.12, [0.5, 2.1, 0.8]);
@@ -6000,31 +6181,110 @@ fn streamline_mvec_scale_returns_one_when_vectors_scale_is_zero() {
 
 #[cfg(test)]
 #[test]
-fn streamline_clears_earlier_view_on_missed_present_and_resets_across_gap() {
-    let view_a = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
-    let view_b = View::projection_only([0.1, 200.0], 1.1, [1920, 1080], false).unwrap();
-    let submitted: Mutex<Option<Option<bool>>> = Mutex::new(Some(None));
-    let earlier: Mutex<Option<(View, bool)>> = Mutex::new(Some((view_a, true)));
+fn streamline_clears_earlier_view_on_rejection_and_drop() {
+    let view = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    let earlier = Mutex::new(Some((view, true)));
+    let submitted = Mutex::new(Some(Some(())));
 
-    // Consuming an explicit missed-upscale marker clears SL_EARLIER so the next
-    // frame cannot interpolate across the two-frame gap with reset = false.
-    assert_eq!(take_streamline_submitted(&submitted, &earlier), None);
+    // Valid capture, rejected token or tags: the candidate never commits.
+    let (input, previous) = take_streamline_frame(&submitted, &earlier);
+    assert!(input.is_some() && previous.is_some());
     assert!(earlier.lock().unwrap().is_none());
 
-    *submitted.lock().unwrap() = Some(Some(false));
-    let reset_in = take_streamline_submitted(&submitted, &earlier).unwrap();
-    let prev = step_streamline_earlier(&mut earlier.lock().unwrap(), view_b, true, reset_in);
-    assert!(prev.is_none());
-    assert!(reset_in || prev.is_none());
+    // Next frame carries an explicit missed-upscale marker.
+    *submitted.lock().unwrap() = Some(None);
+    let (input, previous) = take_streamline_frame(&submitted, &earlier);
+    assert!(input.is_none() && previous.is_none());
 
-    // A carried reset (e.g. miss + recovery before present) also suppresses
-    // pairing against the pre-gap view even while SL_EARLIER is populated.
-    let prev_after_reset = step_streamline_earlier(&mut earlier.lock().unwrap(), view_a, true, true);
-    assert!(prev_after_reset.is_none());
+    *submitted.lock().unwrap() = Some(Some(()));
+    let (input, previous) = take_streamline_frame(&submitted, &earlier);
+    assert!(input.is_some());
+    assert!(eligible_streamline_earlier(previous, true, false).is_none());
+}
 
-    // Normal consecutive frame preserves the prior view.
-    let prev_normal = step_streamline_earlier(&mut earlier.lock().unwrap(), view_b, true, false);
-    assert!(prev_normal.is_some());
+#[cfg(test)]
+#[test]
+fn fg_reprojection_is_exact_identity_on_reset_and_reciprocal_in_steady_history() {
+    let previous = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    let current = View::projection_only([0.2, 200.0], 1.1, [1920, 1080], false).unwrap();
+    for (base_reset, force_reset, recreated) in [(true, false, false), (false, true, false), (false, false, true)] {
+        assert_eq!(
+            fg_reprojection(&current, Some(&previous), base_reset || force_reset || recreated),
+            [FG_IDENTITY; 2],
+        );
+    }
+    let [forward, reverse] = fg_reprojection(&current, Some(&previous), false);
+    assert_eq!(forward, single(&current.clip_to_clip_of(&previous)));
+    assert_eq!(reverse, single(&previous.clip_to_clip_of(&current)));
+    assert_ne!(forward, reverse);
+    assert_ne!(forward, FG_IDENTITY);
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_resets_once_on_camera_kind_change_during_continuous_projection_fallback() {
+    let view = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    assert!(eligible_streamline_earlier(Some((view, true)), false, false).is_none());
+    assert!(eligible_streamline_earlier(Some((view, false)), false, false).is_some());
+    assert_eq!(fg_reprojection(&view, None, false), [FG_IDENTITY; 2]);
+    assert!(eligible_streamline_earlier(Some((view, false)), true, false).is_none());
+    assert!(eligible_streamline_earlier(Some((view, true)), true, false).is_some());
+    assert!(eligible_streamline_earlier(Some((view, true)), true, true).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_long_after_the_last_and_three_usual_intervals_starts_history_anew() {
+    let (last, usual) = (AtomicU64::new(0), AtomicU64::new(0));
+    assert_eq!(history_gap(&last, &usual, 0), None);
+    let mut now = 0;
+    for _ in 0..32 {
+        now += 40_000;
+        assert_eq!(history_gap(&last, &usual, now), None);
+    }
+    assert!((39_000..=41_000).contains(&usual.load(Relaxed)), "{}", usual.load(Relaxed));
+    now += 119_000;
+    assert_eq!(history_gap(&last, &usual, now), None);
+    let before = usual.load(Relaxed);
+    now += 200_000;
+    assert_eq!(history_gap(&last, &usual, now), Some(200_000));
+    assert_eq!(usual.load(Relaxed), before);
+    now += 40_000;
+    assert_eq!(history_gap(&last, &usual, now), None);
+    let (last, usual) = (AtomicU64::new(0), AtomicU64::new(0));
+    let mut now = 1;
+    for _ in 0..64 {
+        now += 8_000;
+        history_gap(&last, &usual, now);
+    }
+    now += 90_000;
+    assert_eq!(history_gap(&last, &usual, now), None);
+    now += 101_000;
+    assert_eq!(history_gap(&last, &usual, now), Some(101_000));
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_history_survives_steady_frames_and_restarts_once_on_a_hitch_or_camera_change() {
+    let view_a = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    let view_b = View::projection_only([0.1, 200.0], 1.1, [1920, 1080], false).unwrap();
+    let (last, usual) = (AtomicU64::new(1), AtomicU64::new(16_000));
+    let mut slot: Option<(View, bool)> = None;
+    let step = |slot: &mut Option<(View, bool)>, view: View, camera: bool, now: u64| {
+        let gap = history_gap(&last, &usual, now).is_some();
+        let earlier = eligible_streamline_earlier(slot.take(), camera, gap);
+        *slot = Some((view, camera)); // This fixture accepts every frame.
+        earlier
+    };
+    assert!(step(&mut slot, view_a, false, 16_001).is_none());
+    assert!(step(&mut slot, view_b, false, 32_001).is_some_and(|v| v.fov == view_a.fov));
+    assert!(step(&mut slot, view_a, false, 48_001).is_some_and(|v| v.fov == view_b.fov));
+    assert!(step(&mut slot, view_b, false, 248_001).is_none());
+    assert!(step(&mut slot, view_a, false, 264_001).is_some_and(|v| v.fov == view_b.fov));
+    assert!(step(&mut slot, view_b, true, 280_001).is_none());
+    assert!(step(&mut slot, view_a, true, 296_001).is_some_and(|v| v.fov == view_b.fov));
+    assert!(step(&mut slot, view_b, false, 312_001).is_none());
+    assert!(step(&mut slot, view_a, false, 328_001).is_some_and(|v| v.fov == view_b.fov));
 }
 
 #[cfg(test)]
@@ -6076,6 +6336,7 @@ mod xefg_keep_tests {
             vectors_jittered: false,
             vectors_at_output: false,
             camera: None,
+            synced_view: None,
             late_input: None,
             serial: 1,
             nr_epoch: 0,
@@ -6094,6 +6355,140 @@ mod xefg_keep_tests {
         assert!(keep.downcast_ref::<InputCopies>().is_some_and(|kept| std::ptr::eq(kept, Arc::as_ptr(&copies))));
         drop(keep);
         assert_eq!(Arc::strong_count(&copies), 1);
+    }
+
+    #[test]
+    fn parse_fg_camera_mode_defaults_to_projection_and_supports_gpu_and_cpu() {
+        for off in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("projection"),
+            Some("PROJECTION"),
+            Some("static"),
+            Some("identity"),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("unknown"),
+        ] {
+            assert_eq!(parse_fg_camera_mode(off), FgCameraMode::Projection, "{off:?}");
+        }
+        for on in [
+            Some("real"),
+            Some("REAL"),
+            Some(" camera "),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some(" True "),
+        ] {
+            assert_eq!(parse_fg_camera_mode(on), FgCameraMode::Real, "{on:?}");
+        }
+        for gpu in ["synced", " GPU "] {
+            assert_eq!(parse_fg_camera_mode(Some(gpu)), FgCameraMode::Synced);
+        }
+    }
+
+    #[test]
+    fn streamline_constants_projection_only_uses_identity_reprojection_and_origin_pose() {
+        use crate::slfg::abi;
+
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("a device");
+        let device = device.expect("a device");
+
+        let view = View::projection_only([0.15, 5000.0], 1.0, [2560, 1440], true).expect("projection_only view");
+        let earlier = View::projection_only([0.15, 2500.0], 1.1, [2560, 1440], true).expect("earlier view");
+        let frame = ForStreamline {
+            depth: buffer(&device),
+            vectors: buffer(&device),
+            depth_format: 0,
+            vectors_format: 0,
+            render: [2560, 1440],
+            vectors_size: [2560, 1440],
+            camera: false,
+            history: StreamlineHistory { view, camera: false, epoch: 0 },
+            earlier: Some(earlier),
+            jitter: [0.25, -0.5],
+            vectors_scale: [2560.0, 1440.0],
+            reset: false,
+            depth_inverted: true,
+            vectors_jittered: false,
+            keep: Box::new(()),
+        };
+
+        let c = frame.constants(false);
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(c.clip_to_prev_clip, identity);
+        assert_eq!(c.prev_clip_to_clip, identity);
+        assert_eq!(c.camera_pos, [0.0, 0.0, 0.0]);
+        assert_eq!(c.camera_right, [1.0, 0.0, 0.0]);
+        assert_eq!(c.camera_up, [0.0, 1.0, 0.0]);
+        assert_eq!(c.camera_fwd, [0.0, 0.0, 1.0]);
+        assert_ne!(c.camera_view_to_clip, identity);
+        assert_ne!(c.clip_to_camera_view, identity);
+        assert_eq!(c.camera_view_to_clip, single(&view.to_clip));
+        assert_eq!(c.clip_to_camera_view, single(&view.from_clip));
+        assert!((c.camera_near - 0.15).abs() < 1e-6);
+        assert!((c.camera_far - 5000.0).abs() < 1e-3);
+        assert!((c.camera_fov - 1.0).abs() < 1e-6);
+        assert!((c.camera_aspect_ratio - (2560.0 / 1440.0)).abs() < 1e-5);
+        assert_eq!(c.camera_motion_included, abi::TRUE);
+
+        let mut real = frame;
+        real.camera = true;
+        assert_ne!(real.constants(false).clip_to_prev_clip, FG_IDENTITY);
+        let forced = real.constants(true);
+        assert_eq!(forced.reset, abi::TRUE);
+        assert_eq!([forced.clip_to_prev_clip, forced.prev_clip_to_clip], [FG_IDENTITY; 2]);
+        real.reset = true;
+        let base = real.constants(false);
+        assert_eq!(base.reset, abi::TRUE);
+        assert_eq!([base.clip_to_prev_clip, base.prev_clip_to_clip], [FG_IDENTITY; 2]);
+    }
+
+    #[test]
+    fn select_present_views_keeps_real_camera_for_frame_warp_when_fg_is_projection_only() {
+        let proj = View::projection_only([0.15, 5000.0], 1.0, [2560, 1440], true).expect("projection_only view");
+        let camera = Camera {
+            matrix: [
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [12.5, 3.25, -44.0, 1.0],
+            ],
+            fov_degrees: 1.0f32.to_degrees(),
+            aspect: 2560.0 / 1440.0,
+            near: 0.15,
+            far: 5000.0,
+        };
+        let real = View::of_parts(&camera, [0.15, 5000.0], 1.0, true).expect("real camera view");
+
+        // Default mode (use_camera == false): FG gets projection-only while Frame Warp keeps real title camera.
+        let split = select_present_views(Some(real), None, || Some(proj), FgCameraMode::Projection).expect("split views");
+        assert!(!split.has_real_camera);
+        assert_eq!(split.fg_view.axes(), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+        assert_eq!(split.warp_view.axes(), real.axes());
+        assert_eq!(split.warp_view.axes()[3], [12.5, 3.25, -44.0]);
+
+        // Opt-in mode (use_camera == true): both FG and Frame Warp get real title camera.
+        let opted_in = select_present_views(Some(real), None, || unreachable!("projection fallback unused"), FgCameraMode::Real)
+            .expect("opt-in views");
+        assert!(opted_in.has_real_camera);
+        assert_eq!(opted_in.fg_view.axes(), real.axes());
+        assert_eq!(opted_in.warp_view.axes(), real.axes());
+
+        // Missing title camera: both fall back to projection-only.
+        let fallback = select_present_views(None, None, || Some(proj), FgCameraMode::Projection).expect("fallback views");
+        assert!(!fallback.has_real_camera);
+        assert_eq!(fallback.fg_view.axes(), proj.axes());
+        assert_eq!(fallback.warp_view.axes(), proj.axes());
     }
 }
 
@@ -6246,21 +6641,6 @@ mod resize_drain_tests {
         assert_eq!(drain_outside_lock(&slot, |_| panic!("nothing to drain"), true, park), None);
     }
 
-    #[test]
-    fn resize_discards_the_skodar_hudless_set_and_leaves_the_kept_ring_to_age_out() {
-        crate::cardmem::isolated_gpu_test(
-            concat!(module_path!(), "::resize_discards_the_skodar_hudless_set_and_leaves_the_kept_ring_to_age_out"),
-            None,
-            || {
-                *held(&SKODAR_HUDLESS) = Some((Vec::new(), 3, [640, 360], 28));
-                held(&SKODAR_KEPT).extend([None, None, None]);
-                discard_skodar_hudless();
-                assert!(held(&SKODAR_HUDLESS).is_none());
-                assert_eq!(held(&SKODAR_KEPT).len(), 3);
-                held(&SKODAR_KEPT).clear();
-            },
-        );
-    }
 
     #[test]
     fn native_pacer_forces_sync_interval_zero_while_preserving_present_flags() {
@@ -6362,15 +6742,13 @@ mod resize_drain_tests {
     }
 
     #[test]
-    fn eight_copy_pairs_hold_every_frame_in_flight_without_refusing_or_overwriting() {
-        assert_eq!(super::MAX_COPIES, 8);
-        assert_eq!(super::MAX_SKODAR_COPIES, 8);
-        for limit in [super::MAX_COPIES, super::MAX_SKODAR_COPIES] {
-            for in_flight in 3..=limit {
-                let (refused, overwritten, made) = run_frames_in_flight(limit, in_flight, 4 * limit);
-                assert_eq!((refused, overwritten), (0, 0), "{in_flight} in flight of {limit}");
-                assert_eq!(made, in_flight, "{in_flight} in flight of {limit}");
-            }
+    fn twelve_copy_slots_hold_every_frame_in_flight_without_refusing_or_overwriting() {
+        assert_eq!(super::COPY_SLOTS, 12);
+        let limit = super::COPY_SLOTS;
+        for in_flight in 3..=limit {
+            let (refused, overwritten, made) = run_frames_in_flight(limit, in_flight, 4 * limit);
+            assert_eq!((refused, overwritten), (0, 0), "{in_flight} in flight of {limit}");
+            assert_eq!(made, in_flight, "{in_flight} in flight of {limit}");
         }
         let (refused, overwritten, _) = run_frames_in_flight(4, 5, 16);
         assert!(refused > 0, "the old 4-pair pool must refuse 5 frames in flight");
@@ -6378,14 +6756,54 @@ mod resize_drain_tests {
     }
 
     #[test]
-    fn skodar_1plane_direct_hudless_bypasses_rt_pool_and_zeros_each_when_off() {
-        assert_eq!(super::MAX_SKODAR_COPIES, 8);
-        assert_eq!(super::SKODAR_KEEP, 2);
-        assert!(super::skodar_uses_direct_hudless(true));
-        assert!(!super::skodar_uses_direct_hudless(false));
-        assert_eq!(super::skodar_published_each(false, 3, 0), 0, "Map screen OFF must report 0 generated_each");
-        assert_eq!(super::skodar_published_each(true, 3, 3), 3);
-        assert_eq!(super::skodar_published_each(true, 3, 1), 1);
+    fn input_epoch_rejects_stale_publications_and_lazy_trim_reclaims_idle_copies() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+
+        // 1. Stale pre-toggle recorder submissions are rejected after epoch bump.
+        let epoch = AtomicU64::new(7);
+        let pending = Mutex::new(Vec::<u32>::new());
+        assert_eq!(
+            super::publish_current(&pending, &epoch, 7, || true, |v| v.push(1)),
+            super::Publication::Accepted
+        );
+        epoch.fetch_add(1, Release);
+        assert_eq!(
+            super::publish_current(&pending, &epoch, 7, || true, |v| v.push(2)),
+            super::Publication::Stale
+        );
+        assert_eq!(
+            super::publish_current(&pending, &epoch, 8, || false, |v| v.push(3)),
+            super::Publication::Stale
+        );
+        assert_eq!(*pending.lock().unwrap(), vec![1]);
+
+        // 2. Lazy COPIES trim detaches only idle slots (strong_count == 1) and keeps retry armed while busy.
+        let pool = Mutex::new(VecDeque::new());
+        let retry = AtomicBool::new(true);
+        let busy = Arc::new(10u32);
+        let idle = Arc::new(20u32);
+        {
+            let mut g = pool.lock().unwrap();
+            g.push_back(busy.clone());
+            g.push_back(idle);
+        }
+        let mut retired = Vec::new();
+        super::trim_copies(&pool, &retry, || true, |d| retired.extend(d));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(*retired[0], 20);
+        assert!(retry.load(Acquire), "busy slot still in pool must keep retry armed");
+        assert_eq!(pool.lock().unwrap().len(), 1);
+
+        // Once the in-flight list finishes (drops `busy`), the next trim reclaims it and clears retry.
+        drop(busy);
+        retired.clear();
+        super::trim_copies(&pool, &retry, || true, |d| retired.extend(d));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(*retired[0], 10);
+        assert!(!retry.load(Acquire), "empty pool clears retry");
+        assert!(pool.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -6409,6 +6827,19 @@ mod resize_drain_tests {
             line,
             "fg_state backend=ngx req_mult=4 eff_mult=1 presented_per_real=1.00 status=PlatformError(0xbad00002) vram_est_mib=612 tag_drops=5 watchdog_rearms=1"
         );
+    }
+
+    #[test]
+    fn watchdog_reset_pending_clears_after_peek_even_without_fg_take() {
+        WATCHDOG_RESET_PENDING.store(false, Release);
+        note_watchdog_submitted_reset(true);
+        assert!(take_watchdog_reset());
+        note_watchdog_submitted_reset(false);
+        assert!(!take_watchdog_reset());
+        note_watchdog_submitted_reset(true);
+        note_watchdog_submitted_reset(false);
+        assert!(take_watchdog_reset());
+        assert!(!take_watchdog_reset());
     }
 }
 

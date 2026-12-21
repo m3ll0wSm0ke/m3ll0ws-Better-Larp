@@ -1,22 +1,36 @@
 //! Pure Frontier & v0.7.0 `lmb.toml` environment projection, smart guardrails,
 //! resolution clamping, and dynamic cache path management. Never mutates owner files.
+mod pipeline;
 mod v06;
 use super::*;
 use larp_settings::{
     Value,
     conflicts::solve_mode,
     legacy::{self, Legacy},
-    lmb_config::LmbConfig,
+    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, LmbConfig},
     resolve::{Layers, resolve},
     store::Ini,
+};
+pub use pipeline::{
+    beer_rr_active, beer_rr_requested, effective_pipeline, override_for, pipeline_features,
+    pipeline_intent, rtx_capable, system_caps,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub const RESOLUTION_WHITELIST: &[&str] = &[
     "1280x720",
     "1664x936",
     "1920x1080",
+    "1920x1200",
     "2560x1080",
     "2560x1440",
+    "2560x1600",
     "3440x1440",
     "3840x1600",
     "3840x2160",
@@ -24,11 +38,8 @@ pub const RESOLUTION_WHITELIST: &[&str] = &[
     "5120x2160",
 ];
 
-pub const HEATWAVE_PIPELINES: [&str; 3] = [
-    "0ae87df57872cddb",
-    "a9f81cb27f8acf70",
-    "731a39171b568298",
-];
+pub const HEATWAVE_PIPELINES: [&str; 3] =
+    ["0ae87df57872cddb", "a9f81cb27f8acf70", "731a39171b568298"];
 
 #[derive(Default)]
 pub struct Host {
@@ -52,7 +63,10 @@ impl Host {
             inherited: std::env::vars_os()
                 .filter_map(|(k, v)| {
                     let k = k.to_str()?.to_ascii_uppercase();
-                    if !k.starts_with("LARP_") && k != "MIMALLOC_PURGE_DELAY" {
+                    if !k.starts_with("LARP_")
+                        && k != "MIMALLOC_PURGE_DELAY"
+                        && k != crate::large_pages::ENV_MIMALLOC_LARGE_PAGES
+                    {
                         return None;
                     }
                     Some((k, v.into_string().ok()?))
@@ -421,11 +435,17 @@ pub fn is_ultrawide(res: &str) -> bool {
     parse_resolution(res).is_some_and(|(w, h)| w * 9 > h * 16)
 }
 
-/// Clamp `match_monitor` (or explicit resolution on Series S) to a supported mode:
-/// - On 16:10 displays (`w * 10 == h * 16`), clamps to the largest inscribed 16:9 standard mode:
-///   `1920x1200 -> 1920x1080`, `2560x1600 / 2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`.
-/// - On `series_s`, never leaks ultrawide (`w * 9 > h * 16`): clamps to largest inscribed 16:9 mode
-///   at or below `2560x1440`.
+pub fn is_16_10(res: &str) -> bool {
+    parse_resolution(res).is_some_and(|(w, h)| w * 10 == h * 16)
+}
+
+/// Clamp `match_monitor` (or explicit resolution on Series S) to a supported mode
+/// matching engine `crates/larp-gpu/src/monitor.rs` (commit `81990ae`):
+/// - On Series X (`!series_s`), native 16:10 outputs `1920x1200` and `2560x1600` pass through
+///   unchanged; unsupported 16:10 sizes (`2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`)
+///   clamp to the largest inscribed 16:9 standard mode.
+/// - On `series_s`, 16:10 and ultrawide (`w * 9 > h * 16`) clamp to the largest inscribed 16:9
+///   standard mode at or below `2560x1440`.
 pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
     let Some((w, h)) = parse_resolution(screen) else {
         return screen.trim().to_string();
@@ -437,9 +457,13 @@ pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
         (1664, 936, "1664x936"),
         (1280, 720, "1280x720"),
     ];
-    let is_16_10 = w * 10 == h * 16;
+    let is_16_10_mode = w * 10 == h * 16;
+    let is_native_16_10 = matches!((w, h), (1920, 1200) | (2560, 1600));
+    if !series_s && is_native_16_10 {
+        return format!("{w}x{h}");
+    }
     let is_uw = w * 9 > h * 16;
-    if is_16_10 || (series_s && is_uw) {
+    if is_16_10_mode || (series_s && is_uw) {
         let cap_w = if series_s && is_uw { w.min(2560) } else { w };
         let cap_h = if series_s && is_uw { h.min(1440) } else { h };
         if let Some(&(_, _, mode)) = STANDARD_16_9
@@ -467,7 +491,9 @@ fn display_resolution(choice: &str, screen: Option<&str>, series_s: bool) -> Opt
     match choice {
         "monitor" | "match_monitor" => screen.map(|s| clamp_match_monitor(s, series_s)),
         "default" | "" => None,
-        res if series_s && is_ultrawide(res) => Some(clamp_match_monitor(res, true)),
+        res if series_s && (is_ultrawide(res) || is_16_10(res)) => {
+            Some(clamp_match_monitor(res, true))
+        }
         res => Some(res.into()),
     }
 }
@@ -612,7 +638,7 @@ pub fn build_facts(
     let sl_installed = streamline_ready(root);
     let xess_installed = xess_ready(root);
     let dlss_nr_installed = dlss_nr_ready(root, "auto", gpu);
-    let hdr_capable = gpu.selected_hdr_capable(monitor_sel);
+    let hdr_capable = gpu.selected_hdr_capable(monitor_sel).unwrap_or(false);
 
     facts.insert("rtx50".into(), is_rtx50.into());
     facts.insert("unlock_verified".into(), mfg_verified.into());
@@ -832,35 +858,30 @@ pub(crate) fn holds_dxil(folder: &Path) -> bool {
 // Smart Guardrails & Auto-Fix API (v0.7.0 `lmb.toml`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardrailSeverity {
     Info,
     Warning,
     Conflict,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuardrailFixAction {
-    DisableFg,
-    EnableFrameWarpWithFg,
-    SetMfgUnlocker(String),
+    Pipeline(larp_settings_core::pipeline::FixPatch),
     SetMovies(String),
     SetShaderReplace(String),
     DisableTreeTessellation,
-    DisableDlssNr,
     DisableRtGiUltra,
-    SetRrMode(String),
-    SetUpscaler(String),
-    SetFrameGenerator(String),
+    ModConflictFix(crate::mods::ConflictFix),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardrailFix {
     pub label: String,
     pub action: GuardrailFixAction,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guardrail {
     pub id: String,
     pub severity: GuardrailSeverity,
@@ -871,16 +892,7 @@ pub struct Guardrail {
 
 pub fn apply_guardrail_fix(cfg: &mut LmbConfig, action: &GuardrailFixAction) {
     match action {
-        GuardrailFixAction::DisableFg => {
-            cfg.graphics.frame_generation = "off".into();
-            cfg.graphics.xess_fg = "off".into();
-        }
-        GuardrailFixAction::EnableFrameWarpWithFg => {
-            cfg.graphics.frame_warp_with_fg = true;
-        }
-        GuardrailFixAction::SetMfgUnlocker(v) => {
-            cfg.graphics.mfg_unlocker = v.clone();
-        }
+        GuardrailFixAction::Pipeline(patch) => pipeline::apply_pipeline_fix(cfg, *patch),
         GuardrailFixAction::SetMovies(v) => {
             cfg.graphics.movies = v.clone();
         }
@@ -890,182 +902,93 @@ pub fn apply_guardrail_fix(cfg: &mut LmbConfig, action: &GuardrailFixAction) {
         GuardrailFixAction::DisableTreeTessellation => {
             cfg.graphics.tree_tessellation_enabled = false;
         }
-        GuardrailFixAction::DisableDlssNr => {
-            cfg.graphics.dlss_nr = false;
-        }
         GuardrailFixAction::DisableRtGiUltra => {
             cfg.graphics.rt_gi_ultra = false;
         }
-        GuardrailFixAction::SetRrMode(v) => {
-            cfg.graphics.rr_mode = v.clone();
+        GuardrailFixAction::ModConflictFix(_) => {}
+    }
+}
+
+/// Apply either a config guardrail fix or a filesystem-backed mod conflict auto-fix.
+pub fn apply_guardrail_fix_with_root(
+    root: &Path,
+    cfg: &mut LmbConfig,
+    action: &GuardrailFixAction,
+) -> Result<Option<String>> {
+    match action {
+        GuardrailFixAction::ModConflictFix(fix) => {
+            let synthetic = crate::mods::ModConflict {
+                id: String::new(),
+                kind: crate::mods::ConflictKind::DualCopy,
+                severity: crate::mods::ConflictSeverity::Warning,
+                title: String::new(),
+                detail: String::new(),
+                fix_label: None,
+                fix: Some(fix.clone()),
+                related_mod_id: None,
+            };
+            let note = crate::mods::inventory::resolve_conflict(root, &synthetic, cfg)?;
+            Ok(Some(note))
         }
-        GuardrailFixAction::SetUpscaler(v) => {
-            cfg.graphics.upscaler = v.clone();
-        }
-        GuardrailFixAction::SetFrameGenerator(v) => {
-            cfg.graphics.frame_generator = v.clone();
+        other => {
+            apply_guardrail_fix(cfg, other);
+            Ok(None)
         }
     }
 }
 
-/// Evaluate all v0.7.0 smart guardrails and mutual exclusions against `lmb.toml` + `Hardware`.
+/// Check the shared engine pipeline and launcher-specific installation issues.
 pub fn evaluate_guardrails(
     root: &Path,
     cfg: &LmbConfig,
     hw: &discover::Hardware,
 ) -> Vec<Guardrail> {
-    let mut out = Vec::new();
-    let vendor = hw.vendor_name();
-    let is_non_nvidia = matches!(vendor, "amd" | "intel");
-    let vram = hw.dedicated_mib.unwrap_or(0);
-    let vram_known = vram > 0;
-    let fg_on = matches!(
-        cfg.graphics.frame_generation.as_str(),
-        "2x" | "3x" | "4x" | "5x" | "6x"
-    );
-    let fg_multi = matches!(
-        cfg.graphics.frame_generation.as_str(),
-        "3x" | "4x" | "5x" | "6x"
-    );
-    let skodar = cfg.graphics.frame_generator == "skodar";
-    let warp_on = cfg.graphics.frame_warp == "on";
-    let xess_active = cfg.graphics.xess_fg == "on"
-        || (cfg.graphics.frame_generator == "xess" && fg_on && cfg.graphics.xess_fg != "off");
+    guardrails_for_pipeline(root, cfg, hw, &effective_pipeline(root, cfg, hw))
+}
 
-    // 1. Frame Warp + Frame Generation / XeSS FG conflict (with 2 Auto-Fix options)
-    if warp_on && (fg_on || xess_active) && !cfg.graphics.frame_warp_with_fg {
-        out.push(Guardrail {
-            id: "fg.warp".into(),
-            severity: GuardrailSeverity::Conflict,
-            title: "Frame Warp conflicts with frame generation".into(),
-            detail: "Disable frame generation or allow both with the experimental bypass.".into(),
-            fixes: vec![
-                GuardrailFix {
-                    label: "Disable FG".into(),
-                    action: GuardrailFixAction::DisableFg,
-                },
-                GuardrailFix {
-                    label: "Allow experimental bypass".into(),
-                    action: GuardrailFixAction::EnableFrameWarpWithFg,
-                },
-            ],
-        });
-    }
+pub fn guardrails_for_pipeline(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    effective: &larp_settings_core::pipeline::EffectivePipeline,
+) -> Vec<Guardrail> {
+    let mut out = pipeline::pipeline_guardrails(effective, cfg);
 
-    // 2. Skodar + MFG Unlocker = on
-    if skodar && cfg.graphics.mfg_unlocker == "on" {
+    if cfg.graphics.rt_gi_ultra
+        && let Some(vram) = hw.dedicated_mib.filter(|vram| *vram < 12288)
+    {
         out.push(Guardrail {
-            id: "skodar.mfg_unlocker".into(),
-            severity: GuardrailSeverity::Conflict,
-            title: "Skodar conflicts with forced MFG Unlocker".into(),
-            detail: "MFG Unlocker cannot be forced on while Skodar is the selected frame generator.".into(),
+            id: "rt_gi_ultra".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "Ultra RT GI may exceed GPU VRAM".into(),
+            detail: format!("Detected {vram} MiB VRAM. Ultra RT GI can add significant VRAM use."),
             fixes: vec![GuardrailFix {
-                label: "Set MFG Unlocker to Auto".into(),
-                action: GuardrailFixAction::SetMfgUnlocker("auto".into()),
+                label: "Turn off Ultra RT GI".into(),
+                action: GuardrailFixAction::DisableRtGiUltra,
             }],
         });
     }
 
-    // 3. VRAM < 12 GB warnings for rt_gi_ultra, dlss_nr, 3x-6x FG
-    if vram_known && vram < 12288 {
-        if cfg.graphics.rt_gi_ultra {
-            out.push(Guardrail {
-                id: "vram.rt_gi_ultra".into(),
-                severity: GuardrailSeverity::Warning,
-                title: "Ultra RT GI may exceed GPU VRAM".into(),
-                detail: format!(
-                    "Detected {} MiB VRAM (< 12 GB). Ultra RT GI significantly increases VRAM use and can cause Device Removed crashes.",
-                    vram
-                ),
-                fixes: vec![GuardrailFix {
-                    label: "Turn off Ultra RT GI".into(),
-                    action: GuardrailFixAction::DisableRtGiUltra,
-                }],
-            });
-        }
-        if cfg.graphics.dlss_nr {
-            out.push(Guardrail {
-                id: "vram.dlss_nr".into(),
-                severity: GuardrailSeverity::Warning,
-                title: "DLSS 5 is heavy for a card under 12 GB".into(),
-                detail: format!(
-                    "Detected {} MiB of video memory. DLSS 5 takes a lot of it and many frames a second; it pauses by itself when the memory runs short. A lower working size helps.",
-                    vram
-                ),
-                fixes: vec![GuardrailFix {
-                    label: "Turn off DLSS 5 NR".into(),
-                    action: GuardrailFixAction::DisableDlssNr,
-                }],
-            });
-        }
-        if fg_multi {
-            out.push(Guardrail {
-                id: "vram.fg_multi".into(),
-                severity: GuardrailSeverity::Warning,
-                title: "3x-6x Frame Generation needs 12 GB+ VRAM".into(),
-                detail: format!(
-                    "Detected {} MiB VRAM (< 12 GB) with {} Frame Generation active.",
-                    vram, cfg.graphics.frame_generation
-                ),
-                fixes: vec![GuardrailFix {
-                    label: "Disable Frame Generation".into(),
-                    action: GuardrailFixAction::DisableFg,
-                }],
-            });
-        }
+    // m3ll0w's Better Larp: DLSS 5 runs on any RTX card here, so warn under 12 GB.
+    if cfg.graphics.dlss_nr
+        && let Some(vram) = hw.dedicated_mib.filter(|vram| *vram < 12288)
+    {
+        out.push(Guardrail {
+            id: "vram.dlss_nr".into(),
+            severity: GuardrailSeverity::Warning,
+            title: "DLSS 5 is heavy for a card under 12 GB".into(),
+            detail: format!(
+                "Detected {} MiB of video memory. DLSS 5 takes a lot of it and many frames a second; it pauses by itself when the memory runs short. A lower working size helps.",
+                vram
+            ),
+            fixes: vec![GuardrailFix {
+                label: "Turn off DLSS 5 NR".into(),
+                action: GuardrailFixAction::Pipeline(larp_settings_core::pipeline::FixPatch::SetDlssNr(false)),
+            }],
+        });
     }
 
-    // 4. DLSS 5 NR vendor / upscaler / DLL checks
-    if cfg.graphics.dlss_nr {
-        if is_non_nvidia {
-            out.push(Guardrail {
-                id: "dlss_nr.vendor".into(),
-                severity: GuardrailSeverity::Conflict,
-                title: "DLSS 5 Neural Rendering requires an NVIDIA GPU".into(),
-                detail: format!("Detected {vendor} GPU. Disable DLSS 5 Neural Rendering."),
-                fixes: vec![GuardrailFix {
-                    label: "Turn off DLSS 5 NR".into(),
-                    action: GuardrailFixAction::DisableDlssNr,
-                }],
-            });
-        } else if !matches!(cfg.graphics.upscaler.as_str(), "dlss" | "dlss-rr") {
-            out.push(Guardrail {
-                id: "dlss_nr.upscaler".into(),
-                severity: GuardrailSeverity::Warning,
-                title: "DLSS 5 NR requires DLSS or DLSS Ray Reconstruction".into(),
-                detail: format!(
-                    "Current upscaler is '{}'. Switch to DLSS-RR or disable DLSS 5 NR.",
-                    cfg.graphics.upscaler
-                ),
-                fixes: vec![
-                    GuardrailFix {
-                        label: "Use DLSS-RR".into(),
-                        action: GuardrailFixAction::SetUpscaler("dlss-rr".into()),
-                    },
-                    GuardrailFix {
-                        label: "Turn off DLSS 5 NR".into(),
-                        action: GuardrailFixAction::DisableDlssNr,
-                    },
-                ],
-            });
-        } else if !dlss_nr_ready(root, &cfg.graphics.dlss_nr_build, hw) {
-            out.push(Guardrail {
-                id: "dlss_nr.missing_dll".into(),
-                severity: GuardrailSeverity::Warning,
-                title: "The DLSS 5 file is not here yet".into(),
-                detail: format!(
-                    "The launcher downloads nvngx_dlssnr.dll (184 MB) by itself. You can play meanwhile: DLSS 5 starts when it is there. Without internet, put it into {}.",
-                    if hw.arch_name() == "blackwell" { "bin/dlssnr" } else { nvidia::OPEN_NR_DIR }
-                ),
-                fixes: vec![GuardrailFix {
-                    label: "Turn off DLSS 5 NR".into(),
-                    action: GuardrailFixAction::DisableDlssNr,
-                }],
-            });
-        }
-    }
-
-    // 5. movies = off warning (breaks in-game TVs)
+    // movies = off warning (breaks in-game TVs)
     if cfg.graphics.movies == "off" {
         out.push(Guardrail {
             id: "movies.off".into(),
@@ -1093,30 +1016,6 @@ pub fn evaluate_guardrails(
         });
     }
 
-    // 7. 4K + DLSS-RR Balanced warning (GitHub #147)
-    let is_4k = effective_resolution(cfg, hw)
-        .as_deref()
-        .and_then(parse_resolution)
-        .is_some_and(|(w, h)| w >= 3840 && h >= 2160);
-    if is_4k && cfg.graphics.upscaler == "dlss-rr" && cfg.graphics.rr_mode == "balanced" {
-        out.push(Guardrail {
-            id: "dlss_rr.4k_balanced".into(),
-            severity: GuardrailSeverity::Warning,
-            title: "4K + DLSS-RR Balanced may show artifacts or heavy overhead".into(),
-            detail: "At 4K with DLSS Ray Reconstruction, Performance or Quality RR mode is recommended over Balanced (GitHub #147).".into(),
-            fixes: vec![
-                GuardrailFix {
-                    label: "Switch RR Mode to Performance".into(),
-                    action: GuardrailFixAction::SetRrMode("perf".into()),
-                },
-                GuardrailFix {
-                    label: "Switch RR Mode to Quality".into(),
-                    action: GuardrailFixAction::SetRrMode("quality".into()),
-                },
-            ],
-        });
-    }
-
     // 8. tree_tessellation_enabled carryover warning
     if cfg.graphics.tree_tessellation_enabled {
         out.push(Guardrail {
@@ -1131,44 +1030,106 @@ pub fn evaluate_guardrails(
         });
     }
 
-    // 9. Non-NVIDIA GPU with NVIDIA-only upscaler / FG
-    if is_non_nvidia && matches!(cfg.graphics.upscaler.as_str(), "dlss" | "dlss-rr") {
-        out.push(Guardrail {
-            id: "upscaler.non_nvidia".into(),
-            severity: GuardrailSeverity::Warning,
-            title: "DLSS selected on non-NVIDIA GPU".into(),
-            detail: format!("Detected {vendor} GPU. Switch upscaler to FSR or XeSS."),
-            fixes: vec![GuardrailFix {
-                label: "Switch Upscaler to FSR".into(),
-                action: GuardrailFixAction::SetUpscaler("fsr".into()),
-            }],
-        });
-    }
-    if is_non_nvidia && fg_on && cfg.graphics.frame_generator == "dlss" {
-        out.push(Guardrail {
-            id: "fg.non_nvidia".into(),
-            severity: GuardrailSeverity::Warning,
-            title: "DLSS Frame Generation selected on non-NVIDIA GPU".into(),
-            detail: format!("Detected {vendor} GPU. Switch Frame Generator to FSR or XeSS."),
-            fixes: vec![GuardrailFix {
-                label: "Switch Frame Generator to FSR".into(),
-                action: GuardrailFixAction::SetFrameGenerator("fsr".into()),
-            }],
-        });
+    // 10. Live mod & proxy conflict guardrails
+    if !cfg.mods.clean_launch {
+        let mod_inv = crate::mods::inventory::scan(root, cfg, None);
+        for c in mod_inv.conflicts {
+            if matches!(
+                c.kind,
+                crate::mods::ConflictKind::ViseMnkCollision
+                    | crate::mods::ConflictKind::ExternalViceHook
+                    | crate::mods::ConflictKind::DuplicatePlugin
+                    | crate::mods::ConflictKind::ProxySlotConflict
+                    | crate::mods::ConflictKind::ForeignXinput
+                    | crate::mods::ConflictKind::DualCopy
+            ) {
+                let severity = match c.severity {
+                    crate::mods::ConflictSeverity::Error => GuardrailSeverity::Conflict,
+                    crate::mods::ConflictSeverity::Warning => GuardrailSeverity::Warning,
+                    crate::mods::ConflictSeverity::Info => GuardrailSeverity::Info,
+                };
+                let fixes = match (c.fix_label, c.fix) {
+                    (Some(label), Some(fix)) => vec![GuardrailFix {
+                        label,
+                        action: GuardrailFixAction::ModConflictFix(fix),
+                    }],
+                    _ => Vec::new(),
+                };
+                out.push(Guardrail {
+                    id: c.id,
+                    severity,
+                    title: c.title,
+                    detail: c.detail,
+                    fixes,
+                });
+            }
+        }
     }
 
     out
+}
+
+pub const OWNED_OVERRIDE: &str = "LARP_OWNED";
+
+fn addon_ids(list: &str) -> impl Iterator<Item = String> + '_ {
+    list.split(',')
+        .map(|id| id.trim().to_ascii_uppercase())
+        .filter(|id| !id.is_empty() && id != "NONE")
+}
+
+pub fn grant_addons(cfg: &mut LmbConfig, list: &str) {
+    for id in addon_ids(list) {
+        if id == ADDON_ULTIMATE_EDITION {
+            cfg.addons.ultimate_edition = true;
+        } else if id == ADDON_VICE_CITY_PACK {
+            cfg.addons.vice_city_pack = true;
+        } else if !cfg.addons.extra_ids.contains(&id) {
+            cfg.addons.extra_ids.push(id);
+        }
+    }
+}
+
+fn names_owned_override(key: &str) -> bool {
+    key.trim().eq_ignore_ascii_case(OWNED_OVERRIDE)
+}
+
+pub fn owned_override(cfg: &LmbConfig) -> Option<&str> {
+    cfg.overrides
+        .iter()
+        .filter(|(key, _)| names_owned_override(key))
+        .last()
+        .map(|(_, list)| list.as_str())
+}
+
+pub fn addon_owned(cfg: &LmbConfig, addon: &str) -> bool {
+    match owned_override(cfg) {
+        Some(list) => addon_ids(list).any(|id| id == addon),
+        None => cfg.owned_addon_ids().iter().any(|id| id == addon),
+    }
+}
+
+pub fn canonicalize_addons(cfg: &mut LmbConfig) {
+    for listed in std::mem::take(&mut cfg.addons.extra_ids) {
+        grant_addons(cfg, &listed);
+    }
+}
+
+pub fn reconcile_addons(cfg: &mut LmbConfig) {
+    canonicalize_addons(cfg);
+    let Some(list) = owned_override(cfg).map(str::to_owned) else {
+        return;
+    };
+    cfg.addons.ultimate_edition = false;
+    cfg.addons.vice_city_pack = false;
+    grant_addons(cfg, &list);
+    cfg.overrides.retain(|key, _| !names_owned_override(key));
 }
 
 // ---------------------------------------------------------------------------
 // Dynamic Cache Path Resolution, Migration, Clear & Move
 // ---------------------------------------------------------------------------
 
-pub fn resolved_cache_dir(
-    root: &Path,
-    cfg: &LmbConfig,
-    local_app_data: Option<&Path>,
-) -> PathBuf {
+pub fn resolved_cache_dir(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> PathBuf {
     if !cfg.meta.cache_dir.trim().is_empty() {
         return PathBuf::from(cfg.meta.cache_dir.trim());
     }
@@ -1270,16 +1231,14 @@ impl<'a> ReleaseShaders<'a> {
 pub struct CacheReconcile {
     pub changed: bool,
     pub notice: Option<String>,
+    pub carry: Option<CatalogCarry>,
 }
 
 fn cleanable_cache(root: &Path, local_app_data: Option<&Path>, dir: &Path) -> bool {
-    let named = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            n.strip_prefix("cache-")
-                .is_some_and(|slot| valid_cache_epoch(slot) && !slot.eq_ignore_ascii_case("v06"))
-        });
+    let named = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.strip_prefix("cache-")
+            .is_some_and(|slot| valid_cache_epoch(slot) && !slot.eq_ignore_ascii_case("v06"))
+    });
     let managed = local_app_data
         .filter(|p| p.is_absolute())
         .map(|local| local.join("larp-more-better"));
@@ -1287,6 +1246,25 @@ fn cleanable_cache(root: &Path, local_app_data: Option<&Path>, dir: &Path) -> bo
         && dir
             .parent()
             .is_some_and(|parent| parent == root || managed.as_deref() == Some(parent))
+}
+
+fn legacy_cache(root: &Path, local_app_data: Option<&Path>, dir: &Path) -> bool {
+    dir == root.join("cache-v06")
+        || local_app_data
+            .filter(|p| p.is_absolute())
+            .is_some_and(|local| {
+                [
+                    "larp-more-better/cache-v06",
+                    "larp-epoch3-frontier/cache-v06",
+                ]
+                .into_iter()
+                .any(|legacy| dir == local.join(legacy))
+            })
+}
+
+fn carry_source(root: &Path, local_app_data: Option<&Path>, dir: &Path) -> bool {
+    dir.is_absolute()
+        && (cleanable_cache(root, local_app_data, dir) || legacy_cache(root, local_app_data, dir))
 }
 
 pub fn old_cache_dir(
@@ -1309,7 +1287,28 @@ pub fn remove_old_cache(old: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
+fn custom_cache(cfg: &LmbConfig) -> bool {
+    !cfg.meta.cache_dir.trim().is_empty()
+        || cfg
+            .overrides
+            .get("LARP_CACHE_DIR")
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn reconcile_cache_epoch(
+    root: &Path,
+    cfg: &mut LmbConfig,
+    release: ReleaseShaders,
+    local_app_data: Option<&Path>,
+) -> CacheReconcile {
+    let mut outcome = rotate_cache_slot(root, cfg, release, local_app_data);
+    outcome.carry = outcome
+        .carry
+        .or_else(|| CatalogCarry::pending(root, cfg, local_app_data));
+    outcome
+}
+
+fn rotate_cache_slot(
     root: &Path,
     cfg: &mut LmbConfig,
     release: ReleaseShaders,
@@ -1321,7 +1320,7 @@ pub fn reconcile_cache_epoch(
         release.acknowledge(cfg);
         return CacheReconcile {
             changed: true,
-            notice: None,
+            ..Default::default()
         };
     }
     let bumped = cfg.meta.last_version != release.version;
@@ -1332,30 +1331,30 @@ pub fn reconcile_cache_epoch(
     if recorded == epoch || same_hash {
         if bumped {
             return CacheReconcile {
-                changed: false,
                 notice: Some(format!(
                     "Updated to {} — saves, settings, and shader cache kept (no recompile needed).",
                     release.version
                 )),
+                ..Default::default()
             };
         }
         let before = cfg.meta.clone();
         release.acknowledge(cfg);
         return CacheReconcile {
             changed: cfg.meta != before,
-            notice: None,
+            ..Default::default()
         };
     }
-    let custom = !cfg.meta.cache_dir.trim().is_empty()
-        || cfg
-            .overrides
-            .get("LARP_CACHE_DIR")
-            .is_some_and(|s| !s.trim().is_empty());
+    let custom = custom_cache(cfg);
     let mut changed = false;
+    let mut carry = None;
     if cfg.meta.cache_slot != epoch {
         let old = managed_cache_dir(root, cfg, local_app_data);
         cfg.meta.cache_slot = epoch.into();
-        if cleanable_cache(root, local_app_data, &old)
+        if !custom {
+            carry = CatalogCarry::between(&old, &managed_cache_dir(root, cfg, local_app_data));
+        }
+        if carry_source(root, local_app_data, &old)
             && old.is_dir()
             && let Some(old) = old.to_str()
         {
@@ -1377,7 +1376,411 @@ pub fn reconcile_cache_epoch(
     CacheReconcile {
         changed,
         notice: Some(notice),
+        carry,
     }
+}
+
+const PIPELINE_CATALOG_DIR: &str = "pipelines";
+const PIPELINE_CATALOG: [&str; 2] = ["created-pipelines.bin", "created-shaders.bin"];
+const CARRY_SUFFIX: &str = ".carrying";
+const SLOT_WAIT: Duration = Duration::from_secs(120);
+const COPY_LIMIT: Duration = Duration::from_secs(60);
+const STOP_WAIT: Duration = Duration::from_secs(2);
+const RETRY_PAUSE: Duration = Duration::from_millis(20);
+static CARRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub struct SlotLock {
+    _held: fs::File,
+}
+
+impl SlotLock {
+    fn open(slot: &Path) -> Result<fs::File> {
+        ensure_safe_managed_cache(slot)?;
+        let path = slot_lock_path(slot)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        no_link(&path)?;
+        Ok(fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?)
+    }
+
+    fn claim(slot: &Path, until: Instant, state: &CarryState) -> Result<Self> {
+        let lock = Self::open(slot)?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => {
+                    state.live()?;
+                    return Ok(Self { _held: lock });
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+                Err(fs::TryLockError::WouldBlock)
+                    if Instant::now() < until && state.live().is_ok() =>
+                {
+                    std::thread::sleep(RETRY_PAUSE)
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    anyhow::bail!("another launcher is using this shader cache")
+                }
+            }
+        }
+    }
+}
+
+fn slot_lock_path(slot: &Path) -> Result<PathBuf> {
+    let name = slot
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Shader cache folder has no name")?;
+    Ok(slot.with_file_name(format!(".{name}.catalog.lock")))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogCarry {
+    from: PathBuf,
+    into: PathBuf,
+}
+
+impl CatalogCarry {
+    fn between(from: &Path, into: &Path) -> Option<Self> {
+        (from != into).then(|| Self {
+            from: from.into(),
+            into: into.into(),
+        })
+    }
+
+    pub fn pending(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> Option<Self> {
+        let from = PathBuf::from(cfg.meta.old_cache_dir.trim());
+        if custom_cache(cfg) || !carry_source(root, local_app_data, &from) {
+            return None;
+        }
+        Self::between(&from, &managed_cache_dir(root, cfg, local_app_data))
+    }
+
+    fn missing(&self) -> Vec<(&'static str, PathBuf, PathBuf)> {
+        let from = self.from.join(PIPELINE_CATALOG_DIR);
+        let into = self.into.join(PIPELINE_CATALOG_DIR);
+        PIPELINE_CATALOG
+            .into_iter()
+            .map(|name| (name, from.join(name), into.join(name)))
+            .filter(|(_, source, target)| {
+                fs::symlink_metadata(source).is_ok_and(|found| found.is_file())
+                    && fs::symlink_metadata(target).is_err()
+            })
+            .collect()
+    }
+
+    pub fn start(self) -> Result<CarryJob> {
+        let slot = self.into.clone();
+        let planned = self.clone();
+        CarryJob::spawn(
+            slot,
+            Duration::ZERO,
+            COPY_LIMIT,
+            move || !planned.missing().is_empty(),
+            move |state| self.copy_missing(state),
+        )
+    }
+
+    fn copy_missing(&self, state: &CarryState) -> Result<()> {
+        if self.missing().is_empty() {
+            return Ok(());
+        }
+        let from = self.from.join(PIPELINE_CATALOG_DIR);
+        let into = self.into.join(PIPELINE_CATALOG_DIR);
+        ensure_safe_managed_cache(&self.from)?;
+        ensure_safe_managed_cache(&self.into)?;
+        no_link(&from)?;
+        no_link(&into)?;
+        for name in PIPELINE_CATALOG {
+            no_link(&from.join(name))?;
+        }
+        state.live()?;
+        remove_stale_partials(&into);
+        let missing = self.missing();
+        for (_, source, _) in &missing {
+            state
+                .total
+                .fetch_add(fs::metadata(source)?.len(), Ordering::Relaxed);
+        }
+        for (name, source, target) in missing {
+            fs::create_dir_all(&into)?;
+            let partial = next_partial(&into, name);
+            stage_catalog_file(&source, &partial, state)
+                .and_then(|()| state.publish(&partial, &target))
+                .with_context(|| format!("copying {name}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct CarryState {
+    done: AtomicU64,
+    total: AtomicU64,
+    cancelled: AtomicBool,
+    deadline: Instant,
+}
+
+impl CarryState {
+    fn until(deadline: Instant) -> Self {
+        Self {
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            deadline,
+        }
+    }
+
+    fn percent(&self) -> Option<u8> {
+        let total = self.total.load(Ordering::Relaxed);
+        let done = self.done.load(Ordering::Relaxed).min(total);
+        (total > 0).then(|| (done.saturating_mul(100) / total) as u8)
+    }
+
+    fn live(&self) -> Result<()> {
+        ensure!(
+            !self.cancelled.load(Ordering::SeqCst),
+            "the pipeline catalog copy was cancelled"
+        );
+        ensure!(
+            Instant::now() < self.deadline,
+            "the pipeline catalog copy did not finish in time"
+        );
+        Ok(())
+    }
+
+    fn publish(&self, partial: &Path, target: &Path) -> Result<bool> {
+        let linked = self.live().map(|()| fs::hard_link(partial, target));
+        let _ = fs::remove_file(partial);
+        match linked? {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CarryJob {
+    state: Arc<CarryState>,
+    worker: std::thread::JoinHandle<Result<LaunchClaim>>,
+}
+
+impl CarryJob {
+    fn spawn(
+        slot: PathBuf,
+        lock_wait: Duration,
+        limit: Duration,
+        needs_slot: impl FnOnce() -> bool + Send + 'static,
+        work: impl FnOnce(&CarryState) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let state = Arc::new(CarryState::until(start + limit));
+        let shared = state.clone();
+        let worker = std::thread::Builder::new().spawn(move || {
+            if !needs_slot() || ensure_safe_managed_cache(&slot).is_err() {
+                return Ok(LaunchClaim {
+                    _slot: None,
+                    carried: Ok(()),
+                });
+            }
+            let held = SlotLock::claim(&slot, start + lock_wait, &shared)?;
+            Ok(LaunchClaim {
+                _slot: Some(held),
+                carried: work(&shared),
+            })
+        })?;
+        Ok(Self { state, worker })
+    }
+
+    fn hand_off(self, until: Instant) -> Result<LaunchClaim> {
+        let state = self.state.clone();
+        match self.wait_until(until) {
+            Ok(Ok(late)) if state.live().is_err() => {
+                drop(late);
+                anyhow::bail!("the shader cache did not respond in time")
+            }
+            Ok(claim) => claim,
+            Err(stalled) => {
+                stalled.cancel();
+                anyhow::bail!("the shader cache did not respond in time")
+            }
+        }
+    }
+
+    pub fn percent(&self) -> Option<u8> {
+        self.state.percent()
+    }
+
+    fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn poll(self) -> Result<Result<LaunchClaim>, Self> {
+        if !self.worker.is_finished() {
+            return Err(self);
+        }
+        Ok(self.worker.join().unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "the pipeline catalog copy stopped unexpectedly"
+            ))
+        }))
+    }
+
+    pub fn stop(self) -> Result<Result<LaunchClaim>, Self> {
+        self.cancel();
+        self.wait_until(Instant::now() + STOP_WAIT)
+    }
+
+    fn wait_until(self, until: Instant) -> Result<Result<LaunchClaim>, Self> {
+        let mut job = self;
+        loop {
+            job = match job.poll() {
+                Err(job) if Instant::now() < until => job,
+                outcome => return outcome,
+            };
+            std::thread::sleep(RETRY_PAUSE);
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl CarryJob {
+    #[doc(hidden)]
+    pub fn stalled(
+        carry: CatalogCarry,
+        limit: Duration,
+    ) -> Result<(Self, std::sync::mpsc::Sender<()>)> {
+        let (holding, held_slot) = std::sync::mpsc::channel();
+        let (resume, stalled) = std::sync::mpsc::channel::<()>();
+        let job = Self::spawn(
+            carry.into.clone(),
+            Duration::ZERO,
+            limit,
+            || true,
+            move |state| {
+                let _ = holding.send(());
+                let _ = stalled.recv();
+                carry.copy_missing(state)
+            },
+        )?;
+        held_slot.recv_timeout(Duration::from_secs(30))?;
+        Ok((job, resume))
+    }
+}
+
+#[derive(Debug)]
+pub struct LaunchSlot {
+    dir: PathBuf,
+    carry: Option<CatalogCarry>,
+}
+
+#[derive(Debug)]
+pub struct LaunchClaim {
+    _slot: Option<SlotLock>,
+    pub carried: Result<()>,
+}
+
+impl LaunchSlot {
+    pub fn of(
+        root: &Path,
+        cfg: &LmbConfig,
+        local_app_data: Option<&Path>,
+        carry: Option<CatalogCarry>,
+    ) -> Option<Self> {
+        (!custom_cache(cfg)).then(|| Self {
+            dir: managed_cache_dir(root, cfg, local_app_data),
+            carry,
+        })
+    }
+
+    pub fn claim(self) -> Result<LaunchClaim> {
+        self.claim_within(SLOT_WAIT)
+    }
+
+    fn claim_within(self, wait: Duration) -> Result<LaunchClaim> {
+        let carry = self.carry;
+        CarryJob::spawn(
+            self.dir,
+            wait,
+            wait,
+            || true,
+            move |state| carry.map_or(Ok(()), |carry| carry.copy_missing(state)),
+        )?
+        .hand_off(Instant::now() + wait + STOP_WAIT)
+    }
+}
+
+fn partial_name(name: &str, process: u32, sequence: u64) -> String {
+    format!("{name}.pid-{process}.seq-{sequence}{CARRY_SUFFIX}")
+}
+
+fn is_partial(file_name: &str) -> bool {
+    let numbered = |text: &str, label: &str| {
+        text.strip_prefix(label)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    PIPELINE_CATALOG.iter().any(|name| {
+        file_name
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_suffix(CARRY_SUFFIX))
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(process, sequence)| {
+                numbered(process, "pid-") && numbered(sequence, "seq-")
+            })
+    })
+}
+
+fn remove_stale_partials(catalog: &Path) {
+    let Ok(entries) = fs::read_dir(catalog) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(is_partial)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn next_partial(into: &Path, name: &str) -> PathBuf {
+    let sequence = CARRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    into.join(partial_name(name, std::process::id(), sequence))
+}
+
+fn stage_catalog_file(source: &Path, partial: &Path, state: &CarryState) -> Result<()> {
+    state.live()?;
+    let mut reader = fs::File::open(source)?;
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(partial)?;
+    let copied = (|| -> Result<()> {
+        let mut chunk = vec![0u8; 1 << 20];
+        loop {
+            state.live()?;
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&chunk[..read])?;
+            state.done.fetch_add(read as u64, Ordering::Relaxed);
+        }
+        Ok(writer.sync_all()?)
+    })();
+    drop(writer);
+    if copied.is_err() {
+        let _ = fs::remove_file(partial);
+    }
+    copied
 }
 
 fn ensure_safe_managed_cache(path: &Path) -> Result<()> {
@@ -1441,6 +1844,52 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
+/// Portable shader cache directory placed directly beside the launcher (`<root>/cache-<slot>`
+/// or `<root>/cache-v07`, avoiding bare `cache` excluded by `no_cache`).
+pub fn portable_cache_dir(root: &Path, cfg: &LmbConfig) -> PathBuf {
+    let slot = cfg.meta.cache_slot.trim();
+    if valid_cache_epoch(slot) {
+        root.join(format!("cache-{slot}"))
+    } else {
+        root.join("cache-v07")
+    }
+}
+
+/// Recursively sum regular file sizes inside `cache_dir` (read-only, skips symlinks).
+pub fn cache_size_bytes(cache_dir: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize) -> u64 {
+        if depth > 16 {
+            return 0;
+        }
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return 0;
+        };
+        if meta.is_symlink() || !meta.is_dir() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if m.is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                total = total.saturating_add(walk(&p, depth + 1));
+            } else if m.is_file() {
+                total = total.saturating_add(m.len());
+            }
+        }
+        total
+    }
+    walk(cache_dir, 0)
+}
+
 /// Move shader cache contents safely from `src` to `dst` (cross-volume safe).
 pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
     ensure_safe_managed_cache(src)?;
@@ -1448,6 +1897,10 @@ pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
     if src == dst || !src.try_exists()? {
         return Ok(0);
     }
+    ensure!(
+        !dst.starts_with(src) && !src.starts_with(dst),
+        "Source and destination cache folders must not overlap"
+    );
     let copied = copy_dir_recursive(src, dst)?;
     let _ = dir_size_and_clear(src, true);
     Ok(copied)
@@ -1460,205 +1913,88 @@ pub fn move_cache(src: &Path, dst: &Path) -> Result<u64> {
 /// Build the minimal process bootstrap + explicit `[overrides]` environment for v0.7.0 `lmb.toml`
 /// launches.
 ///
-/// Crucially:
-/// - Does NOT freeze 77 engine runtime defaults (Rust `larp.exe` owns engine defaults).
-/// - Does NOT export locking `LARP_DLSS_PRESET`, `LARP_FG_BACKEND`, `LARP_RT_ULTRA`, `LARP_HDR`,
-///   `LARP_FRAME_WARP`, `LARP_DLSS_NR`, `LARP_MFG_UNLOCKER`, `LARP_CONTROLS`, `LARP_PROMPTS`,
-///   or `LARP_DS_TRIGGERS` from normal `lmb.toml` settings so F10 stays 100% live and unlocked!
-/// - Only exports process bootstrap vars + explicit `[overrides]` (which ARE locking).
+/// Provide bootstrap paths and explicit user overrides. Normal settings travel via --config.
 pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>, Vec<String>)> {
-    let mut out = Map::new();
-    let mut warnings = Vec::new();
-
-    // Dynamic cache dir
-    let cache_dir = resolved_cache_dir(root, cfg, host.local.as_deref());
-    out.insert(
-        "LARP_CACHE_DIR".into(),
-        cache_dir.to_string_lossy().into_owned(),
-    );
-    out.insert(
-        "LARP_DATA_DIR".into(),
-        root.join("data").to_string_lossy().into_owned(),
-    );
-
-    // Addons -> LARP_OWNED
-    let addons = cfg.owned_addon_ids();
-    if !addons.is_empty() {
-        out.insert("LARP_OWNED".into(), addons.join(","));
-    }
-
-    // Selected monitor (only when non-primary)
-    let mon = cfg.display.monitor.trim();
-    if !mon.is_empty() && !mon.eq_ignore_ascii_case("primary") && !mon.eq_ignore_ascii_case("default")
+    let mut out = Map::from([
+        (
+            "LARP_CACHE_DIR".into(),
+            resolved_cache_dir(root, cfg, host.local.as_deref())
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "LARP_DATA_DIR".into(),
+            root.join("data").to_string_lossy().into_owned(),
+        ),
+    ]);
+    // Enable 2 MiB OS large pages for mimalloc v3 by default unless low_memory
+    // mode is active (preferring conservative 4 KiB paging) or explicitly set
+    // in the parent environment / [overrides]. Mimalloc silently falls back to
+    // 4 KiB pages when SeLockMemoryPrivilege is absent.
+    let low_memory = cfg.graphics.low_memory.trim().eq_ignore_ascii_case("on")
+        || (cfg.graphics.low_memory.trim().eq_ignore_ascii_case("auto")
+            && (1..=16384).contains(&host.ram));
+    if let Some(inherited) = host
+        .inherited
+        .get(crate::large_pages::ENV_MIMALLOC_LARGE_PAGES)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
     {
-        out.insert("LARP_MONITOR".into(), mon.to_string());
-    }
-
-    // Display swapchain bootstrap flags
-    if cfg.display.no_tearing {
-        out.insert("LARP_NO_TEARING".into(), "1".into());
-    }
-
-    if cfg.controls.ds_haptics_gain != 0 {
         out.insert(
-            "LARP_HAPTICS_GAIN_DB".into(),
-            cfg.controls.ds_haptics_gain.to_string(),
+            crate::large_pages::ENV_MIMALLOC_LARGE_PAGES.into(),
+            inherited.into(),
+        );
+    } else if !low_memory {
+        out.insert(
+            crate::large_pages::ENV_MIMALLOC_LARGE_PAGES.into(),
+            "1".into(),
         );
     }
-    if cfg.controls.ds_trigger_strength != 100 {
-        out.insert(
-            "LARP_DS_TRIGGER_STRENGTH".into(),
-            cfg.controls.ds_trigger_strength.min(100).to_string(),
-        );
-    }
-    if !cfg.controls.ds_trigger_rumble {
-        out.insert("LARP_DS_TRIGGER_RUMBLE".into(), "0".into());
-    }
-    if !cfg.controls.ds_lightbar {
-        out.insert("LARP_DS_LIGHTBAR".into(), "off".into());
-    }
-
-    // DualSense audio bootstrap flags (match engine & launch.ps1: "0" when false)
-    if !cfg.controls.ds_speaker {
-        out.insert("LARP_DS_SPEAKER".into(), "0".into());
-    }
-    if cfg.controls.ds_speaker_gain != 0 {
-        out.insert(
-            "LARP_DS_SPEAKER_GAIN_DB".into(),
-            cfg.controls.ds_speaker_gain.to_string(),
-        );
-    }
-    if !cfg.controls.ds_police_radio {
-        out.insert("LARP_DS_POLICE_RADIO".into(), "0".into());
-    }
-
-    // DLSS 5 Neural Rendering directory bootstrap (never sets locking LARP_DLSS_NR)
-    if cfg.graphics.dlss_nr {
-        if let Some(dir) = v06::find_dlss_nr_dir(root, &cfg.graphics.dlss_nr_build, &host.gpu) {
-            out.insert(
-                "LARP_DLSS_NR_PATH".into(),
-                dir.to_string_lossy().into_owned(),
-            );
+    let doc = cfg.document();
+    let effective = effective_pipeline(root, cfg, &host.gpu);
+    if beer_rr_requested(&doc) {
+        out.insert("LARP_RR_RT_BLEND".into(), "off".into());
+        if !beer_rr_active(&doc, &effective) {
+            out.insert("LARP_RR_RAW".into(), "0".into());
         }
+    }
+    // DLSS 5 Neural Rendering: warnings only (never sets locking LARP_DLSS_NR)
+    let mut nr_warnings: Vec<String> = Vec::new();
+    if cfg.graphics.dlss_nr {
+        // As in Larp More Better 0.8: the engine finds bin\dlssnr itself, so no folder is passed on.
+        let found = v06::find_dlss_nr_dir(root, &cfg.graphics.dlss_nr_build, &host.gpu).is_some();
         // The engine finds the openNR build in its own folder; it is named to no other search path.
         match nvidia::open_nr(root).filter(|_| host.gpu.arch_name() != "blackwell") {
-            Some(file) if !nvidia::is_open_nr(&file) => warnings.push(format!(
+            Some(file) if !nvidia::is_open_nr(&file) => nr_warnings.push(format!(
                 "DLSS 5: the nvngx_dlssnr.dll in {} is not the openNR build 310.9.16, so DLSS 5 stays off.",
                 nvidia::OPEN_NR_DIR
             )),
             Some(_) => {}
-            None if !out.contains_key("LARP_DLSS_NR_PATH") => {
-                warnings.push("DLSS 5 is on, but its file is not here yet: it starts when the launcher has downloaded it.".into());
+            None if !found => {
+                nr_warnings.push("DLSS 5 is on, but its file is not here yet: it starts when the launcher has downloaded it.".into());
             }
             None => {}
         }
     }
 
-    // Optional SDK dir paths (only if present on disk)
-    let sl_dir = root.join("bin/streamline");
-    if sl_dir.join("sl.interposer.dll").is_file() {
-        out.insert(
-            "LARP_STREAMLINE_DIR".into(),
-            sl_dir.to_string_lossy().into_owned(),
-        );
-    }
-    if xess_ready(root) {
-        out.insert(
-            "LARP_XESS_PATH".into(),
-            root.join("bin/xess").to_string_lossy().into_owned(),
-        );
-    }
-
-    // Shader replace bootstrap
-    match cfg.graphics.shader_replace.as_str() {
-        "off" => {
-            out.insert(SHADER_REPLACE.into(), "off".into());
-        }
-        "on" => {
-            let sr = inside(root, Path::new("bin/shader-replace"))?;
-            if holds_dxil(&sr) {
-                out.insert(SHADER_REPLACE.into(), sr.to_string_lossy().into_owned());
-            } else {
-                out.insert(SHADER_REPLACE.into(), "off".into());
-                warnings.push("shader_replace = on but bin/shader-replace has no .dxil files.".into());
-            }
-        }
-        _ => {
-            let sr = inside(root, Path::new("bin/shader-replace"))?;
-            if holds_dxil(&sr) {
-                out.insert(SHADER_REPLACE.into(), sr.to_string_lossy().into_owned());
-            }
-        }
-    }
-
-    // UI overlay bootstrap flags
-    if !cfg.ui.advisor {
-        out.insert("LARP_NO_ADVISOR".into(), "1".into());
-    }
-    if cfg.ui.hud_specs {
-        out.insert("LARP_HUD_SPECS".into(), "1".into());
-    }
-
-    // Auto VRR pacing (never exports competing LARP_FRAME_PACING and LARP_FRAME_RATE together!)
-    if cfg.display.frame_pacing == "auto_vrr" {
-        if let Some(hz) = host.gpu.selected_refresh(&cfg.display.monitor) {
-            let mut fg_map = Map::new();
-            fg_map.insert(
-                "frame_generation".into(),
-                cfg.graphics.frame_generation.clone(),
-            );
-            if let Some(cap) = crate::launch::vrr_rate(hz, &fg_map) {
-                out.insert("LARP_FRAME_RATE".into(), cap.to_string());
-            }
-        }
-    }
-
-    // Apply explicit [overrides] last (locking env vars; empty value unsets).
-    for (k, v) in &cfg.overrides {
-        let key = k.trim().to_ascii_uppercase();
+    pipeline::bootstrap_mfg_unlocker(root, cfg, &host.gpu, &effective, &mut out);
+    for (key, value) in &cfg.overrides {
+        let key = key.trim().to_ascii_uppercase();
         if key.is_empty() {
             continue;
         }
-        if v.is_empty() {
+        if value.is_empty() {
             out.remove(&key);
         } else {
-            out.insert(key, v.clone());
+            out.insert(key, value.clone());
         }
     }
-
-    // Heatwave distortion off -> append hashes to LARP_SKIP_PIPELINES without clobbering user entries
-    const SKIP: &str = "LARP_SKIP_PIPELINES";
-    if !cfg.graphics.heatwave && !cfg.overrides.get(SKIP).is_some_and(String::is_empty) {
-        let mut hashes = Vec::new();
-        for item in host
-            .inherited
-            .get(SKIP)
-            .into_iter()
-            .chain(out.get(SKIP))
-            .flat_map(|v| v.split(','))
-            .chain(HEATWAVE_PIPELINES)
-        {
-            let hash = item.trim().to_ascii_lowercase();
-            if !hash.is_empty() && !hashes.contains(&hash) {
-                hashes.push(hash);
-            }
-        }
-        out.insert(SKIP.into(), hashes.join(","));
-    }
-
-    // Guard: never export both LARP_FRAME_PACING and LARP_FRAME_RATE simultaneously
-    if out.contains_key("LARP_FRAME_PACING") {
-        out.remove("LARP_FRAME_RATE");
-    } else if out.contains_key("LARP_FRAME_RATE") {
-        out.remove("LARP_FRAME_PACING_FPS");
-    }
-
-    for g in evaluate_guardrails(root, cfg, &host.gpu) {
-        if g.severity != GuardrailSeverity::Info {
-            warnings.push(format!("{}: {}", g.id, g.title));
-        }
-    }
-
+    let mut warnings: Vec<String> = guardrails_for_pipeline(root, cfg, &host.gpu, &effective)
+        .into_iter()
+        .filter(|guard| guard.severity != GuardrailSeverity::Info)
+        .map(|guard| format!("{}: {}", guard.title, guard.detail))
+        .collect();
+    warnings.extend(nr_warnings);
     Ok((out, warnings))
 }
 
@@ -1814,7 +2150,7 @@ pub fn scoped_env(
     }
     if g("upscaler") == "dlss-rr" {
         set("RR_HIT_DISTANCE", "1");
-        if !matches!(val("rr_rt_blend"), "auto" | "off") {
+        if !matches!(val("rr_rt_blend"), "" | "auto" | "default") {
             set("RR_RT_BLEND", val("rr_rt_blend"))
         }
     }
@@ -1970,7 +2306,14 @@ mod tests {
         // 6P+8E+2LP-E Core Ultra 9 285H (no-HT): 6 P-cores, 6 P-LPs -> 5 workers
         assert_eq!(
             workers(
-                &Host { logical: 16, intel_hybrid: true, p_cores: 6, p_lps: 6, lpe_cores: 2, ..Default::default() },
+                &Host {
+                    logical: 16,
+                    intel_hybrid: true,
+                    p_cores: 6,
+                    p_lps: 6,
+                    lpe_cores: 2,
+                    ..Default::default()
+                },
                 "on"
             ),
             5
@@ -1978,7 +2321,14 @@ mod tests {
         // 6P+8E i5-14600KF (HT): 6 P-cores, 12 P-LPs -> 5 workers
         assert_eq!(
             workers(
-                &Host { logical: 20, intel_hybrid: true, p_cores: 6, p_lps: 12, lpe_cores: 0, ..Default::default() },
+                &Host {
+                    logical: 20,
+                    intel_hybrid: true,
+                    p_cores: 6,
+                    p_lps: 12,
+                    lpe_cores: 0,
+                    ..Default::default()
+                },
                 "on"
             ),
             5
@@ -1986,7 +2336,14 @@ mod tests {
         // 8P+16E Core Ultra 9 285K / 275HX (no-HT): 8 P-cores, 8 P-LPs -> 6 workers
         assert_eq!(
             workers(
-                &Host { logical: 24, intel_hybrid: true, p_cores: 8, p_lps: 8, lpe_cores: 0, ..Default::default() },
+                &Host {
+                    logical: 24,
+                    intel_hybrid: true,
+                    p_cores: 8,
+                    p_lps: 8,
+                    lpe_cores: 0,
+                    ..Default::default()
+                },
                 "on"
             ),
             6
@@ -1994,7 +2351,14 @@ mod tests {
         // 8P+16E i9-14900K (HT): 8 P-cores, 16 P-LPs -> 8 workers
         assert_eq!(
             workers(
-                &Host { logical: 32, intel_hybrid: true, p_cores: 8, p_lps: 16, lpe_cores: 0, ..Default::default() },
+                &Host {
+                    logical: 32,
+                    intel_hybrid: true,
+                    p_cores: 8,
+                    p_lps: 16,
+                    lpe_cores: 0,
+                    ..Default::default()
+                },
                 "on"
             ),
             8
@@ -2016,7 +2380,10 @@ mod tests {
 
         let mut out_no_lpe = Map::new();
         core_placement_with_lpe(&Map::new(), &Map::new(), &mut out_no_lpe, true, 0);
-        assert_eq!(out_no_lpe.get("LARP_CORES").map(String::as_str), Some("free"));
+        assert_eq!(
+            out_no_lpe.get("LARP_CORES").map(String::as_str),
+            Some("free")
+        );
 
         // Hybrid core classification separates P-cores, Ring-E (shared L3), and LP-E (no L3 overlap)
         let cores = vec![
@@ -2029,7 +2396,12 @@ mod tests {
         let probe = classify_hybrid_cores(&cores, &l3);
         assert_eq!(
             probe,
-            HybridProbe { intel_hybrid: true, p_cores: 2, p_lps: 2, lpe_cores: 1 }
+            HybridProbe {
+                intel_hybrid: true,
+                p_cores: 2,
+                p_lps: 2,
+                lpe_cores: 1
+            }
         );
 
         // rr_mode = default must never be seeded to balanced when upscaler = dlss-rr
@@ -2044,9 +2416,14 @@ mod tests {
 
     #[test]
     fn match_monitor_16_10_clamp_2560x1080_and_series_s_guard() {
+        assert!(RESOLUTION_WHITELIST.contains(&"1920x1200"));
         assert!(RESOLUTION_WHITELIST.contains(&"2560x1080"));
-        assert_eq!(clamp_match_monitor("1920x1200", false), "1920x1080");
-        assert_eq!(clamp_match_monitor("2560x1600", false), "2560x1440");
+        assert!(RESOLUTION_WHITELIST.contains(&"2560x1600"));
+        // Native 16:10 passes through on Series X and clamps to 16:9 on Series S (engine 81990ae).
+        assert_eq!(clamp_match_monitor("1920x1200", false), "1920x1200");
+        assert_eq!(clamp_match_monitor("2560x1600", false), "2560x1600");
+        assert_eq!(clamp_match_monitor("1920x1200", true), "1920x1080");
+        assert_eq!(clamp_match_monitor("2560x1600", true), "2560x1440");
         assert_eq!(clamp_match_monitor("2880x1800", false), "2560x1440");
         assert_eq!(clamp_match_monitor("3840x2400", false), "3840x2160");
         assert_eq!(clamp_match_monitor("2560x1080", false), "2560x1080");
@@ -2101,7 +2478,7 @@ mod tests {
             assert!(!vars.contains_key(key));
             cfg.overrides.insert(key.into(), "1".into());
         }
-        assert!(vars.contains_key("LARP_FRAME_RATE"));
+        assert!(!vars.contains_key("LARP_FRAME_RATE"));
         assert!(!vars.contains_key("LARP_FRAME_PACING"));
         cfg.overrides
             .insert("larp_frame_pacing".into(), "static".into());
@@ -2144,108 +2521,67 @@ mod tests {
     }
 
     #[test]
-    fn v07_controls_and_nr_directory_reach_the_runtime() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path().join("bin/dlssnr/fp8");
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("nvngx_dlssnr.dll"), b"test")?;
-        let mut cfg = LmbConfig::default();
-        cfg.graphics.dlss_nr = true;
-        cfg.graphics.dlss_nr_build = "fp8".into();
-        cfg.controls.ds_haptics_gain = -6;
-        cfg.controls.ds_lightbar = false;
-        cfg.controls.ds_trigger_rumble = false;
-        for strength in [0, 50, 75, 100, 101] {
-            cfg.controls.ds_trigger_strength = strength;
-            let saved = LmbConfig::parse(&cfg.serialize())?;
-            assert_eq!(saved.controls.ds_trigger_strength, strength.min(100));
-            let (vars, _) = v07_env(root.path(), &saved, &Host::default())?;
-            assert_eq!(vars["LARP_HAPTICS_GAIN_DB"], "-6");
-            assert_eq!(vars["LARP_DS_TRIGGER_RUMBLE"], "0");
-            assert_eq!(vars["LARP_DS_LIGHTBAR"], "off");
-            if strength < 100 {
-                assert_eq!(vars["LARP_DS_TRIGGER_STRENGTH"], strength.to_string());
-            }
-            assert_eq!(Path::new(&vars["LARP_DLSS_NR_PATH"]), dir);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn frame_warp_exposes_real_conflict_and_v07_env_never_locks_f10() -> Result<()> {
+    fn legacy_frame_warp_reports_its_conflict() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let root = d.path();
-        let l = legacy::load()?;
+        let legacy = legacy::load()?;
         let opt = Map::from([
             ("frame_warp".into(), "on".into()),
             ("streamline".into(), "on".into()),
         ]);
         let game = Map::from([("frame_generation".into(), "2x".into())]);
-        let (prev, _) = preview(root, &l, &opt, &game, &Map::new(), &Default::default())?;
-        assert!(
-            prev.findings.iter().any(|id| id == "fg.warp"),
-            "fg.warp must not be suppressed: {:?}",
-            prev.findings
-        );
+        let (preview, _) = preview(
+            d.path(),
+            &legacy,
+            &opt,
+            &game,
+            &Map::new(),
+            &Default::default(),
+        )?;
+        assert!(preview.findings.iter().any(|id| id == "fg.warp"));
+        Ok(())
+    }
 
-        // v0.7 guardrail check + Auto-Fix
-        let mut cfg = LmbConfig::default();
-        cfg.graphics.frame_warp = "on".into();
-        cfg.graphics.frame_generation = "2x".into();
-        cfg.graphics.dlss_preset = "m".into();
-        cfg.graphics.rt_ultra = "crisp".into();
-        cfg.display.hdr = true;
-        cfg.controls.ds_speaker = false;
-        cfg.controls.ds_police_radio = false;
-        cfg.graphics.heatwave = false;
-        cfg.overrides.insert("LARP_CUSTOM_LOCK".into(), "42".into());
-
-        let hw = discover::Hardware {
-            vendor: Some(0x10de),
-            gpu: Some("NVIDIA GeForce RTX 4070".into()),
-            dedicated_mib: Some(8192),
-            driver_version: Some("621.01".into()),
-            ..Default::default()
-        };
-        let guardrails = evaluate_guardrails(root, &cfg, &hw);
-        assert!(guardrails.iter().any(|g| g.id == "fg.warp"));
-
-        let host = Host {
-            gpu: hw,
-            local: Some(root.join("localapp")),
-            ..Default::default()
-        };
-        let (env_out, _) = v07_env(root, &cfg, &host)?;
-        // Locking F10 vars must NOT be exported from normal lmb.toml settings!
-        for forbidden in [
-            "LARP_DLSS_PRESET",
-            "LARP_FG_BACKEND",
-            "LARP_RT_ULTRA",
-            "LARP_HDR",
-            "LARP_FRAME_WARP",
-            "LARP_DLSS_NR",
-            "LARP_MFG_UNLOCKER",
-            "LARP_CONTROLS",
-            "LARP_PROMPTS",
-            "LARP_DS_TRIGGERS",
+    #[test]
+    fn v07_leaves_display_overlay_and_dualsense_values_in_the_config() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let host = Host::default();
+        let def = LmbConfig::default();
+        let (base_vars, _) = v07_env(root, &def, &host)?;
+        for menu_owned in [
+            "LARP_SYNC_INTERVAL",
+            "LARP_PERF_OVERLAY_STYLE",
+            "LARP_PANEL_CORNER",
+            "LARP_SHADER_TOAST",
         ] {
             assert!(
-                !env_out.contains_key(forbidden),
-                "v07_env must not export locking var {forbidden}"
+                !base_vars.contains_key(menu_owned),
+                "default locked {menu_owned}"
             );
         }
-        // Bootstrap vars + overrides ARE exported cleanly
-        assert_eq!(env_out.get("LARP_DS_SPEAKER").map(String::as_str), Some("0"));
-        assert_eq!(
-            env_out.get("LARP_DS_POLICE_RADIO").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            env_out.get("LARP_CUSTOM_LOCK").map(String::as_str),
-            Some("42")
-        );
-        assert!(env_out["LARP_SKIP_PIPELINES"].contains("0ae87df57872cddb"));
-        assert!(env_out["LARP_CACHE_DIR"].contains("cache-v07"));
+
+        let mut cfg = def;
+        cfg.display.sync_interval = 2;
+        cfg.ui.perf_overlay_style = "classic".into();
+        cfg.ui.panel_corner = "top-center".into();
+        cfg.ui.shader_toast = false;
+        cfg.controls.ds_speaker = false;
+        cfg.controls.ds_speaker_gain = 12;
+        let (vars, _) = v07_env(root, &cfg, &host)?;
+        // Menu-owned settings travel via lmb.toml so live F10 controls remain unlocked.
+        for menu_owned in [
+            "LARP_SYNC_INTERVAL",
+            "LARP_PERF_OVERLAY_STYLE",
+            "LARP_PANEL_CORNER",
+            "LARP_SHADER_TOAST",
+        ] {
+            assert!(
+                !vars.contains_key(menu_owned),
+                "normal setting locked {menu_owned}"
+            );
+        }
+        assert!(!vars.contains_key("LARP_DS_SPEAKER"));
+        assert!(!vars.contains_key("LARP_DS_SPEAKER_GAIN_DB"));
         Ok(())
     }
 
@@ -2310,8 +2646,13 @@ mod tests {
         let copied = move_cache(&v06_pack, &moved_dst)?;
         assert_eq!(copied, 6);
         assert!(moved_dst.join("pack.data").is_file());
+        assert_eq!(cache_size_bytes(&moved_dst), 6);
+        assert!(move_cache(&moved_dst, &moved_dst.join("nested")).is_err());
+        let port = portable_cache_dir(root, &cfg);
+        assert_eq!(port, root.join("cache-v07"));
         let freed = clear_cache(&moved_dst)?;
         assert_eq!(freed, 6);
+        assert_eq!(cache_size_bytes(&moved_dst), 0);
         assert!(!moved_dst.join("pack.data").exists());
         Ok(())
     }
@@ -2372,7 +2713,8 @@ mod tests {
             first,
             CacheReconcile {
                 changed: true,
-                notice: None
+                notice: None,
+                carry: None
             }
         );
         assert_eq!(cfg.meta.cache_epoch, "v070-a");
@@ -2421,7 +2763,9 @@ mod tests {
         assert!(!same_hash.changed);
         assert_eq!(
             same_hash.notice.as_deref(),
-            Some("Updated to v0.7.1 — saves, settings, and shader cache kept (no recompile needed).")
+            Some(
+                "Updated to v0.7.1 — saves, settings, and shader cache kept (no recompile needed)."
+            )
         );
         assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), v07);
         shaders("v0.7.1", Some("v070-a"), Some("AA")).acknowledge(&mut cfg);
@@ -2467,7 +2811,11 @@ mod tests {
             PathBuf::from("cache-v07"),
         ] {
             cfg.meta.old_cache_dir = tampered.to_string_lossy().into_owned();
-            assert_eq!(old_cache_dir(root, &cfg, Some(&local)), None, "{tampered:?}");
+            assert_eq!(
+                old_cache_dir(root, &cfg, Some(&local)),
+                None,
+                "{tampered:?}"
+            );
         }
 
         let mut custom = LmbConfig::default();
@@ -2485,7 +2833,10 @@ mod tests {
                 "New shader version (v070-b) — custom shader cache folder kept; shaders recompile on next launch."
             )
         );
-        assert_eq!(resolved_cache_dir(root, &custom, Some(&local)), root.join("mine"));
+        assert_eq!(
+            resolved_cache_dir(root, &custom, Some(&local)),
+            root.join("mine")
+        );
         let mut overridden = LmbConfig::default();
         shaders("v0.7.0", Some("v070-a"), None).acknowledge(&mut overridden);
         overridden
@@ -2500,6 +2851,990 @@ mod tests {
         assert_eq!(
             resolved_cache_dir(root, &overridden, Some(&local)),
             PathBuf::from("E:/pinned")
+        );
+        Ok(())
+    }
+
+    fn files_under(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    walk(base, &path, out)?;
+                } else {
+                    let name = path
+                        .strip_prefix(base)?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((name, fs::read(&path)?));
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        if dir.is_dir() {
+            walk(dir, dir, &mut out)?;
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn slot_with_catalog_and_blobs(dir: &Path) -> Result<()> {
+        for (name, bytes) in [
+            ("pack.data", &b"translated dxil pack"[..]),
+            ("pack.index", b"pack index"),
+            ("shaders/0a1b.dxil", b"translated shader"),
+            ("pipelines/created-pipelines.bin", b"VICPSOS1 pipeline list"),
+            ("pipelines/created-shaders.bin", b"shader container list"),
+            ("pipelines/quad-pipelines.txt", b"quad keys"),
+            ("pipelines/drawn-pipelines.txt", b"drawn keys"),
+            ("pipelines/pipelines.pack", b"driver pipeline blobs"),
+            ("dxcache/nv.bin", b"driver cache"),
+        ] {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn plan_rotation_from_v070_to_v080(
+        root: &Path,
+        local: &Path,
+        cfg: &mut LmbConfig,
+    ) -> CacheReconcile {
+        shaders("v0.7.0", Some("v070-a"), Some("aa")).acknowledge(cfg);
+        reconcile_cache_epoch(
+            root,
+            cfg,
+            shaders("v0.8.0", Some("v080-a"), Some("bb")),
+            Some(local),
+        )
+    }
+
+    fn rotate_from_v070_to_v080(root: &Path, local: &Path, cfg: &mut LmbConfig) -> CacheReconcile {
+        let rotated = plan_rotation_from_v070_to_v080(root, local, cfg);
+        if let Some(carry) = rotated.carry.clone() {
+            let _ = carry_now(carry);
+        }
+        rotated
+    }
+
+    fn finished(job: CarryJob) -> Result<LaunchClaim> {
+        job.wait_until(Instant::now() + COPY_LIMIT)
+            .map_err(|_| anyhow::anyhow!("the carry never finished"))?
+    }
+
+    fn carry_now(carry: CatalogCarry) -> Result<()> {
+        finished(carry.start()?)?.carried
+    }
+
+    fn live_state() -> CarryState {
+        CarryState::until(Instant::now() + COPY_LIMIT)
+    }
+
+    fn held(slot: &Path) -> Result<SlotLock> {
+        SlotLock::claim(slot, Instant::now(), &live_state())
+    }
+
+    fn reload(cfg: &LmbConfig) -> LmbConfig {
+        LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
+            &cfg.document().to_toml(),
+        ))
+    }
+
+    fn launch_into(slot: &Path, carry: Option<CatalogCarry>) -> LaunchSlot {
+        LaunchSlot {
+            dir: slot.into(),
+            carry,
+        }
+    }
+
+    fn catalog_of(dir: &Path, fill: u8, len: usize) -> Result<()> {
+        fs::create_dir_all(dir.join(PIPELINE_CATALOG_DIR))?;
+        for name in PIPELINE_CATALOG {
+            fs::write(dir.join(PIPELINE_CATALOG_DIR).join(name), vec![fill; len])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_planned_carry_copies_only_what_is_missing_and_then_skips_the_slot() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let old = local.join("larp-more-better/cache-v07");
+        slot_with_catalog_and_blobs(&old)?;
+        let fresh = local.join("larp-more-better/cache-v080-a");
+        let mut cfg = LmbConfig::default();
+
+        let rotated = plan_rotation_from_v070_to_v080(root, &local, &mut cfg);
+        let planned = CatalogCarry {
+            from: old.clone(),
+            into: fresh.clone(),
+        };
+        assert_eq!(rotated.carry, Some(planned.clone()));
+        assert!(!fresh.exists());
+        assert_eq!(
+            fs::read_dir(local.join("larp-more-better"))?.count(),
+            1,
+            "planning must not create a lock or a slot"
+        );
+
+        let mut reopened = reload(&cfg);
+        let retried = reconcile_cache_epoch(
+            root,
+            &mut reopened,
+            shaders("v0.8.0", Some("v080-a"), Some("bb")),
+            Some(&local),
+        );
+        assert!(!retried.changed);
+        assert_eq!(retried.carry, Some(planned.clone()));
+
+        fs::create_dir_all(fresh.join("pipelines"))?;
+        fs::write(
+            fresh.join("pipelines/created-shaders.bin"),
+            b"written by a launch that got halfway",
+        )?;
+        assert_eq!(
+            CatalogCarry::pending(root, &reopened, Some(&local)),
+            Some(planned.clone())
+        );
+
+        let job = planned.start()?;
+        while !job.worker.is_finished() {
+            std::thread::sleep(RETRY_PAUSE);
+        }
+        assert_eq!(job.percent(), Some(100));
+        finished(job)?.carried?;
+        assert_eq!(
+            files_under(&fresh)?,
+            [
+                (
+                    "pipelines/created-pipelines.bin".to_owned(),
+                    b"VICPSOS1 pipeline list".to_vec()
+                ),
+                (
+                    "pipelines/created-shaders.bin".to_owned(),
+                    b"written by a launch that got halfway".to_vec()
+                ),
+            ]
+        );
+        let copied = files_under(&fresh)?;
+        let playing = held(&fresh)?;
+        let again = finished(
+            CatalogCarry::pending(root, &reopened, Some(&local))
+                .context("carry still planned")?
+                .start()?,
+        )?;
+        again.carried?;
+        assert!(
+            again._slot.is_none(),
+            "a carry with nothing left to copy waited on the slot"
+        );
+        drop(playing);
+        assert_eq!(files_under(&fresh)?, copied);
+
+        reopened.meta.old_cache_dir = root.join("elsewhere").to_string_lossy().into_owned();
+        fs::remove_dir_all(&fresh)?;
+        assert_eq!(
+            CatalogCarry::pending(root, &reopened, Some(&local)),
+            None,
+            "only a recorded managed slot is a carry source"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publish_never_replaces_a_catalog_written_while_the_copy_ran() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let slot = d.path().join("cache-v080-a");
+        let into = slot.join("pipelines");
+        fs::create_dir_all(&into)?;
+        let source = d.path().join("old.bin");
+        fs::write(&source, b"carried from the old slot")?;
+        let target = into.join(PIPELINE_CATALOG[0]);
+        let state = live_state();
+
+        let partial = next_partial(&into, PIPELINE_CATALOG[0]);
+        stage_catalog_file(&source, &partial, &state)?;
+        assert_eq!(fs::read(&partial)?, b"carried from the old slot");
+        fs::write(&target, b"written by the engine meanwhile")?;
+        assert!(!state.publish(&partial, &target)?);
+        assert_eq!(fs::read(&target)?, b"written by the engine meanwhile");
+        assert_eq!(
+            files_under(&into)?,
+            [(
+                PIPELINE_CATALOG[0].to_owned(),
+                b"written by the engine meanwhile".to_vec()
+            )]
+        );
+
+        fs::remove_file(&target)?;
+        let partial = next_partial(&into, PIPELINE_CATALOG[0]);
+        stage_catalog_file(&source, &partial, &state)?;
+        assert!(state.publish(&partial, &target)?);
+        assert_eq!(
+            files_under(&into)?,
+            [(
+                PIPELINE_CATALOG[0].to_owned(),
+                b"carried from the old slot".to_vec()
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_numbered_partials_of_the_two_catalogs_are_recognized() -> Result<()> {
+        assert_eq!(
+            partial_name("created-pipelines.bin", 4100, 7),
+            "created-pipelines.bin.pid-4100.seq-7.carrying"
+        );
+        for partial in [
+            partial_name("created-pipelines.bin", 4100, 0),
+            partial_name("created-shaders.bin", 1, u64::MAX),
+        ] {
+            assert!(is_partial(&partial), "{partial}");
+        }
+        for kept in [
+            "created-pipelines.bin",
+            "created-shaders.bin",
+            "pipelines.pack",
+            "created-shaders.bin.carrying",
+            "created-shaders.bin.4100.7.carrying",
+            "created-shaders.bin.pid-.seq-7.carrying",
+            "created-shaders.bin.pid-4100.seq-.carrying",
+            "created-shaders.bin.pid-4100.seq-7x.carrying",
+            "created-shaders.bin.pid-41 00.seq-7.carrying",
+            "created-shaders.bin.pid-4100.seq-7.carrying.bak",
+            "created-shaders.bin.backup.pid-4100.seq-7.carrying",
+            "quad-pipelines.txt.pid-4100.seq-7.carrying",
+        ] {
+            assert!(!is_partial(kept), "{kept}");
+        }
+
+        let d = tempfile::tempdir()?;
+        let slot = d.path().join("cache-v080-a");
+        let into = slot.join("pipelines");
+        fs::create_dir_all(&into)?;
+        let name = PIPELINE_CATALOG[1];
+        let target = into.join(name);
+        let state = live_state();
+        let (first_source, second_source) = (d.path().join("first"), d.path().join("second"));
+        fs::write(&first_source, b"first launcher")?;
+        fs::write(&second_source, b"second launcher")?;
+
+        let (first, second) = (next_partial(&into, name), next_partial(&into, name));
+        assert_ne!(first, second);
+        stage_catalog_file(&first_source, &first, &state)?;
+        stage_catalog_file(&second_source, &second, &state)?;
+        assert_eq!(fs::read(&first)?, b"first launcher");
+        assert_eq!(fs::read(&second)?, b"second launcher");
+
+        assert!(state.publish(&first, &target)?);
+        assert!(!state.publish(&second, &target)?);
+        assert_eq!(
+            files_under(&into)?,
+            [(name.to_owned(), b"first launcher".to_vec())]
+        );
+
+        let taken = next_partial(&into, name);
+        fs::write(&taken, b"left by an earlier process with this id")?;
+        assert!(stage_catalog_file(&first_source, &taken, &state).is_err());
+        assert_eq!(
+            fs::read(&taken)?,
+            b"left by an earlier process with this id",
+            "a stage that never created its file must not delete one"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_carries_into_one_slot_leave_one_whole_catalog() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let fresh = managed.join("cache-v080-a");
+        let carries: Vec<CatalogCarry> = (1..=8u8)
+            .map(|launcher| {
+                let old = managed.join(format!("cache-old{launcher}"));
+                catalog_of(&old, launcher, 300_000)?;
+                CatalogCarry::between(&old, &fresh).context("carry planned")
+            })
+            .collect::<Result<_>>()?;
+        let start = std::sync::Barrier::new(carries.len());
+        let outcomes: Vec<Result<()>> = std::thread::scope(|scope| {
+            let runs: Vec<_> = carries
+                .into_iter()
+                .map(|carry| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        carry_now(carry)
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|run| run.join().expect("carry thread"))
+                .collect()
+        });
+        assert!(outcomes.iter().any(Result::is_ok));
+        for refused in outcomes.iter().filter_map(|outcome| outcome.as_ref().err()) {
+            assert_eq!(
+                refused.to_string(),
+                "another launcher is using this shader cache"
+            );
+        }
+
+        let carried = files_under(&fresh)?;
+        assert_eq!(
+            carried
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "pipelines/created-pipelines.bin",
+                "pipelines/created-shaders.bin"
+            ]
+        );
+        let launcher = carried[0].1[0];
+        assert!((1..=8).contains(&launcher));
+        for (name, bytes) in &carried {
+            assert_eq!(bytes.len(), 300_000, "{name}");
+            assert!(bytes.iter().all(|byte| *byte == launcher), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_launch_takes_the_slot_after_a_running_carry_and_keeps_later_carries_out() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let old = managed.join("cache-v07");
+        let fresh = managed.join("cache-v080-a");
+        catalog_of(&old, 7, 4096)?;
+        let carry = CatalogCarry::between(&old, &fresh).context("carry planned")?;
+
+        let (holding, held_slot) = std::sync::mpsc::channel();
+        let (resume, stalled) = std::sync::mpsc::channel::<()>();
+        let job = CarryJob::spawn(fresh.clone(), Duration::ZERO, COPY_LIMIT, || true, {
+            let carry = carry.clone();
+            move |state| {
+                let _ = holding.send(());
+                let _ = stalled.recv();
+                carry.copy_missing(state)
+            }
+        })?;
+        held_slot.recv_timeout(Duration::from_secs(30))?;
+        let (launched, launch) = std::sync::mpsc::channel();
+        let launcher = {
+            let fresh = fresh.clone();
+            std::thread::spawn(move || {
+                let claim = launch_into(&fresh, None).claim_within(Duration::from_secs(30));
+                let seen = files_under(&fresh).map(|files| files.len());
+                let _ = launched.send(seen);
+                claim
+            })
+        };
+        assert!(
+            launch.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the launch went ahead while the carry held the slot"
+        );
+        resume.send(())?;
+        finished(job)?.carried?;
+        assert_eq!(
+            launch.recv_timeout(Duration::from_secs(30))??,
+            2,
+            "the launch started before both catalogs were published"
+        );
+        let running = launcher.join().expect("launch thread")?;
+
+        fs::remove_file(fresh.join("pipelines/created-shaders.bin"))?;
+        assert_eq!(
+            carry_now(carry.clone()).unwrap_err().to_string(),
+            "another launcher is using this shader cache"
+        );
+        assert_eq!(files_under(&fresh)?.len(), 1);
+        assert_eq!(
+            launch_into(&fresh, None)
+                .claim_within(Duration::from_millis(100))
+                .unwrap_err()
+                .to_string(),
+            "another launcher is using this shader cache"
+        );
+
+        drop(running);
+        carry_now(carry)?;
+        assert_eq!(files_under(&fresh)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_launch_that_carries_sweeps_what_a_crash_left() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let old = managed.join("cache-v07");
+        let fresh = managed.join("cache-v080-a");
+        catalog_of(&old, 7, 4096)?;
+        fs::create_dir_all(fresh.join("pipelines"))?;
+        let crashed = fresh
+            .join("pipelines")
+            .join(partial_name(PIPELINE_CATALOG[0], 1, 0));
+        let foreign = fresh.join("pipelines/created-shaders.bin.carrying");
+        fs::write(&crashed, b"half a copy from a killed launcher")?;
+        fs::write(&foreign, b"not a file this launcher names")?;
+        let leftovers = files_under(&fresh)?;
+
+        let claim = launch_into(&fresh, None).claim()?;
+        claim.carried?;
+        assert!(claim._slot.is_some());
+        assert_eq!(
+            files_under(&fresh)?,
+            leftovers,
+            "a launch with nothing to carry touched the catalog folder"
+        );
+        drop(claim._slot);
+
+        let claim = launch_into(&fresh, CatalogCarry::between(&old, &fresh)).claim()?;
+        claim.carried?;
+        assert!(!crashed.exists());
+        assert_eq!(
+            files_under(&fresh)?
+                .into_iter()
+                .map(|(name, bytes)| (name, bytes.len()))
+                .collect::<Vec<_>>(),
+            [
+                ("pipelines/created-pipelines.bin".to_owned(), 4096),
+                ("pipelines/created-shaders.bin".to_owned(), 4096),
+                ("pipelines/created-shaders.bin.carrying".to_owned(), 30),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_launch_refuses_when_the_slot_lock_cannot_be_taken() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let fresh = managed.join("cache-v080-a");
+        fs::create_dir_all(slot_lock_path(&fresh)?)?;
+        assert!(
+            launch_into(&fresh, None)
+                .claim_within(Duration::from_millis(100))
+                .is_err(),
+            "a lock that cannot be opened must not let the launch through"
+        );
+        fs::remove_dir(slot_lock_path(&fresh)?)?;
+
+        let held = held(&fresh)?;
+        assert_eq!(
+            launch_into(&fresh, None)
+                .claim_within(Duration::from_millis(100))
+                .unwrap_err()
+                .to_string(),
+            "another launcher is using this shader cache"
+        );
+        drop(held);
+        assert!(launch_into(&fresh, None).claim()?._slot.is_some());
+
+        #[cfg(unix)]
+        {
+            let linked = managed.join("cache-v080-b");
+            fs::create_dir_all(d.path().join("elsewhere"))?;
+            std::os::unix::fs::symlink(d.path().join("elsewhere"), &linked)?;
+            let claim = launch_into(&linked, None).claim()?;
+            assert!(claim._slot.is_none() && claim.carried.is_ok());
+            assert!(!slot_lock_path(&linked)?.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_carry_keeps_the_slot_through_stop_and_never_publishes_after_it() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let old = managed.join("cache-v07");
+        let fresh = managed.join("cache-v080-a");
+        catalog_of(&old, 7, 3 << 20)?;
+        let carry = CatalogCarry::between(&old, &fresh).context("carry planned")?;
+
+        let (job, resume) = CarryJob::stalled(carry.clone(), COPY_LIMIT)?;
+        let asked = Instant::now();
+        let job = job
+            .stop()
+            .expect_err("stop reported a stalled carry as finished");
+        assert!(asked.elapsed() >= STOP_WAIT);
+        assert_eq!(
+            launch_into(&fresh, None)
+                .claim_within(Duration::from_millis(100))
+                .unwrap_err()
+                .to_string(),
+            "another launcher is using this shader cache",
+            "the slot was handed over while the stopped carry still owned it"
+        );
+
+        resume.send(())?;
+        let claim = finished(job)?;
+        assert_eq!(
+            claim.carried.unwrap_err().to_string(),
+            "the pipeline catalog copy was cancelled"
+        );
+        assert_eq!(files_under(&fresh)?, [], "a stopped carry published");
+        drop(claim._slot);
+        assert!(launch_into(&fresh, None).claim()?._slot.is_some());
+        carry_now(carry)?;
+        assert_eq!(files_under(&fresh)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_carry_past_its_deadline_publishes_nothing_even_unpolled() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let old = managed.join("cache-v07");
+        let fresh = managed.join("cache-v080-a");
+        catalog_of(&old, 7, 4096)?;
+        let carry = CatalogCarry::between(&old, &fresh).context("carry planned")?;
+
+        let (job, resume) = CarryJob::stalled(carry, Duration::from_millis(50))?;
+        std::thread::sleep(Duration::from_millis(100));
+        resume.send(())?;
+        let claim = finished(job)?;
+        assert_eq!(
+            claim.carried.unwrap_err().to_string(),
+            "the pipeline catalog copy did not finish in time"
+        );
+        assert_eq!(files_under(&fresh)?, []);
+
+        let into = fresh.join(PIPELINE_CATALOG_DIR);
+        fs::create_dir_all(&into)?;
+        let partial = next_partial(&into, PIPELINE_CATALOG[0]);
+        let source = old.join(PIPELINE_CATALOG_DIR).join(PIPELINE_CATALOG[0]);
+        stage_catalog_file(&source, &partial, &live_state())?;
+        assert_eq!(
+            CarryState::until(Instant::now())
+                .publish(&partial, &into.join(PIPELINE_CATALOG[0]))
+                .unwrap_err()
+                .to_string(),
+            "the pipeline catalog copy did not finish in time"
+        );
+        assert_eq!(
+            files_under(&fresh)?,
+            [],
+            "a staged copy published past its deadline"
+        );
+        Ok(())
+    }
+
+    fn outlive(job: &CarryJob) {
+        while job.state.live().is_ok() {
+            std::thread::sleep(RETRY_PAUSE);
+        }
+    }
+
+    #[test]
+    fn a_claim_won_after_its_deadline_frees_the_slot_and_is_never_handed_off() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let fresh = d.path().join("LocalAppData/larp-more-better/cache-v080-a");
+        let expired = CarryState::until(Instant::now());
+        assert_eq!(
+            SlotLock::claim(&fresh, Instant::now() + COPY_LIMIT, &expired)
+                .unwrap_err()
+                .to_string(),
+            "the pipeline catalog copy did not finish in time"
+        );
+        drop(held(&fresh)?);
+
+        let (holding, held_slot) = std::sync::mpsc::channel();
+        let (resume, stalled) = std::sync::mpsc::channel::<()>();
+        let job = CarryJob::spawn(
+            fresh.clone(),
+            Duration::ZERO,
+            Duration::from_millis(50),
+            || true,
+            move |_| {
+                let _ = holding.send(());
+                let _ = stalled.recv();
+                Ok(())
+            },
+        )?;
+        held_slot.recv_timeout(Duration::from_secs(30))?;
+        outlive(&job);
+        resume.send(())?;
+        assert_eq!(
+            job.hand_off(Instant::now() + Duration::from_secs(30))
+                .unwrap_err()
+                .to_string(),
+            "the shader cache did not respond in time"
+        );
+        drop(held(&fresh)?);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_discovery_runs_in_the_worker_under_its_deadline() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let old = local.join("larp-more-better/cache-v07");
+        let fresh = local.join("larp-more-better/cache-v080-a");
+        fs::create_dir_all(&old)?;
+        let mut cfg = LmbConfig::default();
+        let planned = plan_rotation_from_v070_to_v080(root, &local, &mut cfg)
+            .carry
+            .context("the carry was not planned before any catalog existed")?;
+        catalog_of(&old, 7, 4096)?;
+        let claim = LaunchSlot::of(root, &cfg, Some(&local), Some(planned))
+            .context("managed slot")?
+            .claim()?;
+        claim.carried?;
+        assert_eq!(files_under(&fresh)?.len(), 2);
+        drop(claim._slot);
+
+        let caller = std::thread::current().id();
+        let (seen, discovering) = std::sync::mpsc::channel();
+        let (resume, stalled) = std::sync::mpsc::channel::<()>();
+        let job = CarryJob::spawn(
+            fresh.clone(),
+            Duration::ZERO,
+            Duration::from_millis(50),
+            move || {
+                let _ = seen.send(std::thread::current().id());
+                let _ = stalled.recv();
+                true
+            },
+            |_| Ok(()),
+        )?;
+        assert_ne!(discovering.recv_timeout(Duration::from_secs(30))?, caller);
+        outlive(&job);
+        resume.send(())?;
+        assert_eq!(
+            finished(job).unwrap_err().to_string(),
+            "the pipeline catalog copy did not finish in time"
+        );
+        drop(held(&fresh)?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slot_that_fails_its_safety_check_never_runs_the_carry() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let managed = d.path().join("LocalAppData/larp-more-better");
+        let old = managed.join("cache-v07");
+        catalog_of(&old, 7, 4096)?;
+        let elsewhere = d.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere)?;
+        let linked = managed.join("cache-v080-b");
+        std::os::unix::fs::symlink(&elsewhere, &linked)?;
+        let run_on = |slot: &Path| -> Result<(LaunchClaim, bool)> {
+            let ran = Arc::new(AtomicBool::new(false));
+            let job = CarryJob::spawn(slot.into(), Duration::ZERO, COPY_LIMIT, || true, {
+                let ran = ran.clone();
+                move |_| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            })?;
+            let claim = finished(job)?;
+            Ok((claim, ran.load(Ordering::SeqCst)))
+        };
+
+        let (claim, ran) = run_on(&linked)?;
+        assert!(!ran, "carry work ran without the slot lock");
+        assert!(claim._slot.is_none() && claim.carried.is_ok());
+        assert!(!slot_lock_path(&linked)?.exists());
+        launch_into(&linked, CatalogCarry::between(&old, &linked))
+            .claim()?
+            .carried?;
+        assert_eq!(files_under(&elsewhere)?, []);
+
+        let (claim, ran) = run_on(&managed.join("cache-v080-a"))?;
+        assert!(ran && claim._slot.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_between_staging_and_publishing_drops_the_staged_copy() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let slot = d.path().join("cache-v080-a");
+        let into = slot.join("pipelines");
+        fs::create_dir_all(&into)?;
+        let source = d.path().join("old.bin");
+        fs::write(&source, b"carried from the old slot")?;
+        let target = into.join(PIPELINE_CATALOG[0]);
+        let state = live_state();
+
+        let partial = next_partial(&into, PIPELINE_CATALOG[0]);
+        stage_catalog_file(&source, &partial, &state)?;
+        state.cancelled.store(true, Ordering::SeqCst);
+        assert_eq!(
+            state.publish(&partial, &target).unwrap_err().to_string(),
+            "the pipeline catalog copy was cancelled"
+        );
+        assert_eq!(files_under(&slot)?, []);
+        assert_eq!(
+            stage_catalog_file(&source, &partial, &state)
+                .unwrap_err()
+                .to_string(),
+            "the pipeline catalog copy was cancelled"
+        );
+        assert_eq!(files_under(&slot)?, []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_legacy_cache_carry_survives_a_save_and_runs_on_the_retry() -> Result<()> {
+        for prior in [
+            "larp-more-better/cache-v06",
+            "larp-epoch3-frontier/cache-v06",
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            let local = root.join("LocalAppData");
+            let old = local.join(prior);
+            slot_with_catalog_and_blobs(&old)?;
+            let old_files = files_under(&old)?;
+            let fresh = local.join("larp-more-better/cache-v080-a");
+            let planned = CatalogCarry {
+                from: old.clone(),
+                into: fresh.clone(),
+            };
+            let mut cfg = LmbConfig::default();
+
+            let rotated = plan_rotation_from_v070_to_v080(root, &local, &mut cfg);
+            assert_eq!(rotated.carry, Some(planned.clone()), "{prior}");
+            assert_eq!(old_cache_dir(root, &cfg, Some(&local)), None, "{prior}");
+
+            let mut reopened = reload(&cfg);
+            let retried = reconcile_cache_epoch(
+                root,
+                &mut reopened,
+                shaders("v0.8.0", Some("v080-a"), Some("bb")),
+                Some(&local),
+            );
+            assert!(!retried.changed, "{prior}");
+            assert_eq!(
+                retried.carry,
+                Some(planned),
+                "{prior}: the carry did not survive the save"
+            );
+            assert_eq!(
+                old_cache_dir(root, &reopened, Some(&local)),
+                None,
+                "{prior}"
+            );
+
+            let claim = LaunchSlot::of(root, &reopened, Some(&local), retried.carry)
+                .context("managed slot")?
+                .claim()?;
+            claim.carried?;
+            assert_eq!(
+                files_under(&fresh)?,
+                [
+                    (
+                        "pipelines/created-pipelines.bin".to_owned(),
+                        b"VICPSOS1 pipeline list".to_vec()
+                    ),
+                    (
+                        "pipelines/created-shaders.bin".to_owned(),
+                        b"shader container list".to_vec()
+                    ),
+                ],
+                "{prior}"
+            );
+            assert_eq!(files_under(&old)?, old_files, "{prior}");
+            drop(claim._slot);
+
+            let mut settled = reload(&reopened);
+            let again = reconcile_cache_epoch(
+                root,
+                &mut settled,
+                shaders("v0.8.0", Some("v080-a"), Some("bb")),
+                Some(&local),
+            );
+            let carried = files_under(&fresh)?;
+            let claim = LaunchSlot::of(root, &settled, Some(&local), again.carry)
+                .context("managed slot")?
+                .claim()?;
+            claim.carried?;
+            assert_eq!(files_under(&fresh)?, carried, "{prior}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_carries_only_the_pipeline_catalog_into_the_fresh_slot() -> Result<()> {
+        for prior in [
+            "larp-more-better/cache-v07",
+            "larp-more-better/cache-v06",
+            "larp-epoch3-frontier/cache-v06",
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            let local = root.join("LocalAppData");
+            let old = local.join(prior);
+            slot_with_catalog_and_blobs(&old)?;
+            let old_files = files_under(&old)?;
+            let mut cfg = LmbConfig::default();
+
+            let rotated = rotate_from_v070_to_v080(root, &local, &mut cfg);
+            assert!(rotated.changed, "{prior}");
+            let fresh = local.join("larp-more-better/cache-v080-a");
+            assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), fresh);
+            assert_eq!(cfg.meta.cache_slot, "v080-a");
+            assert_eq!(cfg.meta.cache_epoch, "v070-a", "{prior}");
+            assert_eq!(cfg.meta.shader_hash, "aa", "{prior}");
+            assert_eq!(
+                files_under(&fresh)?,
+                [
+                    (
+                        "pipelines/created-pipelines.bin".to_owned(),
+                        b"VICPSOS1 pipeline list".to_vec()
+                    ),
+                    (
+                        "pipelines/created-shaders.bin".to_owned(),
+                        b"shader container list".to_vec()
+                    ),
+                ],
+                "{prior}"
+            );
+            assert_eq!(files_under(&old)?, old_files, "{prior}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_never_overwrites_a_catalog_file_the_fresh_slot_already_has() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        slot_with_catalog_and_blobs(&local.join("larp-more-better/cache-v07"))?;
+        let fresh = local.join("larp-more-better/cache-v080-a");
+        fs::create_dir_all(fresh.join("pipelines"))?;
+        fs::write(
+            fresh.join("pipelines/created-pipelines.bin"),
+            b"written by v0.8.0",
+        )?;
+        fs::write(
+            fresh
+                .join("pipelines")
+                .join(partial_name(PIPELINE_CATALOG[1], 1, 0)),
+            b"half a copy from a crashed run",
+        )?;
+        let mut cfg = LmbConfig::default();
+
+        assert!(rotate_from_v070_to_v080(root, &local, &mut cfg).changed);
+        assert_eq!(
+            files_under(&fresh)?,
+            [
+                (
+                    "pipelines/created-pipelines.bin".to_owned(),
+                    b"written by v0.8.0".to_vec()
+                ),
+                (
+                    "pipelines/created-shaders.bin".to_owned(),
+                    b"shader container list".to_vec()
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_without_a_usable_catalog_still_starts_the_fresh_slot() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let old = local.join("larp-more-better/cache-v07");
+        fs::create_dir_all(old.join("pipelines"))?;
+        fs::write(old.join("pack.data"), b"cached")?;
+        fs::write(
+            old.join("pipelines/created-shaders.bin"),
+            b"shader container list",
+        )?;
+        #[cfg(unix)]
+        {
+            fs::write(root.join("elsewhere.bin"), b"not a catalog")?;
+            std::os::unix::fs::symlink(
+                root.join("elsewhere.bin"),
+                old.join("pipelines/created-pipelines.bin"),
+            )?;
+        }
+        let mut cfg = LmbConfig::default();
+
+        let rotated = rotate_from_v070_to_v080(root, &local, &mut cfg);
+        assert!(rotated.changed);
+        let fresh = local.join("larp-more-better/cache-v080-a");
+        assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), fresh);
+        assert_eq!(old_cache_dir(root, &cfg, Some(&local)), Some(old));
+        let carried: Vec<String> = files_under(&fresh)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        #[cfg(unix)]
+        assert_eq!(carried, [String::new(); 0]);
+        #[cfg(not(unix))]
+        assert_eq!(carried, ["pipelines/created-shaders.bin"]);
+
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        let mut cfg = LmbConfig::default();
+        assert!(rotate_from_v070_to_v080(root, &local, &mut cfg).changed);
+        assert_eq!(cfg.meta.cache_slot, "v080-a");
+        assert!(!local.join("larp-more-better/cache-v080-a").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reconciling_addons_moves_built_in_ids_out_of_extra_ids() {
+        let mut cfg = LmbConfig::default();
+        cfg.addons.extra_ids = vec![
+            "9plvssh8849x, custom77".into(),
+            "CUSTOM77".into(),
+            "none".into(),
+            "9PN4LLBR8RCH".into(),
+        ];
+        canonicalize_addons(&mut cfg);
+        assert!(cfg.addons.ultimate_edition && cfg.addons.vice_city_pack);
+        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
+
+        let mut cfg = LmbConfig::default();
+        cfg.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
+        cfg.overrides
+            .insert("larp_owned".into(), "9PN4LLBR8RCH".into());
+        cfg.overrides.insert("LARP_KEEP".into(), "1".into());
+        assert!(!addon_owned(&cfg, ADDON_VICE_CITY_PACK));
+        reconcile_addons(&mut cfg);
+        assert!(cfg.addons.ultimate_edition && !cfg.addons.vice_city_pack);
+        assert!(!addon_owned(&cfg, ADDON_VICE_CITY_PACK));
+        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
+        assert_eq!(cfg.overrides.keys().collect::<Vec<_>>(), ["LARP_KEEP"]);
+
+        let mut cfg = LmbConfig::default();
+        cfg.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
+        reconcile_addons(&mut cfg);
+        assert!(cfg.addons.vice_city_pack && !cfg.addons.ultimate_edition);
+        assert_eq!(cfg.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
+        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
+    }
+
+    #[test]
+    fn a_custom_cache_folder_gets_no_catalog_copied_beside_it() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let local = root.join("LocalAppData");
+        slot_with_catalog_and_blobs(&local.join("larp-more-better/cache-v07"))?;
+        let mut cfg = LmbConfig::default();
+        cfg.meta.cache_dir = root.join("mine").to_string_lossy().into_owned();
+        let rotated = rotate_from_v070_to_v080(root, &local, &mut cfg);
+        assert!(rotated.changed && rotated.carry.is_none());
+        assert!(!local.join("larp-more-better/cache-v080-a").exists());
+        assert!(LaunchSlot::of(root, &cfg, Some(&local), None).is_none());
+        assert_eq!(
+            fs::read_dir(local.join("larp-more-better"))?.count(),
+            1,
+            "a custom cache folder gets no slot lock"
         );
         Ok(())
     }
@@ -2533,5 +3868,270 @@ fn option_domains_and_overrides() -> Result<()> {
         !got.contains_key("FOO") && !got.contains_key("9BAD") && !got.contains_key("LARP_OTHER")
     );
     assert!(warnings.iter().any(|s| s.contains("LARP_UNKNOWN")));
+    Ok(())
+}
+
+#[test]
+fn legacy_rr_rt_blend_off_exports_explicit_off_and_auto_omits() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let l = legacy::load()?;
+    let h = Host::default();
+    let game = Map::from([("upscaler".into(), "dlss-rr".into())]);
+
+    let mut opts_off = l.plan.shipped.clone();
+    opts_off.insert("rr_rt_blend".into(), "off".into());
+    let (got_off, _) = scoped_env(d.path(), &l, &opts_off, &game, &Map::new(), &h)?;
+    assert_eq!(
+        got_off.get("LARP_RR_RT_BLEND").map(String::as_str),
+        Some("off")
+    );
+    assert_eq!(
+        got_off.get("LARP_RR_HIT_DISTANCE").map(String::as_str),
+        Some("1")
+    );
+
+    let mut opts_auto = l.plan.shipped.clone();
+    opts_auto.insert("rr_rt_blend".into(), "auto".into());
+    let (got_auto, _) = scoped_env(d.path(), &l, &opts_auto, &game, &Map::new(), &h)?;
+    assert!(!got_auto.contains_key("LARP_RR_RT_BLEND"));
+    Ok(())
+}
+
+#[test]
+fn low_spec_preset_preserves_explicit_memory_overrides_only() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let host = Host::default();
+
+    let mut cfg = LmbConfig::default();
+    cfg.apply_profile("low-spec")?;
+    assert_eq!(cfg.graphics.stream_budget, 3600);
+    assert_eq!(cfg.graphics.upscaler, "dlss");
+    assert_eq!(cfg.graphics.upscaler_mode, "quality");
+    assert_eq!(cfg.graphics.rr_rt_blend, "off");
+
+    let (env, _) = v07_env(root, &cfg, &host)?;
+    // MIMALLOC_PURGE_DELAY stays unset so the engine's <=16 GiB detector uses 10 ms.
+    assert!(!env.contains_key("MIMALLOC_PURGE_DELAY"));
+    assert!(!env.contains_key("LARP_LARGE_PAGES"));
+
+    // User [overrides] always wins (empty value unsets cleanly)
+    cfg.overrides
+        .insert("MIMALLOC_PURGE_DELAY".into(), "10".into());
+    cfg.overrides
+        .insert("LARP_LARGE_PAGES".into(), String::new());
+    let (overridden, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        overridden.get("MIMALLOC_PURGE_DELAY").map(String::as_str),
+        Some("10")
+    );
+    assert!(!overridden.contains_key("LARP_LARGE_PAGES"));
+
+    // Switching away from low-spec stops exporting those vars
+    cfg.overrides.clear();
+    cfg.apply_profile("ps5-pro")?;
+    let (ps5_env, _) = v07_env(root, &cfg, &host)?;
+    assert!(!ps5_env.contains_key("MIMALLOC_PURGE_DELAY"));
+    assert!(!ps5_env.contains_key("LARP_LARGE_PAGES"));
+    Ok(())
+}
+
+#[test]
+fn v07_keeps_xess_fg_and_dlss_nr_in_the_config() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path();
+    let host = Host::default();
+
+    // Default config leaves LARP_DLSS_NR and LARP_XESS_FG unset.
+    let base = LmbConfig::default();
+    let (base_env, _) = v07_env(root, &base, &host)?;
+    assert!(!base_env.contains_key("LARP_DLSS_NR"));
+    assert!(!base_env.contains_key("LARP_XESS_FG"));
+
+    // XeSS FG is menu-owned in lmb.toml; v07_env never exports locking LARP_XESS_FG.
+    for fg in ["off", "2x", "3x", "4x", "6x"] {
+        let mut cfg = LmbConfig::default();
+        cfg.graphics.frame_generator = "xess".into();
+        cfg.graphics.frame_generation = fg.into();
+        cfg.graphics.xess_fg = "auto".into();
+        let (env, _) = v07_env(root, &cfg, &host)?;
+        assert!(
+            !env.contains_key("LARP_XESS_FG"),
+            "must not lock LARP_XESS_FG for {fg}"
+        );
+    }
+
+    // Opt-in DLSS 5 and installed SDK binaries do not inject engine settings.
+    let nr_dir = root.join("dlssnr");
+    fs::create_dir_all(&nr_dir)?;
+    fs::write(nr_dir.join("nvngx_dlssnr.dll"), b"signed")?;
+    let mut cfg = LmbConfig::default();
+    cfg.graphics.dlss_nr = true;
+    cfg.graphics.dlss_nr_build = "fp8".into();
+    let (env, _) = v07_env(root, &cfg, &host)?;
+    assert!(!env.contains_key("LARP_DLSS_NR"));
+    assert!(!env.contains_key("LARP_DLSS_NR_BUILD"));
+    assert!(!env.contains_key("LARP_DLSS_NR_PATH"));
+    Ok(())
+}
+
+#[test]
+fn v07_env_exports_bootstrap_paths_beer_rr_guards_and_explicit_overrides_only() -> Result<()> {
+    use larp_settings_core::{
+        registry::{Kind, REGISTRY},
+        toml::LmbDoc,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut doc = LmbDoc::new();
+    for def in REGISTRY {
+        let value = match def.kind {
+            Kind::Bool if def.default == "on" => "off",
+            Kind::Bool => "on",
+            Kind::Enum(choices) => choices
+                .iter()
+                .find(|choice| choice.text != def.default)
+                .map_or(def.default, |choice| choice.text),
+            _ => def.default,
+        };
+        doc.set(def.section, def.key, value);
+    }
+    doc.set("display", "monitor", "2");
+    doc.set("addons", "extra_ids", "ABCD1234");
+    let mut cfg = LmbConfig::from_document(doc);
+    let mut host = Host::default();
+    host.gpu.refresh = Some(144);
+    host.inherited.insert("LARP_HDR".into(), "1".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "LARP_CACHE_DIR",
+            "LARP_DATA_DIR",
+            "LARP_RR_RAW",
+            "LARP_RR_RT_BLEND"
+        ]
+    );
+    cfg.edit_document(|doc| doc.set("graphics", "rr_raw", "off"));
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["LARP_CACHE_DIR", "LARP_DATA_DIR"]
+    );
+    cfg.overrides.insert("LARP_HDR".into(), "1".into());
+    cfg.overrides.insert("LARP_CACHE_DIR".into(), "".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["LARP_DATA_DIR", "LARP_HDR"]
+    );
+    assert_eq!(vars["LARP_HDR"], "1");
+    Ok(())
+}
+
+#[test]
+fn v07_env_leaves_the_mvfg_choice_to_lmb_toml() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
+        "[graphics]\nfg_backend = \"mvfg\"\nfg_multiplier = \"3x\"\n",
+    ));
+    assert_eq!(cfg.graphics.frame_generator, "mvfg");
+    assert_eq!(cfg.graphics.frame_generation, "3x");
+    let (vars, _) = v07_env(dir.path(), &cfg, &Host::default())?;
+    for var in ["LARP_FG_BACKEND", "LARP_FRAME_GENERATOR"] {
+        assert_eq!(vars.get(var), None, "{var}");
+    }
+    Ok(())
+}
+
+#[test]
+fn v07_env_sets_mimalloc_large_pages_by_default_and_respects_overrides_and_low_memory() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+
+    // Default config + 32 GiB RAM: MIMALLOC_ALLOW_LARGE_OS_PAGES=1, LARP_GUEST_LARGE_PAGES unset.
+    let mut cfg = LmbConfig::default();
+    let mut host = Host::default();
+    host.ram = 32768;
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(!vars.contains_key("LARP_GUEST_LARGE_PAGES"));
+
+    // Explicit parent env =0 is respected (never overwritten with 1).
+    let mut host_zero = Host {
+        ram: 32768,
+        ..Default::default()
+    };
+    host_zero
+        .inherited
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "0".into());
+    let (vars, _) = v07_env(root, &cfg, &host_zero)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    // Explicit [overrides] =0 and ="" override both default and inherited parent env.
+    cfg.overrides
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "0".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("0")
+    );
+    cfg.overrides
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), String::new());
+    let (vars, _) = v07_env(root, &cfg, &host_zero)?;
+    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+
+    // Explicit LARP_GUEST_LARGE_PAGES override is honored.
+    cfg.overrides.clear();
+    cfg.overrides
+        .insert("LARP_GUEST_LARGE_PAGES".into(), "off".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("LARP_GUEST_LARGE_PAGES").map(String::as_str),
+        Some("off")
+    );
+
+    // low_memory = "on" prefers conservative 4 KiB paging (omits default =1).
+    cfg.overrides.clear();
+    cfg.graphics.low_memory = "on".into();
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+
+    // Explicit [overrides] =1 still wins even when low_memory = "on".
+    cfg.overrides
+        .insert("MIMALLOC_ALLOW_LARGE_OS_PAGES".into(), "1".into());
+    let (vars, _) = v07_env(root, &cfg, &host)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // low_memory = "auto" on <=16 GiB RAM also omits default =1; low_memory = "off" enables it.
+    cfg.overrides.clear();
+    cfg.graphics.low_memory = "auto".into();
+    let mut host_16g = Host::default();
+    host_16g.ram = 16384;
+    let (vars, _) = v07_env(root, &cfg, &host_16g)?;
+    assert!(!vars.contains_key("MIMALLOC_ALLOW_LARGE_OS_PAGES"));
+
+    cfg.graphics.low_memory = "off".into();
+    let (vars, _) = v07_env(root, &cfg, &host_16g)?;
+    assert_eq!(
+        vars.get("MIMALLOC_ALLOW_LARGE_OS_PAGES")
+            .map(String::as_str),
+        Some("1")
+    );
     Ok(())
 }

@@ -347,6 +347,7 @@ mod tests {
             include_save,
             version: "v0.6.0",
             canaries: &["PersonalName", "OfficeHost"],
+            hardware: None,
         }
     }
 
@@ -399,7 +400,12 @@ mod tests {
             if entry.name().starts_with("save/") {
                 assert!(files.insert(entry.name().to_owned(), bytes).is_none());
             } else if matches!(entry.name(), "logs/play.log" | "logs/system.log") {
-                assert_eq!(bytes, b"fg_boot base=60\n");
+                let text = std::str::from_utf8(&bytes)?;
+                assert!(text.contains("fg_boot base=60"), "{text}");
+                assert!(
+                    !text.contains("PersonalName") && !text.contains("OfficeHost"),
+                    "{text}"
+                );
             }
         }
         if root.join("logs").exists() {
@@ -445,7 +451,7 @@ mod tests {
         for log in ["play.log", "system.log"] {
             fs::write(
                 root.join("logs").join(log),
-                b"fg_boot base=60 path=C:\\Users\\PersonalName\\game\nOfficeHost",
+                b"fg_boot base=60 path=C:\\Users\\PersonalName\\game\n\\\\OfficeHost\\share\\log",
             )?;
         }
         assert!(read_snapshot(root, false)?.is_empty());

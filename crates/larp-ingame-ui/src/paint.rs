@@ -8,21 +8,32 @@ use crate::achievements::{
     AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
 };
 use crate::bundle;
-use crate::conflict::ConflictSet;
 use crate::host::{DisplayInfo, ScreenshotNotice, ToastKind};
 use crate::input::Device;
 use crate::line::Line;
 use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
-use crate::settings::{Control, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason};
+use crate::settings::{Control, IdSet, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
 use crate::shell::{UndoRecord, ViewMode, node};
-use crate::telemetry::{FgHealth, PerfStats, PerfStatus, base_and_output_fps};
+use crate::telemetry::{
+    FgHealth, PerfStats, PerfStatus, SPARK_FRAMES, base_and_output_fps, base_and_output_low1_fps,
+};
+use crate::truth::{Status, Truth};
 
 pub const ROW_H: f32 = 64.0;
 pub const ACH_ROW_H: f32 = 64.0;
 pub const ROWS_TOP: f32 = 192.0;
 pub const HUD_MARGIN: f32 = 4.0;
 pub const HUD_COMPACT_H: f32 = 25.0;
+const CLASSIC_HUD_MARGIN: f32 = 28.0;
+const CLASSIC_HUD_COMPACT_H: f32 = 44.0;
+const CLASSIC_HUD_EXPANDED_W: f32 = 420.0;
+const CLASSIC_HUD_EXPANDED_H: f32 = 340.0;
+const CLASSIC_SPEC_H: f32 = 24.0;
+const CLASSIC_SPEC_GAP: f32 = 6.0;
+const SPARK_MS_RANGE: f32 = 25.0;
+const VRAM_AMBER: f32 = 0.85;
+const VRAM_CORAL: f32 = 0.93;
 const HUD_DETAIL_ROW_H: f32 = 19.0;
 const HUD_RADIUS: f32 = 3.0;
 const HUD_PLATE: Rgba = Rgba::hex(0x101318).with_alpha(252);
@@ -36,8 +47,8 @@ const GAP: f32 = 12.0;
 const WHITE: Rgba = Rgba::hex(0xFFFFFF);
 const VISIBLE: f32 = 0.002;
 const BLURB_H: f32 = 92.0;
-const FULL_MENU_H: f32 = 34.0;
-pub const FULL_MENU_LABEL: &str = "Full Menu";
+const EXPORT_H: f32 = 34.0;
+pub const EXPORT_LABEL: &str = "Export Preset";
 pub const EXIT_GAME_LABEL: &str = "Exit Game";
 const FOOTER_TYPE: TypeToken = TypeToken {
     size: 15.0,
@@ -126,9 +137,9 @@ pub struct View {
     pub reduce_motion: bool,
     pub settings: Settings,
     pub effective: [When; SETTING_COUNT],
-    pub locked: u64,
+    pub locked: IdSet,
     pub lock_reasons: [Option<crate::host::LockReason>; crate::settings::SETTING_COUNT],
-    pub clamped: u64,
+    pub clamped: IdSet,
     pub display: DisplayInfo,
     pub join_code: crate::host::JoinCode,
     pub sheet: f32,
@@ -146,10 +157,16 @@ pub struct View {
     pub focus: usize,
     pub focus_y: f32,
     pub flash: [f32; SETTING_COUNT],
-    pub conflicts: ConflictSet,
+    pub truth: Truth,
+    pub saved_presets: [Option<Line<32>>; crate::host::SAVED_PRESET_SLOTS],
+    pub custom_labels: [Option<Line<32>>; SETTING_COUNT],
+    pub query: Line<32>,
+    pub searching: bool,
     pub pending: PendingSet,
     pub banner: bool,
     pub hud_vis: f32,
+    pub spark: [f32; SPARK_FRAMES],
+    pub spark_n: usize,
     pub hud_morph: f32,
     pub stats: PerfStats,
     pub status: PerfStatus,
@@ -214,7 +231,7 @@ pub fn overlay_with_achievements(
     p.set_screen_origin();
     let fw = p.full_w();
     let boot = v.prewarm.filter(|w| w.look == PrewarmLook::Boot && w.level > VISIBLE);
-    let banner = v.prewarm.filter(|w| w.look == PrewarmLook::Banner && w.level > VISIBLE);
+    let banner = v.prewarm.filter(|w| w.look == PrewarmLook::Banner && w.level > VISIBLE && v.settings.is_on(SettingId::ShaderToast));
     if v.sheet > VISIBLE || boot.is_some() {
         p.begin_slot(SLOT_MIDDLE);
         if let Some(w) = boot {
@@ -296,21 +313,24 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     tabs(p, v, x, right);
 
     let footer_top = sheet.bottom() - FOOTER_H;
-    let full_menu_y = footer_top - GAP - FULL_MENU_H;
+    let export_y = footer_top - GAP - EXPORT_H;
     if v.tab == Tab::Achievements {
-        achievements_tab(p, v, achievements, sheet, x, right, full_menu_y);
+        achievements_tab(p, v, achievements, sheet, x, right, export_y);
     } else {
-        let banner_y = full_menu_y - GAP - BANNER_H;
-        let mut stack_top = full_menu_y;
+        let banner_y = export_y - GAP - BANNER_H;
+        let mut stack_top = export_y;
         if v.banner {
             stack_top = banner_y;
         }
         let card_y = stack_top - GAP - CARD_H;
-        if !v.conflicts.is_empty() {
+        if !v.truth.is_empty() {
             stack_top = card_y;
         }
         let explained = v.explained();
-        let blurb_y = stack_top - GAP - BLURB_H;
+        let blurb_h = explained.map_or(BLURB_H, |id| {
+            BLURB_H + 22.0 * v.settings.blurb(id).len().saturating_sub(2) as f32
+        });
+        let blurb_y = stack_top - GAP - blurb_h;
         if explained.is_some() {
             stack_top = blurb_y;
         }
@@ -330,9 +350,14 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
         p.pop_clip();
 
         if let Some(id) = explained {
-            blurb_card(p, id, Rect::new(x - 12.0, blurb_y, right - x + 24.0, BLURB_H));
+            blurb_card(
+                p,
+                &v.settings,
+                id,
+                Rect::new(x - 12.0, blurb_y, right - x + 24.0, blurb_h),
+            );
         }
-        if !v.conflicts.is_empty() {
+        if !v.truth.is_empty() {
             conflict_card(p, v, Rect::new(x - 12.0, card_y, right - x + 24.0, CARD_H));
         }
         if v.banner {
@@ -345,16 +370,16 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     }
     let total_w = right - x + 24.0;
     let third = (total_w - GAP * 2.0) / 3.0;
-    full_menu_button(p, v, Rect::new(x - 12.0, full_menu_y, third, FULL_MENU_H));
+    export_button(p, v, Rect::new(x - 12.0, export_y, third, EXPORT_H));
     bundle_button(
         p,
         v,
-        Rect::new(x - 12.0 + third + GAP, full_menu_y, third, FULL_MENU_H),
+        Rect::new(x - 12.0 + third + GAP, export_y, third, EXPORT_H),
     );
     exit_game_button(
         p,
         v,
-        Rect::new(x - 12.0 + (third + GAP) * 2.0, full_menu_y, third, FULL_MENU_H),
+        Rect::new(x - 12.0 + (third + GAP) * 2.0, export_y, third, EXPORT_H),
     );
     p.rect(
         Rect::new(x, footer_top, right - x, 1.0),
@@ -370,8 +395,8 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     p.pop_clip();
 }
 
-fn full_menu_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.footer_slot_base, FULL_MENU_LABEL, node::FULL_MENU);
+fn export_button(p: &mut Painter, v: &View, r: Rect) {
+    footer_button(p, v, r, v.footer_slot_base, EXPORT_LABEL, node::EXPORT);
 }
 
 fn bundle_button(p: &mut Painter, v: &View, r: Rect) {
@@ -409,7 +434,13 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
         vd::ACCENT_CYAN,
         false,
     );
-    let heading = if v.tab == Tab::Achievements { "Achievements" } else { "Graphics" };
+    let search = (v.searching || !v.query.as_str().is_empty())
+        .then(|| Line::<48>::format(format_args!("Search: {}{}", v.query.as_str(), if v.searching { "_" } else { "" })));
+    let heading = match &search {
+        Some(line) => line.as_str(),
+        None if v.tab == Tab::Achievements => "Achievements",
+        None => "Graphics",
+    };
     p.text(heading, x, 88.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
     let rate_left = rate_badge(p, v, right, 114.0);
     let long = display_line(&v.display, true);
@@ -501,15 +532,16 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
     )
 }
 
-fn blurb_card(p: &mut Painter, id: SettingId, r: Rect) {
+fn blurb_card(p: &mut Painter, settings: &Settings, id: SettingId, r: Rect) {
     p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
     p.border(r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
     p.push_clip(r);
     let spec = id.spec();
     let x = r.x + 16.0;
     p.text(spec.label, x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-    p.text(spec.blurb[0], x, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.text(spec.blurb[1], x, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    for (line, text) in settings.blurb(id).iter().enumerate() {
+        p.text(text, x, r.y + 52.0 + 22.0 * line as f32, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    }
     p.pop_clip();
 }
 
@@ -612,7 +644,7 @@ pub(crate) const JOIN_H_ONE: f32 = 74.0;
 
 /// Where the setting rows start: under the join code strip on the first page while there is a code.
 fn rows_top(v: &View) -> f32 {
-    // The first tab shown: Quick, or Graphics when the game's own pause menu opened this one (it hides Quick).
+    // The first tab shown: the game's own pause menu hides the first one, as Larp More Better does.
     let first = Tab::ALL[usize::from(v.native_pause)];
     let code = v.join_code.as_str();
     let strip = if split_join_code(code).1.is_empty() { JOIN_H_ONE } else { JOIN_H };
@@ -700,11 +732,11 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, top: f32) {
         }
         let spec = id.spec();
         let lw = p.text(spec.label, x, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-        if v.conflicts.involves(id) {
+        if v.truth.involves(id) {
             octagon(p, x + lw + 10.0, y + 21.0, 18.0);
         }
-        let locked = v.locked & 1 << id.index() != 0;
-        let clamped = v.clamped & 1 << id.index() != 0;
+        let locked = v.locked.contains(id);
+        let clamped = v.clamped.contains(id);
         let disabled_reason = row_disabled_reason(&v.settings, id);
         let when = v.effective[id.index()];
         let (wc, badge) = if locked {
@@ -739,19 +771,19 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, top: f32) {
         p.hit(n, Part::Label, row);
         match spec.control {
             _ if locked || disabled_reason.is_some() => {
-                p.text_right(v.settings.label(id), right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
+                p.text_right(value_label(v, id), right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
             }
             Control::Toggle => {
                 let track = toggle(p, right, cy, v.settings.is_on(id));
                 p.hit(n, Part::Toggle, arrow_target(track, row));
             }
             Control::Choice => {
-                let (left, right_arrow) = stepper(p, right, cy, v.settings.label(id), value_color);
+                let (left, right_arrow) = stepper(p, right, cy, value_label(v, id), value_color);
                 p.hit(n, Part::StepLeft, arrow_target(left, row));
                 p.hit(n, Part::StepRight, arrow_target(right_arrow, row));
             }
             Control::Slider => {
-                let (track, knob_x) = slider(p, right, cy, &v.settings, id, value_color);
+                let (track, knob_x) = slider(p, right, cy, v, id, value_color);
                 let left = track.x - ARROW_PAD;
                 let end = track.right() + ARROW_PAD;
                 p.hit(
@@ -803,6 +835,15 @@ fn toggle(p: &mut Painter, right: f32, cy: f32, on: bool) -> Rect {
     track
 }
 
+fn value_label(v: &View, id: SettingId) -> &str {
+    let saved = usize::from(v.settings.get(id)).checked_sub(usize::from(value::PRESET_FIRST_SAVED));
+    match saved.and_then(|i| v.saved_presets.get(i)).and_then(Option::as_ref) {
+        Some(name) if id == SettingId::GraphicsPreset => name.as_str(),
+        _ if !v.settings.is_known(id) => v.custom_labels[id.index()].as_ref().map_or_else(|| v.settings.label(id), Line::as_str),
+        _ => v.settings.label(id),
+    }
+}
+
 fn stepper(p: &mut Painter, right: f32, cy: f32, value: &str, color: Rgba) -> (Rect, Rect) {
     let right_arrow = Rect::new(right - 9.0, cy - 7.0, 9.0, 14.0);
     p.shape(right_arrow, Shape::TriangleRight, vd::TEXT_SECONDARY);
@@ -816,11 +857,12 @@ fn slider(
     p: &mut Painter,
     right: f32,
     cy: f32,
-    s: &Settings,
+    v: &View,
     id: SettingId,
     color: Rgba,
 ) -> (Rect, f32) {
-    let label = s.label(id);
+    let s = &v.settings;
+    let label = value_label(v, id);
     let tw = p.measure(label, ty::LABEL, true);
     let value_x = right - tw.max(84.0);
     p.text(label, value_x, cy + 6.0, ty::LABEL, color, true);
@@ -854,25 +896,31 @@ fn slider(
 }
 
 fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
-    let Some(c) = v.conflicts.first() else {
+    let Some((feature, status)) = v.truth.first() else {
         return;
     };
-    p.rect(r, faded(vd::SURFACE_VOID, 0.55), vd::RADIUS_M);
-    p.rect(r, faded(vd::STATUS_DANGER, 0.10), vd::RADIUS_M);
-    p.border(r, faded(vd::STATUS_DANGER, 0.55), 1.0, vd::RADIUS_M, None);
-    octagon(p, r.x + 18.0, r.y + 30.0, 24.0);
-    let more = v.conflicts.count().saturating_sub(1);
-    let title: Line<80> = if more > 0 {
-        Line::format(format_args!("{} · +{more} more", c.title()))
+    let blocked = matches!(status, Status::Blocked { .. });
+    let (tone, text_tone, verb) = if blocked {
+        (vd::STATUS_DANGER, vd::STATUS_DANGER_TEXT, "blocked")
     } else {
-        Line::format(format_args!("{}", c.title()))
+        (vd::STATUS_WARNING, vd::STATUS_WARNING, "adjusted")
+    };
+    p.rect(r, faded(vd::SURFACE_VOID, 0.55), vd::RADIUS_M);
+    p.rect(r, faded(tone, 0.10), vd::RADIUS_M);
+    p.border(r, faded(tone, 0.55), 1.0, vd::RADIUS_M, None);
+    octagon(p, r.x + 18.0, r.y + 30.0, 24.0);
+    let more = v.truth.count().saturating_sub(1);
+    let title: Line<80> = if more > 0 {
+        Line::format(format_args!("{} {verb} · +{more} more", feature.title()))
+    } else {
+        Line::format(format_args!("{} {verb}", feature.title()))
     };
     p.text(
         title.as_str(),
         r.x + 54.0,
         r.y + 36.0,
         ty::LABEL,
-        vd::STATUS_DANGER_TEXT,
+        text_tone,
         false,
     );
     let why_x = r.x + 54.0;
@@ -885,13 +933,16 @@ fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
         false,
     );
     p.text(
-        c.why(),
+        status.reason(),
         why_x + ww + 8.0,
         r.y + 72.0,
         ty::CAPTION,
         vd::TEXT_SECONDARY,
         false,
     );
+    if v.truth.first_fix().is_none() {
+        return;
+    }
 
     let label = "Auto-Fix";
     let lw = p.measure(label, ty::LABEL, false);
@@ -1086,7 +1137,7 @@ fn cue_label(v: &View, cue: Cue) -> &'static str {
     match cue {
         Cue::Change => "Change",
         Cue::Back => "Close",
-        Cue::Fix if v.conflicts.is_empty() && v.undo_live => "Undo",
+        Cue::Fix if v.truth.first_fix().is_none() && v.undo_live => "Undo",
         Cue::Fix => "Auto-Fix",
         Cue::Mode => "Simple / Advanced",
         Cue::Tabs => "Tabs",
@@ -1096,7 +1147,7 @@ fn cue_label(v: &View, cue: Cue) -> &'static str {
 fn glyph_bar(p: &mut Painter, v: &View, x: f32, cy: f32) {
     let mut cx = x;
     for cue in CUES {
-        if cue == Cue::Fix && v.conflicts.is_empty() && !v.undo_live {
+        if cue == Cue::Fix && v.truth.first_fix().is_none() && !v.undo_live {
             continue;
         }
         cx += glyph(p, v.device, cue, cx, cy) + 8.0;
@@ -1153,69 +1204,323 @@ fn rate_line(stats: &PerfStats) -> Line<40> {
     }
 }
 
-fn hud_layout(p: &mut Painter, v: &View, rate: &str, details: &[Line<128>]) -> Rect {
-    let base = p.measure(rate, ty::CAPTION, true);
+fn hud_specs_line(status: &PerfStatus) -> Option<&str> {
+    let specs = status.specs.as_str();
+    (!specs.is_empty()).then_some(specs)
+}
+
+fn hud_layout(
+    p: &mut Painter,
+    v: &View,
+    rate: &str,
+    specs: Option<&str>,
+    details: &[Line<128>],
+) -> Rect {
+    let mut base = p.measure(rate, ty::CAPTION, true);
+    if let Some(specs) = specs {
+        base = base.max(p.measure(specs, ty::CAPTION, true));
+    }
     let detail = details.iter().fold(base, |width, line| {
         width.max(p.measure(line.as_str(), ty::CAPTION, true))
     });
     let morph = v.hud_morph.clamp(0.0, 1.0);
+    let w = (lerp(base, detail, morph) + 20.0).min(p.full_w() - 2.0 * HUD_MARGIN);
+    let compact_h = HUD_COMPACT_H + if specs.is_some() { HUD_DETAIL_ROW_H } else { 0.0 };
+    let h = compact_h + details.len() as f32 * HUD_DETAIL_ROW_H * morph;
+    let sheet_w = v.sheet_visible_w(p.full_w());
+    let avail_w = (p.full_w() - sheet_w).max(w + 2.0 * HUD_MARGIN);
+    let x = if v.status.hud_corner.is_center() {
+        ((avail_w - w) * 0.5).max(HUD_MARGIN)
+    } else if v.status.hud_corner.is_right() {
+        (avail_w - HUD_MARGIN - w).max(HUD_MARGIN)
+    } else {
+        HUD_MARGIN
+    };
+    let y = if v.status.hud_corner.is_bottom() {
+        (p.full_h() - HUD_MARGIN - h).max(HUD_MARGIN)
+    } else {
+        HUD_MARGIN
+    };
+    Rect::new(x, y, w, h)
+}
+
+fn timing_line(gpu_ms: Option<f32>, cpu_ms: f32) -> Option<Line<128>> {
+    let gpu = gpu_ms.filter(|ms| ms.is_finite() && *ms >= 0.0);
+    let cpu = (cpu_ms.is_finite() && cpu_ms > 0.0).then_some(cpu_ms);
+    match (gpu, cpu) {
+        (Some(g), Some(c)) => Some(Line::format(format_args!("GPU  {g:.1} ms  |  CPU  {c:.1} ms"))),
+        (Some(g), None) => Some(Line::format(format_args!("GPU  {g:.1} ms"))),
+        (None, Some(c)) => Some(Line::format(format_args!("CPU  {c:.1} ms"))),
+        (None, None) => None,
+    }
+}
+
+fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
+    let status = &v.status;
+    let low_line = if let Some((base, out)) = base_and_output_low1_fps(&v.stats, status) {
+        Line::format(format_args!("1% low  {base:.0}->{out:.0} FPS"))
+    } else if v.stats.low1_fps.is_finite() && v.stats.low1_fps > 0.0 {
+        Line::format(format_args!("1% low  {:.0} FPS", v.stats.low1_fps))
+    } else {
+        Line::format(format_args!("1% low  --"))
+    };
+    let (fg, _) = fg_line(status);
+    let upscaler = if status.upscaler.is_empty() { "Native" } else { status.upscaler };
+    let mut rows = [Line::new(), Line::new(), Line::new()];
+    let mut len = 0;
+    rows[len] = low_line;
+    len += 1;
+    if let Some(timing) = timing_line(v.stats.gpu_ms, v.stats.cpu_ms) {
+        rows[len] = timing;
+        len += 1;
+    }
+    rows[len] = Line::format(format_args!("{upscaler}  |  {}", fg.as_str()));
+    len += 1;
+    (rows, len)
+}
+
+fn chip(p: &mut Painter, x: f32, y: f32, label: &str, fill: Option<Rgba>) -> f32 {
+    let w = p.measure(label, ty::OVERLINE, false) + 20.0;
+    let r = Rect::new(x, y, w, 24.0);
+    match fill {
+        Some(c) => p.rect(r, c, vd::RADIUS_PILL),
+        None => p.gradient(r, vd::SUNSET_STOPS, vd::SUNSET_ANGLE_DEG, vd::RADIUS_PILL),
+    }
+    p.text(
+        label,
+        x + 10.0,
+        y + 17.0,
+        ty::OVERLINE,
+        vd::ON_ACCENT,
+        false,
+    );
+    w
+}
+
+struct Chips {
+    fg: Line<24>,
+    items: [(&'static str, Option<Rgba>); 3],
+    len: usize,
+}
+
+fn chips(s: &PerfStatus) -> Chips {
+    let name = if s.fg_name.is_empty() {
+        "FG"
+    } else {
+        s.fg_name
+    };
+    let fg = if s.fg == FgHealth::Off {
+        Line::new()
+    } else {
+        Line::format(format_args!("{name} {}×", s.fg_factor))
+    };
+    let mut out = Chips {
+        fg,
+        items: [("", None); 3],
+        len: 0,
+    };
+    let mut push = |label: &'static str, c: Rgba| {
+        out.items[out.len] = (label, Some(c));
+        out.len += 1;
+    };
+    if !s.upscaler.is_empty() {
+        push(s.upscaler, vd::ACCENT_CYAN);
+    }
+    if s.rt {
+        push("RT", vd::STATUS_EXPERIMENTAL);
+    }
+    if s.hdr {
+        push("HDR", vd::STATUS_INFO);
+    }
+    out
+}
+
+fn chips_width(p: &mut Painter, c: &Chips) -> f32 {
+    let mut w = 0.0;
+    if !c.fg.as_str().is_empty() {
+        w += p.measure(c.fg.as_str(), ty::OVERLINE, false) + 26.0;
+    }
+    for (label, _) in &c.items[..c.len] {
+        w += p.measure(label, ty::OVERLINE, false) + 26.0;
+    }
+    (w - 6.0).max(0.0)
+}
+
+fn draw_chips(p: &mut Painter, c: &Chips, x: f32, y: f32) {
+    let mut cx = x;
+    if !c.fg.as_str().is_empty() {
+        cx += chip(p, cx, y, c.fg.as_str(), None) + 6.0;
+    }
+    for (label, fill) in &c.items[..c.len] {
+        cx += chip(p, cx, y, label, *fill) + 6.0;
+    }
+}
+
+fn health_color(fps: f32) -> Rgba {
+    if fps >= 58.0 {
+        vd::STATUS_SUCCESS
+    } else if fps >= 40.0 {
+        vd::STATUS_WARNING
+    } else {
+        vd::ACCENT_CORAL
+    }
+}
+
+fn is_classic_hud(v: &View) -> bool {
+    v.settings.get(SettingId::PerfOverlayStyle) == value::PERF_STYLE_CLASSIC
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     Rect::new(
-        HUD_MARGIN,
-        HUD_MARGIN,
-        (lerp(base, detail, morph) + 20.0).min(p.full_w() - 2.0 * HUD_MARGIN),
-        HUD_COMPACT_H + details.len() as f32 * HUD_DETAIL_ROW_H * morph,
+        lerp(a.x, b.x, t),
+        lerp(a.y, b.y, t),
+        lerp(a.w, b.w, t),
+        lerp(a.h, b.h, t),
     )
 }
 
-fn hud_details(v: &View) -> ([Line<128>; 5], usize) {
-    let status = &v.status;
-    let low: Line<16> = if v.stats.low1_fps > 0.0 {
-        Line::format(format_args!("{:.0} FPS", v.stats.low1_fps))
+fn classic_rate_line(v: &View) -> Line<64> {
+    if let Some((raw, presented)) = base_and_output_fps(&v.stats, &v.status) {
+        Line::format(format_args!(
+            "{raw:.0}->{presented:.0} FPS · {:.1} ms",
+            v.stats.frame_ms
+        ))
     } else {
-        Line::format(format_args!("--"))
-    };
-    let gpu = frame_time(v.stats.gpu_ms);
-    let cpu = frame_time((v.stats.cpu_ms > 0.0).then_some(v.stats.cpu_ms));
-    let (fg, _) = fg_line(status);
-    let upscaler = if status.upscaler.is_empty() { "Native" } else { status.upscaler };
-    let specs = status.specs.as_str();
-    ([
-        Line::format(format_args!("1% low  {}", low.as_str())),
-        Line::format(format_args!("VRAM  {:.1} / {:.1} GB", status.vram_used_gb, status.vram_total_gb)),
-        Line::format(format_args!("GPU  {}  |  CPU  {}", gpu.as_str(), cpu.as_str())),
-        Line::format(format_args!("{upscaler}  |  {}", fg.as_str())),
-        Line::format(format_args!("{specs}")),
-    ], if specs.is_empty() { 4 } else { 5 })
-}
-
-fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
-    if v.hud_vis <= VISIBLE {
-        return None;
+        Line::format(format_args!("{}", rate_line(&v.stats).as_str()))
     }
-    let rate = rate_line_with_status(&v.stats, &v.status);
-    let (details, len) = hud_details(v);
-    Some(hud_layout(p, v, rate.as_str(), &details[..len]))
 }
 
-fn hud(p: &mut Painter, v: &View) {
-    let rate = rate_line_with_status(&v.stats, &v.status);
-    let (details, len) = hud_details(v);
-    let details = &details[..len];
-    let r = hud_layout(p, v, rate.as_str(), details);
-    p.set_opacity(v.hud_vis);
-    p.glass(r, HUD_PLATE, [HUD_RADIUS; 4], 0.0);
-    p.border(r, vd::BORDER_CONTROL, 1.0, HUD_RADIUS, None);
+fn classic_fps(v: &View) -> Line<32> {
+    if let Some((raw, presented)) = base_and_output_fps(&v.stats, &v.status) {
+        Line::format(format_args!("{raw:.0}->{presented:.0}"))
+    } else if v.stats.samples == 0 {
+        Line::format(format_args!("--"))
+    } else {
+        Line::format(format_args!("{:.0}", v.stats.fps))
+    }
+}
+
+fn classic_hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
+    let margin = CLASSIC_HUD_MARGIN;
+    let corner = v.status.hud_corner;
+    let available = p.full_w() - v.sheet_visible_w(p.full_w());
+    let width_limit = (available - 2.0 * margin).max(1.0);
+    let full_h = p.full_h();
+    let bottom = corner.is_bottom();
+    let drop = (1.0 - v.hud_vis) * if bottom { 14.0 } else { -14.0 } * v.motion();
+    let frame = |w: f32, h: f32| {
+        let w = w.min(width_limit);
+        let x = if corner.is_center() {
+            ((available - w) * 0.5).max(margin)
+        } else if corner.is_right() {
+            (available - margin - w).max(margin)
+        } else {
+            margin
+        };
+        let y = if bottom {
+            (full_h - margin - h).max(margin)
+        } else {
+            margin
+        };
+        Rect::new(x, y + drop, w, h)
+    };
+    let rate = classic_rate_line(v);
+    let rate_w = p.measure(rate.as_str(), ty::LABEL, true);
+    let cw = chips_width(p, &chips(&v.status));
+    let compact_w = 18.0 + 8.0 + 10.0 + rate_w + if cw > 0.0 { 16.0 + cw } else { 0.0 } + 12.0;
+    (
+        frame(compact_w, CLASSIC_HUD_COMPACT_H),
+        frame(CLASSIC_HUD_EXPANDED_W, CLASSIC_HUD_EXPANDED_H),
+    )
+}
+
+fn classic_specs_rect(v: &View, hud: Rect) -> Rect {
+    let y = if v.status.hud_corner.is_bottom() {
+        hud.y - CLASSIC_SPEC_GAP - CLASSIC_SPEC_H
+    } else {
+        hud.bottom() + CLASSIC_SPEC_GAP
+    };
+    Rect::new(hud.x, y, hud.w, CLASSIC_SPEC_H)
+}
+
+fn classic_hud_footprint(p: &mut Painter, v: &View) -> Rect {
+    let (compact, expanded) = classic_hud_frames(p, v);
+    let hud = lerp_rect(compact, expanded, v.hud_morph.clamp(0.0, 1.0));
+    if hud_specs_line(&v.status).is_some() {
+        let specs = classic_specs_rect(v, hud);
+        Rect::new(
+            hud.x,
+            hud.y.min(specs.y),
+            hud.w,
+            hud.h + CLASSIC_SPEC_GAP + CLASSIC_SPEC_H,
+        )
+    } else {
+        hud
+    }
+}
+
+fn classic_hud(p: &mut Painter, v: &View) {
+    let vis = v.hud_vis;
+    let morph = v.hud_morph.clamp(0.0, 1.0);
+    let c = chips(&v.status);
+    let rate = classic_rate_line(v);
+    let (compact, expanded) = classic_hud_frames(p, v);
+    let r = lerp_rect(compact, expanded, morph);
+    let radius = lerp(CLASSIC_HUD_COMPACT_H * 0.5, vd::RADIUS_L, morph);
+    p.set_opacity(vis);
+    p.glass(r, vd::GLASS_TINT_FULL, [radius; 4], vd::SHEEN_MAX);
+    sheen_line(
+        p,
+        Rect::new(r.x + radius, r.y, (r.w - radius * 2.0).max(0.0), 1.0),
+        0.35,
+    );
     p.push_clip(r);
-    let baseline = r.y + 17.0;
-    p.text(rate.as_str(), r.x + 10.0, baseline, ty::CAPTION, WHITE, true);
-    for (index, line) in details.iter().enumerate() {
-        let y = baseline + HUD_DETAIL_ROW_H * (index + 1) as f32;
-        if y > r.bottom() - 3.0 {
-            break;
-        }
-        p.text(line.as_str(), r.x + 10.0, y, ty::CAPTION, vd::TEXT_SECONDARY, true);
+    let compact_alpha = (1.0 - morph * 2.5).clamp(0.0, 1.0) * vis;
+    if compact_alpha > VISIBLE {
+        p.set_opacity(compact_alpha);
+        let cy = compact.y + CLASSIC_HUD_COMPACT_H * 0.5;
+        let x = compact.x + 18.0;
+        p.rect(
+            Rect::new(x, cy - 4.0, 8.0, 8.0),
+            health_color(v.stats.fps),
+            vd::RADIUS_PILL,
+        );
+        let rate_w = p.text(
+            rate.as_str(),
+            x + 18.0,
+            cy + 6.0,
+            ty::LABEL,
+            vd::TEXT_PRIMARY,
+            true,
+        );
+        draw_chips(p, &c, x + 18.0 + rate_w + 16.0, cy - 12.0);
+    }
+    let expanded_alpha = ((morph - 0.35) / 0.65).clamp(0.0, 1.0) * vis;
+    if expanded_alpha > VISIBLE {
+        p.set_opacity(expanded_alpha);
+        classic_expanded_hud(
+            p,
+            v,
+            Rect::new(r.x, r.y, expanded.w, CLASSIC_HUD_EXPANDED_H),
+            &c,
+        );
     }
     p.pop_clip();
+    if let Some(specs) = hud_specs_line(&v.status) {
+        let specs_rect = classic_specs_rect(v, r);
+        p.set_opacity(vis);
+        p.glass(specs_rect, vd::GLASS_TINT_FULL, [12.0; 4], vd::SHEEN_MAX);
+        p.push_clip(specs_rect);
+        p.text(
+            specs,
+            specs_rect.x + 12.0,
+            specs_rect.y + 17.0,
+            ty::CAPTION,
+            vd::TEXT_PRIMARY,
+            true,
+        );
+        p.pop_clip();
+    }
     p.set_opacity(1.0);
 }
 
@@ -1224,6 +1529,230 @@ fn frame_time(ms: Option<f32>) -> Line<16> {
         Some(ms) => Line::format(format_args!("{ms:.1} ms")),
         None => Line::format(format_args!("-")),
     }
+}
+
+fn classic_expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
+    let x = r.x + 20.0;
+    let inner = r.w - 40.0;
+    let s = &v.stats;
+    let fps = classic_fps(v);
+    let fw = p.text(
+        fps.as_str(),
+        x,
+        r.y + 44.0,
+        ty::TITLE_L,
+        vd::TEXT_PRIMARY,
+        true,
+    );
+    p.text(
+        "FPS",
+        x + fw + 6.0,
+        r.y + 44.0,
+        ty::OVERLINE,
+        vd::TEXT_SECONDARY,
+        false,
+    );
+    let ms: Line<16> = Line::format(format_args!("{:.1} ms", s.frame_ms));
+    p.text_right(
+        ms.as_str(),
+        x + inner,
+        r.y + 44.0,
+        ty::LABEL,
+        vd::TEXT_SECONDARY,
+        true,
+    );
+    draw_chips(p, c, x, r.y + 58.0);
+
+    let g = Rect::new(x, r.y + 94.0, inner, 96.0);
+    sparkline(p, v, g);
+
+    let low = if s.low1_fps > 0.0 {
+        Line::format(format_args!("{:.0} fps", s.low1_fps))
+    } else {
+        Line::format(format_args!("-"))
+    };
+    let cols = [
+        ("GPU", frame_time(s.gpu_ms)),
+        ("CPU", frame_time((s.cpu_ms > 0.0).then_some(s.cpu_ms))),
+        ("1% LOW", low),
+    ];
+    let col_w = inner / 3.0;
+    for (i, (label, text)) in cols.iter().enumerate() {
+        let cx = x + col_w * i as f32;
+        p.text(
+            label,
+            cx,
+            r.y + 216.0,
+            ty::OVERLINE,
+            vd::TEXT_SECONDARY,
+            false,
+        );
+        p.text(
+            text.as_str(),
+            cx,
+            r.y + 240.0,
+            ty::LABEL,
+            vd::TEXT_PRIMARY,
+            true,
+        );
+    }
+
+    let st = &v.status;
+    let vy = r.y + 272.0;
+    p.text("VRAM", x, vy, ty::OVERLINE, vd::TEXT_SECONDARY, false);
+    let vram: Line<32> = Line::format(format_args!(
+        "{:.1} / {:.1} GB",
+        st.vram_used_gb, st.vram_total_gb
+    ));
+    p.text_right(
+        vram.as_str(),
+        x + inner,
+        vy,
+        ty::CAPTION,
+        vd::TEXT_PRIMARY,
+        true,
+    );
+    let frac = st.vram_fraction();
+    let bar = Rect::new(x, vy + 9.0, inner, 6.0);
+    p.rect(bar, vd::SURFACE_HOVER, vd::RADIUS_PILL);
+    let fill = if frac > VRAM_CORAL {
+        vd::ACCENT_CORAL
+    } else if frac > VRAM_AMBER {
+        vd::STATUS_WARNING
+    } else {
+        vd::STATUS_INFO
+    };
+    p.rect(
+        Rect::new(bar.x, bar.y, bar.w * frac, bar.h),
+        fill,
+        vd::RADIUS_PILL,
+    );
+
+    let (line, warn) = fg_line(st);
+    let fy = r.y + 318.0;
+    let dot = if warn {
+        vd::STATUS_WARNING
+    } else if st.fg == FgHealth::Off {
+        vd::TEXT_TERTIARY
+    } else {
+        vd::STATUS_SUCCESS
+    };
+    p.rect(Rect::new(x, fy - 9.0, 8.0, 8.0), dot, vd::RADIUS_PILL);
+    let color = if warn {
+        vd::STATUS_WARNING
+    } else {
+        vd::TEXT_SECONDARY
+    };
+    p.text(line.as_str(), x + 16.0, fy, ty::CAPTION, color, false);
+}
+
+fn spark_range(frame_ms: f32) -> f32 {
+    if frame_ms > 20.0 {
+        SPARK_MS_RANGE.max((frame_ms * 1.4).ceil())
+    } else {
+        SPARK_MS_RANGE
+    }
+}
+
+fn sparkline(p: &mut Painter, v: &View, g: Rect) {
+    p.rect(g, faded(vd::SURFACE_VOID, 0.55), vd::RADIUS_S);
+    let plot = g.inset(8.0, 8.0);
+    let range = spark_range(v.stats.frame_ms);
+    let to_y = |ms: f32| plot.bottom() - (ms.clamp(0.0, range) / range) * plot.h;
+    for (ms, label) in [(16.6f32, "16.6"), (8.3, "8.3")] {
+        let y = to_y(ms);
+        p.rect(
+            Rect::new(plot.x + 34.0, y, plot.w - 34.0, 1.0),
+            faded(vd::BORDER_CONTROL, 0.55),
+            0.0,
+        );
+        p.text(
+            label,
+            plot.x,
+            y + 5.0,
+            ty::OVERLINE,
+            vd::TEXT_SECONDARY,
+            true,
+        );
+    }
+    let n = v.spark_n.min(SPARK_FRAMES);
+    if n < 2 {
+        return;
+    }
+    let data = &v.spark[..n];
+    let spike_ms = (v.stats.frame_ms * 1.35).max(16.6);
+    let x0 = plot.x + 38.0;
+    let step = (plot.right() - x0) / (SPARK_FRAMES - 1) as f32;
+    let start = SPARK_FRAMES - n;
+    let at = |i: usize| [x0 + (start + i) as f32 * step, to_y(data[i])];
+    for i in 0..n - 1 {
+        let spike = data[i].max(data[i + 1]) > spike_ms;
+        let color = if spike {
+            vd::ACCENT_CORAL
+        } else {
+            vd::ACCENT_CYAN
+        };
+        p.segment(at(i), at(i + 1), if spike { 2.5 } else { 2.0 }, color);
+    }
+    for (i, &ms) in data.iter().enumerate() {
+        if ms > spike_ms {
+            let [px, py] = at(i);
+            p.rect(
+                Rect::new(px - 4.0, py - 4.0, 8.0, 8.0),
+                vd::ACCENT_CORAL,
+                vd::RADIUS_PILL,
+            );
+        }
+    }
+}
+
+fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
+    if v.hud_vis <= VISIBLE {
+        return None;
+    }
+    if is_classic_hud(v) {
+        return Some(classic_hud_footprint(p, v));
+    }
+    let rate = rate_line_with_status(&v.stats, &v.status);
+    let specs = hud_specs_line(&v.status);
+    let (details, len) = hud_details(v);
+    Some(hud_layout(p, v, rate.as_str(), specs, &details[..len]))
+}
+
+fn hud(p: &mut Painter, v: &View) {
+    if is_classic_hud(v) {
+        classic_hud(p, v);
+        return;
+    }
+    let rate = rate_line_with_status(&v.stats, &v.status);
+    let specs = hud_specs_line(&v.status);
+    let (details, len) = hud_details(v);
+    let details = &details[..len];
+    let r = hud_layout(p, v, rate.as_str(), specs, details);
+    p.set_opacity(v.hud_vis);
+    p.glass(r, HUD_PLATE, [HUD_RADIUS; 4], 0.0);
+    p.border(r, vd::BORDER_CONTROL, 1.0, HUD_RADIUS, None);
+    p.push_clip(r);
+    let baseline = r.y + 17.0;
+    p.text(rate.as_str(), r.x + 10.0, baseline, ty::CAPTION, WHITE, true);
+    let mut row = 1usize;
+    if let Some(specs) = specs {
+        let y = baseline + HUD_DETAIL_ROW_H * row as f32;
+        if y <= r.bottom() - 3.0 {
+            p.text(specs, r.x + 10.0, y, ty::CAPTION, vd::TEXT_PRIMARY, true);
+        }
+        row += 1;
+    }
+    for line in details {
+        let y = baseline + HUD_DETAIL_ROW_H * row as f32;
+        if y > r.bottom() - 3.0 {
+            break;
+        }
+        p.text(line.as_str(), r.x + 10.0, y, ty::CAPTION, vd::TEXT_PRIMARY, true);
+        row += 1;
+    }
+    p.pop_clip();
+    p.set_opacity(1.0);
 }
 
 pub fn fg_line(st: &PerfStatus) -> (Line<96>, bool) {
@@ -1271,7 +1800,7 @@ fn toast_rect(lane: ToastLane, w: f32, level: f32, motion: f32) -> Rect {
     let x = lane.center - w * 0.5;
     let hidden = 1.0 - level.clamp(0.0, 1.0);
     let y = match lane.avoid {
-        Some(h) if x < h.right() && x + w > h.x => {
+        Some(h) if x < h.right() && x + w > h.x && h.y < TOAST_TOP + TOAST_H + TOAST_GAP => {
             TOAST_TOP.max(h.bottom() + TOAST_GAP) + hidden * TOAST_RISE * motion
         }
         _ => TOAST_TOP - hidden * (TOAST_TOP + 60.0) * motion,
@@ -1310,12 +1839,29 @@ fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
     p.set_opacity(1.0);
 }
 
-fn notice_message(kind: ToastKind, first_fixed: Option<(SettingId, u8, u8)>, fixed_len: usize, settings: &Settings) -> Line<224> {
+fn notice_message(
+    kind: ToastKind,
+    first_fixed: Option<(SettingId, u16, u16)>,
+    fixed_len: usize,
+    settings: &Settings,
+) -> Line<224> {
     match (kind, first_fixed, fixed_len) {
         (ToastKind::Screenshot(ScreenshotNotice::Saved(path)), _, _) =>
             Line::format(format_args!("Screenshot saved to {}", path.as_str())),
         (ToastKind::Screenshot(ScreenshotNotice::Failed(error)), _, _) =>
             Line::format(format_args!("Couldn't save screenshot: {}", error.as_str())),
+        (ToastKind::BeerRrEnabled, _, _) => {
+            let quality = SettingId::RtQuality;
+            match settings.known(quality) {
+                Some(mode) if mode != value::RT_STOCK => Line::format(format_args!(
+                    "Beer RR on: DLSS + Ray Reconstruction + RT {} (restart to apply)",
+                    settings.label(quality)
+                )),
+                _ => Line::format(format_args!(
+                    "Beer RR on: DLSS + Ray Reconstruction (restart to apply)"
+                )),
+            }
+        }
         (ToastKind::SettingSaved(SettingId::FrameGen, When::Start), _, _) =>
             Line::format(format_args!("Saved — restart the game to start Streamline Frame Generation")),
         (ToastKind::SettingSaved(_, When::Start), _, _) => Line::format(format_args!("Saved — restart to apply")),
@@ -1323,6 +1869,8 @@ fn notice_message(kind: ToastKind, first_fixed: Option<(SettingId, u8, u8)>, fix
         (ToastKind::SettingSaved(_, When::Now), _, _) => Line::format(format_args!("Applied live")),
         (ToastKind::Undone, _, _) => Line::format(format_args!("Auto-Fix undone")),
         (ToastKind::BundleCapturing, _, _) => Line::format(format_args!("Capturing bug bundle...")),
+        (ToastKind::PresetExported(name), _, _) => Line::format(format_args!("Preset exported to presets\\{}", name.as_str())),
+        (ToastKind::ExportFailed, _, _) => Line::format(format_args!("Couldn't export the preset")),
         (ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
             Line::format(format_args!("Saved {}\\{} — Saved locally, nothing is uploaded automatically.", bundle::FOLDER, n.name()))
         }
@@ -1363,7 +1911,7 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         p.restart_icon(r.x + 26.0, cy, 7.0, vd::TEXT_SECONDARY);
     } else if matches!(
         v.notice_kind,
-        ToastKind::ApplyFailed(_) | ToastKind::SaveFailed(_) | ToastKind::Screenshot(ScreenshotNotice::Failed(_))
+        ToastKind::ApplyFailed(_) | ToastKind::SaveFailed(_) | ToastKind::ExportFailed | ToastKind::Screenshot(ScreenshotNotice::Failed(_))
     ) || matches!(v.notice_kind, ToastKind::Bundle(n) if !n.is_saved())
     {
         octagon(p, r.x + 17.0, cy, 16.0);
@@ -1534,7 +2082,7 @@ fn achievement_toast_rect(
         AchievementToastPosition::TopCenter => {
             let x = (lane.center - w * 0.5).clamp(margin, (fw - w - margin).max(margin));
             let base_y = match lane.avoid {
-                Some(hud) if x < hud.right() && x + w > hud.x => {
+                Some(hud) if x < hud.right() && x + w > hud.x && hud.y < TOAST_TOP + h + TOAST_GAP => {
                     TOAST_TOP.max(hud.bottom() + TOAST_GAP)
                 }
                 _ => TOAST_TOP,
@@ -1544,14 +2092,22 @@ fn achievement_toast_rect(
         }
         AchievementToastPosition::BottomCenter => {
             let x = (lane.center - w * 0.5).clamp(margin, (fw - w - margin).max(margin));
-            let base_y = (fh - 36.0 - h).max(margin);
+            let mut base_y = (fh - 36.0 - h).max(margin);
+            if let Some(hud) = lane.avoid
+                && x < hud.right()
+                && x + w > hud.x
+                && base_y < hud.bottom()
+                && base_y + h > hud.y
+            {
+                base_y = (hud.y - TOAST_GAP - h).max(margin);
+            }
             let y = base_y + hidden * (h + 48.0) * motion;
             Rect::new(x, y, w, h)
         }
         AchievementToastPosition::TopRight => {
             let x = (fw - sheet_w - margin - w).max(margin);
             let base_y = match lane.avoid {
-                Some(hud) if x < hud.right() && x + w > hud.x => {
+                Some(hud) if x < hud.right() && x + w > hud.x && hud.y < TOAST_TOP + h + TOAST_GAP => {
                     TOAST_TOP.max(hud.bottom() + TOAST_GAP)
                 }
                 _ => TOAST_TOP,
@@ -1561,7 +2117,15 @@ fn achievement_toast_rect(
         }
         AchievementToastPosition::BottomRight => {
             let x = (fw - sheet_w - margin - w).max(margin);
-            let base_y = (fh - 36.0 - h).max(margin);
+            let mut base_y = (fh - 36.0 - h).max(margin);
+            if let Some(hud) = lane.avoid
+                && x < hud.right()
+                && x + w > hud.x
+                && base_y < hud.bottom()
+                && base_y + h > hud.y
+            {
+                base_y = (hud.y - TOAST_GAP - h).max(margin);
+            }
             let y = base_y + hidden * (h + 48.0) * motion;
             Rect::new(x, y, w, h)
         }
@@ -1689,7 +2253,7 @@ fn achievements_tab(
     sheet: Rect,
     x: f32,
     right: f32,
-    full_menu_y: f32,
+    export_y: f32,
 ) {
     let default_snap = AchievementsSnapshot::default();
     let ach = achievements.unwrap_or(&default_snap);
@@ -1806,7 +2370,7 @@ fn achievements_tab(
 
     // 3. Settings & Test Strip pinned above footer buttons.
     let strip_h = 112.0;
-    let strip_y = full_menu_y - GAP - strip_h;
+    let strip_y = export_y - GAP - strip_h;
     let strip_r = Rect::new(card_x, strip_y, card_w, strip_h);
     p.rect(strip_r, faded(vd::SURFACE_BASE, 0.88), vd::RADIUS_M);
     p.border(strip_r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
@@ -2132,9 +2696,11 @@ mod tests {
     use crate::telemetry::FgHealth;
 
     #[test]
-    fn expanded_hud_displays_unknown_and_measured_gpu_times() {
-        assert_eq!(frame_time(None).as_str(), "-");
-        assert_eq!(frame_time(Some(7.5)).as_str(), "7.5 ms");
+    fn expanded_hud_omits_unknown_gpu_and_formats_known_timings() {
+        assert_eq!(timing_line(Some(7.5), 3.2).as_ref().map(Line::as_str), Some("GPU  7.5 ms  |  CPU  3.2 ms"));
+        assert_eq!(timing_line(None, 3.2).as_ref().map(Line::as_str), Some("CPU  3.2 ms"));
+        assert_eq!(timing_line(Some(7.5), 0.0).as_ref().map(Line::as_str), Some("GPU  7.5 ms"));
+        assert!(timing_line(None, 0.0).is_none());
     }
 
     #[test]
@@ -2285,7 +2851,105 @@ mod tests {
     fn hud_paper_white_reads_over_a_thousand_nit_sky() {
         for paper in [80.0, 150.0, 203.0, 300.0] {
             let sky = [1000.0 / paper; 3];
-            assert!(contrast(to_linear(WHITE), blend_linear(HUD_PLATE, sky)) >= 4.5);
+            let plate = blend_linear(HUD_PLATE, sky);
+            assert!(contrast(to_linear(WHITE), plate) >= 4.5, "WHITE at {paper} nits");
+            assert!(
+                contrast(to_linear(vd::TEXT_PRIMARY), plate) >= 4.5,
+                "TEXT_PRIMARY detail rows must meet 4.5:1 at {paper} nits"
+            );
+        }
+    }
+
+    #[test]
+    fn detailed_hud_has_no_duplicate_vram_omits_dead_gpu_splits_fg_low1_and_honors_corners_and_specs() {
+        use crate::settings::value;
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use crate::telemetry::HudCorner;
+        use larp_ui::primitives::{FramePacket, OutputSpec};
+        use larp_ui::text::TextSystem;
+
+        let boot = Settings::defaults().with(SettingId::PerfHud, value::HUD_EXPANDED);
+        let mut v = OverlayShell::new(boot, display_4k(), 0.0).view();
+        v.hud_vis = 1.0;
+        v.hud_morph = 1.0;
+        v.stats = PerfStats {
+            samples: 60,
+            fps: 240.0,
+            frame_ms: 4.16,
+            gpu_ms: None,
+            cpu_ms: 3.4,
+            low1_fps: 200.0,
+            jitter_ms: 0.2,
+        };
+        v.status = PerfStatus {
+            fg: FgHealth::Active,
+            fg_factor: 4,
+            fg_name: "Skodar",
+            upscaler: "DLSS",
+            vram_used_gb: 0.0,
+            vram_total_gb: 0.0,
+            ram_used_gb: 18.4,
+            specs: Line::format(format_args!("RTX 5090 | v0.7.0 | 3840x2160")),
+            ..PerfStatus::default()
+        };
+
+        let rate = rate_line_with_status(&v.stats, &v.status);
+        assert!(!rate.as_str().contains("VRAM"), "zero VRAM budget must not print: {}", rate.as_str());
+        let (details, len) = hud_details(&v);
+        let lines: Vec<&str> = details[..len].iter().map(Line::as_str).collect();
+        assert_eq!(lines[0], "1% low  50->200 FPS");
+        assert_eq!(lines[1], "CPU  3.4 ms");
+        assert!(lines[2].starts_with("DLSS  |  Skodar 4"), "got: {}", lines[2]);
+        assert!(lines.iter().all(|l| !l.contains("VRAM")), "no duplicate VRAM in details: {lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("GPU  -")), "no dead GPU - in details: {lines:?}");
+
+        // Without FG active, 1% low is a single FPS number.
+        v.status.fg = FgHealth::Off;
+        v.status.fg_factor = 1;
+        v.stats.gpu_ms = Some(6.2);
+        let (details_no_fg, len_no_fg) = hud_details(&v);
+        assert_eq!(details_no_fg[0].as_str(), "1% low  200 FPS");
+        assert_eq!(details_no_fg[1].as_str(), "GPU  6.2 ms  |  CPU  3.4 ms");
+        assert_eq!(len_no_fg, 3);
+
+        // Compact mode with hud_specs enabled reserves room for the specs strip instead of clipping it.
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+        v.hud_morph = 0.0;
+        let compact_with_specs = hud_footprint(&mut p, &v).expect("visible");
+        assert_eq!(compact_with_specs.h, HUD_COMPACT_H + HUD_DETAIL_ROW_H);
+
+        // Default corner is TopRight; all five anchors position cleanly inside screen bounds.
+        assert_eq!(HudCorner::default(), HudCorner::TopRight);
+        for corner in [
+            HudCorner::TopLeft,
+            HudCorner::TopCenter,
+            HudCorner::TopRight,
+            HudCorner::BottomLeft,
+            HudCorner::BottomRight,
+        ] {
+            v.status.hud_corner = corner;
+            v.hud_morph = 1.0;
+            let r = hud_footprint(&mut p, &v).expect("visible");
+            if corner.is_center() {
+                let expected_x = ((p.full_w() - r.w) * 0.5).max(HUD_MARGIN);
+                assert!((r.x - expected_x).abs() < 0.01, "{corner:?}: {r:?}");
+            } else if corner.is_right() {
+                assert!((r.right() - (p.full_w() - HUD_MARGIN)).abs() < 0.01, "{corner:?}: {r:?}");
+            } else {
+                assert!((r.x - HUD_MARGIN).abs() < 0.01, "{corner:?}: {r:?}");
+            }
+            if corner.is_bottom() {
+                assert!((r.bottom() - (p.full_h() - HUD_MARGIN)).abs() < 0.01, "{corner:?}: {r:?}");
+                let lane = ToastLane { center: r.x + r.w * 0.5, avoid: Some(r) };
+                let toast = toast_rect(lane, 300.0, 1.0, 1.0);
+                assert_eq!(toast.y, TOAST_TOP, "{corner:?}: bottom HUD must not push top toast down");
+            } else {
+                assert!((r.y - HUD_MARGIN).abs() < 0.01, "{corner:?}: {r:?}");
+            }
         }
     }
 
@@ -2325,6 +2989,20 @@ mod tests {
     }
 
     #[test]
+    fn the_beer_rr_toast_reports_the_rt_mode_that_was_saved() {
+        let crisp = Settings::defaults().with(SettingId::RtQuality, value::RT_CRISP);
+        assert_eq!(
+            notice_message(ToastKind::BeerRrEnabled, None, 0, &crisp).as_str(),
+            "Beer RR on: DLSS + Ray Reconstruction + RT Crisp (restart to apply)"
+        );
+        let max = crisp.with(SettingId::RtQuality, value::RT_MAX);
+        assert_eq!(
+            notice_message(ToastKind::BeerRrEnabled, None, 0, &max).as_str(),
+            "Beer RR on: DLSS + Ray Reconstruction + RT Max (restart to apply)"
+        );
+    }
+
+    #[test]
     fn every_blurb_is_plain_and_fits_its_card_in_the_narrowest_box() {
         use crate::settings::SettingId;
         use larp_ui::primitives::{FramePacket, OutputSpec};
@@ -2335,9 +3013,15 @@ mod tests {
         let mut p = Painter::new(&mut packet, &mut text);
         let inner = SHEET_MIN_W - 2.0 * PAD + 24.0 - 32.0;
         let mut wide = Vec::new();
-        for id in SettingId::ALL {
-            let spec = id.spec();
-            for line in spec.blurb {
+        let settings = Settings::defaults();
+        let standard = SettingId::ALL
+            .into_iter()
+            .map(|id| (id, settings.blurb(id)));
+        let backend = SettingId::StreamlineFg;
+        let backend_blurbs = (0..backend.spec().options.len())
+            .map(|i| (backend, settings.with(backend, i as u16).blurb(backend)));
+        for (id, lines) in standard.chain(backend_blurbs) {
+            for line in lines {
                 assert!(!line.is_empty(), "{id:?}");
                 assert!(!line.contains("LARP_"), "{id:?}: {line}");
                 let w = p.measure(line, ty::CAPTION, false);
@@ -2372,7 +3056,7 @@ mod tests {
         packet.reset(OutputSpec::new(1920, 1080, 1), 1);
         let mut p = Painter::new(&mut packet, &mut text);
         let half = (SHEET_MIN_W - 2.0 * PAD + 24.0 - GAP) * 0.5;
-        for label in [FULL_MENU_LABEL, bundle::BUTTON_LABEL] {
+        for label in [EXPORT_LABEL, bundle::BUTTON_LABEL] {
             let w = p.measure(label, FOOTER_TYPE, false);
             assert!(w + 24.0 <= half, "{label} is {w:.0} wide in a {half:.0} button");
         }
@@ -2429,6 +3113,100 @@ mod tests {
         );
         assert!(msg.as_str().contains("bug-repro-20261216.zip"), "got: {}", msg.as_str());
         assert!(msg.as_str().contains("nothing is uploaded automatically"), "got: {}", msg.as_str());
+    }
+
+    #[test]
+    fn classic_hud_renders_the_glass_pill_and_card_with_both_fps_readings() {
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use crate::telemetry::HudCorner;
+        use larp_ui::primitives::{FramePacket, Kind, OutputSpec, pack_radius};
+        use larp_ui::text::TextSystem;
+
+        let settings =
+            Settings::defaults().with(SettingId::PerfOverlayStyle, value::PERF_STYLE_CLASSIC);
+        let mut v = OverlayShell::new(settings, display_4k(), 0.0).view();
+        v.hud_vis = 1.0;
+        v.hud_morph = 0.0;
+        v.stats = mini_stats(96.0, 10.4);
+        v.status = PerfStatus {
+            fg: FgHealth::Active,
+            fg_factor: 2,
+            fg_name: "DLSS",
+            upscaler: "DLSS RR",
+            rt: true,
+            hdr: true,
+            vram_used_gb: 15.0,
+            vram_total_gb: 16.0,
+            ..PerfStatus::default()
+        };
+        v.spark = [10.4; SPARK_FRAMES];
+        v.spark[SPARK_FRAMES - 3] = 21.0;
+        v.spark_n = SPARK_FRAMES;
+        assert_eq!(classic_rate_line(&v).as_str(), "48->96 FPS · 10.4 ms");
+        assert_eq!(classic_fps(&v).as_str(), "48->96");
+
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        for corner in [
+            HudCorner::TopLeft,
+            HudCorner::TopCenter,
+            HudCorner::TopRight,
+            HudCorner::BottomLeft,
+            HudCorner::BottomRight,
+        ] {
+            v.status.hud_corner = corner;
+            v.sheet = 1.0;
+            packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+            let mut p = Painter::new(&mut packet, &mut text);
+            let pill = hud_footprint(&mut p, &v).unwrap();
+            assert_eq!(pill.h, CLASSIC_HUD_COMPACT_H);
+            assert!(pill.right() <= p.full_w() - v.sheet_visible_w(p.full_w()));
+            let rate = classic_rate_line(&v);
+            let chip_w = chips_width(&mut p, &chips(&v.status));
+            assert!(pill.w >= p.measure(rate.as_str(), ty::LABEL, true) + chip_w + 63.0);
+            p.begin_slot(SLOT_CORNER);
+            hud(&mut p, &v);
+            assert_eq!(p.error(), None);
+            assert!(
+                packet
+                    .quads()
+                    .iter()
+                    .any(|q| q.kind() == Kind::Glass && q.radii == [pack_radius(22.0); 4])
+            );
+            for color in [
+                vd::STATUS_SUCCESS,
+                vd::ACCENT_CYAN,
+                vd::STATUS_EXPERIMENTAL,
+                vd::STATUS_INFO,
+            ] {
+                assert!(packet.quads().iter().any(|q| q.color[0] == color.pack()));
+            }
+        }
+        v.hud_morph = 1.0;
+        packet.reset(OutputSpec::new(1920, 1080, 1), 2);
+        let mut p = Painter::new(&mut packet, &mut text);
+        let card = hud_footprint(&mut p, &v).unwrap();
+        assert_eq!((card.w, card.h), (420.0, 340.0));
+        assert!(p.measure(classic_fps(&v).as_str(), ty::TITLE_L, true) < card.w - 150.0);
+        p.begin_slot(SLOT_CORNER);
+        hud(&mut p, &v);
+        assert_eq!(p.error(), None);
+        assert!(packet.quads().iter().any(|q| q.kind() == Kind::Glass));
+        for color in [vd::ACCENT_CYAN, vd::ACCENT_CORAL] {
+            assert!(
+                packet
+                    .quads()
+                    .iter()
+                    .any(|q| q.kind() == Kind::SparklineSeg && q.color[0] == color.pack())
+            );
+        }
+        assert!(spark_range(35.0) > 35.0);
+
+        v.status.fg = FgHealth::Off;
+        v.stats = mini_stats(60.0, 16.7);
+        assert_eq!(classic_rate_line(&v).as_str(), "60 FPS · 16.7 ms");
+        assert_eq!(classic_fps(&v).as_str(), "60");
     }
 
     fn mini_status(vram_used_gb: f32, vram_total_gb: f32, ram_used_gb: f32) -> PerfStatus {
@@ -2527,11 +3305,82 @@ mod tests {
             let r = hud_footprint(&mut p, &v).expect("a shown pill has a footprint");
             assert_eq!(r.w, line + 20.0, "{width}x{height}: the pill is narrower than its line and padding");
             assert_eq!(r.h, HUD_COMPACT_H, "{width}x{height}: the line wrapped");
-            assert_eq!((r.x, r.y), (HUD_MARGIN, HUD_MARGIN), "{width}x{height}");
+            assert!((r.right() - (p.full_w() - HUD_MARGIN)).abs() < 0.01 && r.y == HUD_MARGIN, "{width}x{height}: {r:?}");
             assert!(r.right() <= p.full_w() - HUD_MARGIN, "{width}x{height}: {} of {}", r.right(), p.full_w());
             overlay(&mut p, &v);
             assert!(p.error().is_none(), "{width}x{height}");
         }
+    }
+
+    #[test]
+    fn top_center_hud_and_shader_toast_toggle_behave_as_configured() {
+        use crate::host::DisplayInfo;
+        use crate::prewarm::{PrewarmLook, PrewarmView};
+        use crate::settings::value;
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use crate::telemetry::HudCorner;
+        use larp_ui::primitives::{FramePacket, OutputSpec};
+        use larp_ui::text::TextSystem;
+
+        let display = DisplayInfo { width: 1920, height: 1080, ..display_4k() };
+        let boot_cfg = Settings::defaults()
+            .with(SettingId::PerfHud, value::HUD_COMPACT)
+            .with(SettingId::ShaderToast, value::OFF);
+        let mut v = OverlayShell::new(boot_cfg, display, 0.0).view();
+        v.hud_vis = 1.0;
+        v.hud_morph = 0.0;
+        v.stats = mini_stats(90.0, 11.1);
+        v.status = PerfStatus { hud_corner: HudCorner::TopCenter, ..PerfStatus::default() };
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+        let r = hud_footprint(&mut p, &v).expect("top-center hud has a footprint");
+        let center = r.x + r.w * 0.5;
+        assert!((center - p.full_w() * 0.5).abs() < 0.5, "expected centered x, got {r:?}");
+        assert_eq!(r.y, HUD_MARGIN);
+
+        // With ShaderToast = OFF, gameplay Banner is suppressed (SLOT_TOP stays clear), while Boot screen still renders.
+        v.hud_vis = 0.0;
+        v.hint = 0.0;
+        v.notice = 0.0;
+        v.sheet = 0.0;
+        v.prewarm = Some(PrewarmView {
+            t: 0.5,
+            level: 1.0,
+            look: PrewarmLook::Banner,
+            made: 10,
+            of: 100,
+            fill: 0.1,
+            title: Line::format(format_args!("COMPILING PIPELINES")),
+            reduce_motion: false,
+        });
+        packet.reset(OutputSpec::new(1920, 1080, 1), 2);
+        {
+            let mut p = Painter::new(&mut packet, &mut text);
+            overlay(&mut p, &v);
+        }
+        packet.finish();
+        assert_eq!(packet.slot_mask() & SLOT_TOP, 0, "shader toast OFF must suppress PrewarmLook::Banner");
+
+        v.prewarm = Some(PrewarmView {
+            t: 0.5,
+            level: 1.0,
+            look: PrewarmLook::Boot,
+            made: 10,
+            of: 100,
+            fill: 0.1,
+            title: Line::format(format_args!("COMPILING PIPELINES")),
+            reduce_motion: false,
+        });
+        packet.reset(OutputSpec::new(1920, 1080, 1), 3);
+        {
+            let mut p = Painter::new(&mut packet, &mut text);
+            overlay(&mut p, &v);
+        }
+        packet.finish();
+        assert_ne!(packet.slot_mask() & SLOT_MIDDLE, 0, "shader toast OFF must never suppress boot hold screen");
     }
 
     #[test]

@@ -1,10 +1,12 @@
 use crate::*;
 pub const V06: &str = "v0.6";
 pub const V07: &str = "v0.7";
+pub const V08: &str = "v0.8";
 pub const V06_V3: &str = "516ab4598a7ffec2cd3be7a88606a6dc07d7fd79845cc230afef5a9852207405";
 pub const V06_ZEN: &str = "5d0e3b2dc0fe6e9b36a988041c08bc15e5d77393da1495e5be8fdcb29d0a4764";
 
-pub const REQUIREMENT: &str = "This launcher requires a v0.7.x (or compatible v0.6.x) runtime install.";
+pub const REQUIREMENT: &str =
+    "This launcher requires a v0.8.x (or compatible v0.7.x or v0.6.x) runtime install.";
 
 /// Parse an engine version tag (`"v0.7.0"`, `"0.7.1-rc1"`, `"v0.7"`, `"v0.6.3"`, etc.) into semver.
 pub fn parse_engine_version(tag: &str) -> Option<semver::Version> {
@@ -32,18 +34,32 @@ pub fn parse_engine_version(tag: &str) -> Option<semver::Version> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineCompat {
-    /// Native v0.7.x runtime (`>=0.7.0, <0.8.0`, including prereleases).
+    V08(semver::Version),
     V07(semver::Version),
-    /// Graceful v0.6.x runtime compatibility / migration path (`>=0.6.0, <0.7.0`).
     V06Legacy(semver::Version),
-    /// Unsupported runtime version (`<0.6.0` or `>=0.8.0` or invalid).
     Unsupported(String),
+}
+
+impl EngineCompat {
+    pub fn native_series(&self) -> Option<(u64, u64)> {
+        match self {
+            EngineCompat::V08(v) | EngineCompat::V07(v) => Some((v.major, v.minor)),
+            EngineCompat::V06Legacy(_) | EngineCompat::Unsupported(_) => None,
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.native_series().is_some()
+    }
 }
 
 pub fn check_engine_version(tag: &str) -> EngineCompat {
     match parse_engine_version(tag) {
+        Some(v) if v.major == 0 && v.minor == 8 => EngineCompat::V08(v),
         Some(v) if v.major == 0 && v.minor == 7 => EngineCompat::V07(v),
-        // m3ll0w's Better Larp from 1.0 on: the same engine line, under its own number (owner, 2026-12-20).
+        // m3ll0w's Better Larp from 1.0 on, under its own number (owner, 2026-12-20): 1.0 to 1.3 run the 0.7 engine,
+        // 1.4 on the 0.8 engine.
+        Some(v) if v.major == 1 && v.minor >= 4 => EngineCompat::V08(v),
         Some(v) if v.major == 1 => EngineCompat::V07(v),
         Some(v) if v.major == 0 && v.minor == 6 => EngineCompat::V06Legacy(v),
         _ => EngineCompat::Unsupported(tag.trim().to_string()),
@@ -52,6 +68,7 @@ pub fn check_engine_version(tag: &str) -> EngineCompat {
 
 pub fn canonical(tag: &str) -> &str {
     match check_engine_version(tag) {
+        EngineCompat::V08(_) => V08,
         EngineCompat::V07(_) => V07,
         EngineCompat::V06Legacy(_) => V06,
         EngineCompat::Unsupported(_) => tag,
@@ -63,7 +80,7 @@ pub fn canonical(tag: &str) -> &str {
 /// for legacy v0.6.x pin checks, `identify_pinned` preserves strict hash matching.
 pub fn identify(version: &str, leaf: &str, sha: &str) -> Option<&'static str> {
     match check_engine_version(version) {
-        EngineCompat::V07(_) => match leaf {
+        EngineCompat::V08(_) | EngineCompat::V07(_) => match leaf {
             "larp.exe" => Some("x86-64-v3"),
             "larp-znver5.exe" => Some("znver5"),
             "larp-alderlake.exe" => Some("alderlake"),
@@ -174,7 +191,10 @@ pub fn load() -> Result<Legacy> {
 pub fn load_for(release: &str) -> Result<Legacy> {
     let compat = check_engine_version(release);
     ensure!(
-        matches!(compat, EngineCompat::V07(_) | EngineCompat::V06Legacy(_)),
+        matches!(
+            compat,
+            EngineCompat::V08(_) | EngineCompat::V07(_) | EngineCompat::V06Legacy(_)
+        ),
         REQUIREMENT
     );
     macro_rules! embedded {
@@ -249,7 +269,10 @@ mod tests {
 
     #[test]
     fn semver_engine_compat_unlocks_v07_and_keeps_v06_while_rejecting_v05() {
-        assert!(matches!(check_engine_version("v0.7.0"), EngineCompat::V07(_)));
+        assert!(matches!(
+            check_engine_version("v0.7.0"),
+            EngineCompat::V07(_)
+        ));
         assert!(matches!(
             check_engine_version("v0.7.4-hotfix.1"),
             EngineCompat::V07(_)
@@ -267,16 +290,91 @@ mod tests {
             EngineCompat::Unsupported(_)
         ));
         assert!(matches!(
-            check_engine_version("v0.8.0"),
+            check_engine_version("v0.9.0"),
             EngineCompat::Unsupported(_)
         ));
         assert!(load_for("v0.7.0").is_ok());
         assert!(load_for("v0.7.2-rc1").is_ok());
         assert!(load_for("v0.6.0").is_ok());
         assert!(load_for("v0.5.3").is_err());
-        assert_eq!(identify("v0.7.0", "larp-alderlake.exe", "anyhash"), Some("alderlake"));
-        assert_eq!(identify("v0.7.0", "larp-znver5.exe", "anyhash"), Some("znver5"));
+        assert_eq!(
+            identify("v0.7.0", "larp-alderlake.exe", "anyhash"),
+            Some("alderlake")
+        );
+        assert_eq!(
+            identify("v0.7.0", "larp-znver5.exe", "anyhash"),
+            Some("znver5")
+        );
         assert_eq!(identify("v0.7.0", "larp.exe", "anyhash"), Some("x86-64-v3"));
+    }
+
+    #[test]
+    fn v08_runtimes_are_native_while_v07_and_v06_stay_supported() {
+        for tag in ["v0.8.0", "0.8.1", "v0.8.1-hotfix.1", "v0.8.0-rc1", "v0.8"] {
+            let compat = check_engine_version(tag);
+            assert!(matches!(compat, EngineCompat::V08(_)), "{tag}");
+            assert!(compat.is_native(), "{tag}");
+            assert_eq!(compat.native_series(), Some((0, 8)), "{tag}");
+            assert_eq!(canonical(tag), V08, "{tag}");
+            assert!(load_for(tag).is_ok(), "{tag}");
+            assert_eq!(
+                identify(tag, "larp.exe", "anyhash"),
+                Some("x86-64-v3"),
+                "{tag}"
+            );
+            assert_eq!(
+                identify(tag, "larp-znver5.exe", "anyhash"),
+                Some("znver5"),
+                "{tag}"
+            );
+            assert_eq!(
+                identify(tag, "larp-alderlake.exe", "anyhash"),
+                Some("alderlake"),
+                "{tag}"
+            );
+            assert_eq!(identify(tag, "title.exe", "anyhash"), None, "{tag}");
+        }
+        for tag in ["v0.7.0", "v0.7.1", "0.7.2-rc1"] {
+            let compat = check_engine_version(tag);
+            assert!(matches!(compat, EngineCompat::V07(_)), "{tag}");
+            assert_eq!(compat.native_series(), Some((0, 7)), "{tag}");
+            assert_eq!(canonical(tag), V07, "{tag}");
+            assert!(load_for(tag).is_ok(), "{tag}");
+            assert_eq!(
+                identify(tag, "larp.exe", "anyhash"),
+                Some("x86-64-v3"),
+                "{tag}"
+            );
+        }
+        for tag in ["v0.6.0", "v0.6.3"] {
+            let compat = check_engine_version(tag);
+            assert!(matches!(compat, EngineCompat::V06Legacy(_)), "{tag}");
+            assert!(!compat.is_native(), "{tag}");
+            assert_eq!(canonical(tag), V06, "{tag}");
+            assert_eq!(load_for(tag).unwrap().index.release, V06, "{tag}");
+            assert_eq!(
+                identify(tag, "larp.exe", V06_V3),
+                Some("x86-64-v3"),
+                "{tag}"
+            );
+            assert_eq!(identify(tag, "larp.exe", "anyhash"), None, "{tag}");
+        }
+        for (tag, v08) in [("1.3.0", false), ("v1.4.0", true), ("1.12.2", true)] {
+            let compat = check_engine_version(tag);
+            assert!(compat.is_native(), "{tag}");
+            assert_eq!(matches!(compat, EngineCompat::V08(_)), v08, "{tag}");
+        }
+        for tag in ["v0.5.0", "v0.9.0", "2.0.0", "v2.8.0", "v0.80.0", "garbage"] {
+            let compat = check_engine_version(tag);
+            assert!(matches!(compat, EngineCompat::Unsupported(_)), "{tag}");
+            assert!(!compat.is_native(), "{tag}");
+            assert_eq!(canonical(tag), tag, "{tag}");
+            let err = load_for(tag).err().map(|e| e.to_string());
+            assert_eq!(err.as_deref(), Some(REQUIREMENT), "{tag}");
+            assert_eq!(identify(tag, "larp.exe", "anyhash"), None, "{tag}");
+        }
+        assert!(REQUIREMENT.contains("v0.8.x"));
+        assert!(!REQUIREMENT.contains("requires a v0.7.x (or compatible v0.6.x)"));
     }
 
     #[test]

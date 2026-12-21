@@ -28,10 +28,7 @@ pub fn parse_hid_vid_pid(device_path: &str) -> Option<(u16, u16)> {
         for prefix in prefixes {
             if let Some(pos) = upper.find(prefix) {
                 let tail = &upper[pos + prefix.len()..];
-                let hex: String = tail
-                    .chars()
-                    .take_while(|c| c.is_ascii_hexdigit())
-                    .collect();
+                let hex: String = tail.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
                 if hex.len() >= 4 {
                     let last4 = &hex[hex.len() - 4..];
                     if let Ok(v) = u16::from_str_radix(last4, 16) {
@@ -152,8 +149,7 @@ pub struct VersionManifest {
 }
 
 pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
-    let raw =
-        read(&root.join("bin/version.json"), 8192).context("Cannot read bin/version.json")?;
+    let raw = read(&root.join("bin/version.json"), 8192).context("Cannot read bin/version.json")?;
     let v: serde_json::Value = parse(&raw)?;
     let version = v["version"]
         .as_str()
@@ -161,18 +157,30 @@ pub fn read_version_manifest(root: &Path) -> Result<VersionManifest> {
         .to_string();
     Ok(VersionManifest {
         version,
-        min_launcher: v.get("min_launcher").and_then(|x| x.as_str()).map(Into::into),
+        min_launcher: v
+            .get("min_launcher")
+            .and_then(|x| x.as_str())
+            .map(Into::into),
         config_schema: v
             .get("config_schema")
             .and_then(|x| x.as_u64())
             .and_then(|n| u32::try_from(n).ok()),
-        release_api: v.get("release_api").and_then(|x| x.as_str()).map(Into::into),
+        release_api: v
+            .get("release_api")
+            .and_then(|x| x.as_str())
+            .map(Into::into),
         fallback_release_api: v
             .get("fallback_release_api")
             .and_then(|x| x.as_str())
             .map(Into::into),
-        cache_epoch: v.get("cache_epoch").and_then(|x| x.as_str()).map(Into::into),
-        shader_hash: v.get("shader_hash").and_then(|x| x.as_str()).map(Into::into),
+        cache_epoch: v
+            .get("cache_epoch")
+            .and_then(|x| x.as_str())
+            .map(Into::into),
+        shader_hash: v
+            .get("shader_hash")
+            .and_then(|x| x.as_str())
+            .map(Into::into),
     })
 }
 
@@ -191,6 +199,47 @@ fn is_target_exe(p: &Path) -> bool {
         && p.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| !is_runtime_exe(n))
+}
+
+pub const GAME_FILES: [&str; 5] = [
+    "Bink2Scarlett.dll",
+    "libHttpClient.GDK.dll",
+    "XboxBvhBuilder.dll",
+    "amd_fidelityfx_loader_xbox.dll",
+    "MicrosoftGame.Config",
+];
+pub const TTPF: &str = "data/ttdb/graphics/ttdb_graphics.ttpf";
+pub const TTPF_BYTES: u64 = 34_411_776;
+pub const APPDATA_RPF: &str = "appdata0.rpf";
+
+/// What a game folder holds of the files the title cannot start without, and of its build markers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameFiles {
+    pub missing: Vec<&'static str>,
+    pub ttpf_bytes: Option<u64>,
+    pub appdata: bool,
+}
+
+/// Inspects `dir`, matching the required file names without regard to case.
+pub fn game_files(dir: &Path) -> GameFiles {
+    let present: std::collections::HashSet<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_ascii_lowercase))
+        .collect();
+    GameFiles {
+        missing: GAME_FILES
+            .into_iter()
+            .filter(|name| !present.contains(&name.to_ascii_lowercase()))
+            .collect(),
+        ttpf_bytes: fs::metadata(dir.join(TTPF))
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len()),
+        appdata: dir.join(APPDATA_RPF).is_file(),
+    }
 }
 
 fn manifest_text(dir: &Path) -> Option<String> {
@@ -469,7 +518,10 @@ pub fn title_id(root: &Path, game_dir: Option<&Path>) -> String {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            (valid_title_id(&name) && entry.file_type().ok()?.is_dir()).then_some(name)
+            (valid_title_id(&name)
+                && !name.eq_ignore_ascii_case(UNSET_TITLE_ID)
+                && entry.file_type().ok()?.is_dir())
+            .then_some(name)
         })
         .min()
         .map(|id| id.to_ascii_uppercase())
@@ -516,7 +568,7 @@ pub struct MonitorInfo {
     pub height: u32,
     pub refresh: u32,
     pub primary: bool,
-    pub hdr_capable: bool,
+    pub hdr_capable: Option<bool>,
 }
 
 impl MonitorInfo {
@@ -525,7 +577,11 @@ impl MonitorInfo {
     }
 
     pub fn display_label(&self) -> String {
-        let hdr = if self.hdr_capable { " HDR" } else { "" };
+        let hdr = if self.hdr_capable == Some(true) {
+            " HDR"
+        } else {
+            ""
+        };
         format!(
             "{}: {} ({}x{} @ {}Hz{})",
             self.index, self.name, self.width, self.height, self.refresh, hdr
@@ -553,6 +609,10 @@ pub struct Hardware {
     pub pagefile_mib: Option<u64>,
     #[serde(default)]
     pub hags_enabled: Option<bool>,
+    #[serde(default)]
+    pub is_windows_11_or_newer: bool,
+    #[serde(default)]
+    pub vrr_supported: Option<bool>,
     #[serde(default)]
     pub developer_mode: Option<bool>,
     #[serde(default)]
@@ -601,9 +661,8 @@ impl Hardware {
             .or(self.refresh)
     }
 
-    pub fn selected_hdr_capable(&self, selector: &str) -> bool {
-        self.selected_monitor(selector)
-            .is_some_and(|m| m.hdr_capable)
+    pub fn selected_hdr_capable(&self, selector: &str) -> Option<bool> {
+        self.selected_monitor(selector).and_then(|m| m.hdr_capable)
     }
 
     pub fn vendor_name(&self) -> &'static str {
@@ -777,9 +836,7 @@ fn query_nvidia_driver_version() -> Option<String> {
             )
             .is_ok()
         };
-        ok.then(|| {
-            String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)])
-        })
+        ok.then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
     };
     for idx in 0..16 {
         let sub = format!("{CLASS_KEY}\\{idx:04}");
@@ -813,15 +870,38 @@ fn query_hags_enabled() -> Option<bool> {
         )
         .is_ok()
     };
-    ok.then_some(val == 2)
+    match val {
+        2 if ok => Some(true),
+        0 | 1 if ok => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_11_or_newer() -> bool {
+    use windows::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::System::SystemInformation::OSVERSIONINFOW,
+    };
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    unsafe { RtlGetVersion(&mut info).is_ok() && info.dwBuildNumber >= 22000 }
 }
 
 #[cfg(windows)]
 fn query_developer_mode() -> Option<bool> {
-    use windows::{Win32::System::Registry::*, core::w};
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+            System::Registry::*,
+        },
+        core::w,
+    };
     let mut val = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
-    let ok = unsafe {
+    let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"),
@@ -831,12 +911,14 @@ fn query_developer_mode() -> Option<bool> {
             Some((&mut val as *mut u32).cast()),
             Some(&mut size),
         )
-        .is_ok()
     };
-    ok.then_some(val == 1)
+    match status {
+        ERROR_SUCCESS => Some(val == 1),
+        ERROR_FILE_NOT_FOUND => Some(false),
+        _ => None,
+    }
 }
 
-// From LARP More Better v0.8.0 (GPL-3.0-or-later): read-only Windows checks. Nothing here changes a setting.
 #[cfg(any(windows, test))]
 fn hvci_from_code_integrity_options(options: u32) -> bool {
     const CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED: u32 = 0x0000_0400;
@@ -846,10 +928,19 @@ fn hvci_from_code_integrity_options(options: u32) -> bool {
 #[cfg(windows)]
 fn read_hklm_dword(subkey: windows::core::PCWSTR, name: windows::core::PCWSTR) -> Option<u32> {
     use windows::Win32::System::Registry::*;
+
     let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, subkey, name, RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size))
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey,
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
     };
     status.is_ok().then_some(value)
 }
@@ -857,51 +948,78 @@ fn read_hklm_dword(subkey: windows::core::PCWSTR, name: windows::core::PCWSTR) -
 #[cfg(windows)]
 fn query_hvci_enabled() -> Option<bool> {
     use windows::{
-        Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemCodeIntegrityInformation},
+        Wdk::System::SystemInformation::{
+            NtQuerySystemInformation, SystemCodeIntegrityInformation,
+        },
         core::w,
     };
+
     #[repr(C)]
     struct SystemCodeIntegrityInfo {
         length: u32,
         code_integrity_options: u32,
     }
-    let mut info = SystemCodeIntegrityInfo { length: std::mem::size_of::<SystemCodeIntegrityInfo>() as u32, code_integrity_options: 0 };
+
+    let mut info = SystemCodeIntegrityInfo {
+        length: std::mem::size_of::<SystemCodeIntegrityInfo>() as u32,
+        code_integrity_options: 0,
+    };
     let status = unsafe {
-        NtQuerySystemInformation(SystemCodeIntegrityInformation, (&mut info as *mut SystemCodeIntegrityInfo).cast(), info.length, std::ptr::null_mut())
+        NtQuerySystemInformation(
+            SystemCodeIntegrityInformation,
+            (&mut info as *mut SystemCodeIntegrityInfo).cast(),
+            info.length,
+            std::ptr::null_mut(),
+        )
     };
     if status.0 >= 0 {
-        return Some(hvci_from_code_integrity_options(info.code_integrity_options));
+        return Some(hvci_from_code_integrity_options(
+            info.code_integrity_options,
+        ));
     }
-    read_hklm_dword(w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"), w!("Enabled")).map(|v| v == 1)
+    read_hklm_dword(
+        w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"),
+        w!("Enabled"),
+    )
+    .map(|value| value == 1)
 }
 
-/// VBS runs only on top of a hypervisor. The registry says what is configured, so a PC with VBS
-/// configured but not running (virtualization off in the BIOS, for one) would read as "on" from the
-/// registry alone: upstream 0.8.0 did that. CPUID leaf 1, ECX bit 31 says whether a hypervisor runs.
-#[cfg(any(windows, test))]
-fn vbs_running(hypervisor: bool, hvci_running: Option<bool>, configured: Option<bool>) -> Option<bool> {
-    if hvci_running == Some(true) {
-        return Some(true);
-    }
-    if !hypervisor {
-        return Some(false);
-    }
-    configured
-}
-
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn hypervisor_present() -> bool {
-    // SAFETY: CPUID leaf 1 exists on every x86-64 CPU.
-    let r = unsafe { std::arch::x86_64::__cpuid(1) };
-    (r.ecx >> 31) & 1 == 1
+    const CPUID_1_ECX_HYPERVISOR_PRESENT: u32 = 1 << 31;
+    core::arch::x86_64::__cpuid(1).ecx & CPUID_1_ECX_HYPERVISOR_PRESENT != 0
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+fn hypervisor_present() -> bool {
+    true
+}
+
+#[cfg(any(windows, test))]
+fn resolve_vbs_state(
+    hvci: Option<bool>,
+    reg_vbs: Option<bool>,
+    hypervisor_present: bool,
+) -> Option<bool> {
+    if hvci == Some(true) {
+        Some(true)
+    } else if !hypervisor_present {
+        Some(false)
+    } else {
+        reg_vbs
+    }
 }
 
 #[cfg(windows)]
 fn query_vbs_enabled(hvci_enabled: Option<bool>) -> Option<bool> {
     use windows::core::w;
-    let configured =
-        read_hklm_dword(w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard"), w!("EnableVirtualizationBasedSecurity")).map(|v| v == 1);
-    vbs_running(hypervisor_present(), hvci_enabled, configured)
+
+    let reg_vbs = read_hklm_dword(
+        w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard"),
+        w!("EnableVirtualizationBasedSecurity"),
+    )
+    .map(|value| value == 1);
+    resolve_vbs_state(hvci_enabled, reg_vbs, hypervisor_present())
 }
 
 #[cfg(any(windows, test))]
@@ -913,9 +1031,13 @@ fn is_power_saver_guid(guid: u128) -> bool {
 #[cfg(windows)]
 fn query_power_saver_active() -> Option<bool> {
     use windows::{
-        Win32::{Foundation::{HLOCAL, LocalFree}, System::Power::PowerGetActiveScheme},
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            System::Power::PowerGetActiveScheme,
+        },
         core::GUID,
     };
+
     struct ActiveScheme(*mut GUID);
     impl Drop for ActiveScheme {
         fn drop(&mut self) {
@@ -926,64 +1048,23 @@ fn query_power_saver_active() -> Option<bool> {
             }
         }
     }
+
     let mut scheme = ActiveScheme(std::ptr::null_mut());
     let status = unsafe { PowerGetActiveScheme(None, &mut scheme.0) };
     if !status.is_ok() {
         return None;
     }
+    // On success, a non-null pointer refers to a GUID that the guard will free.
     unsafe { scheme.0.as_ref() }.map(|guid| is_power_saver_guid(guid.to_u128()))
 }
 
-#[cfg(test)]
-mod windows_check_tests {
-    #[test]
-    fn memory_integrity_reads_only_its_own_bit() {
-        assert!(super::hvci_from_code_integrity_options(0x0000_0400));
-        assert!(super::hvci_from_code_integrity_options(0x0000_0401));
-        assert!(!super::hvci_from_code_integrity_options(0x0000_0001));
-        assert!(!super::hvci_from_code_integrity_options(0));
-    }
-
-    #[test]
-    fn vbs_that_is_configured_but_not_running_is_not_reported_as_on() {
-        // This PC on 2026-12-20: registry says on, no hypervisor runs, Windows reports "not running".
-        assert_eq!(super::vbs_running(false, Some(false), Some(true)), Some(false));
-        assert_eq!(super::vbs_running(true, Some(false), Some(true)), Some(true));
-        assert_eq!(super::vbs_running(true, Some(true), None), Some(true));
-        assert_eq!(super::vbs_running(true, None, None), None);
-        assert_eq!(super::vbs_running(true, Some(false), Some(false)), Some(false));
-    }
-
-    /// Prints what this PC reports; run with `--ignored --nocapture` to check against Windows Security.
-    #[cfg(windows)]
-    #[test]
-    #[ignore]
-    fn print_this_pcs_windows_checks() {
-        let hvci = super::query_hvci_enabled();
-        println!(
-            "live: hypervisor={} hvci={:?} vbs={:?} power_saver={:?}",
-            super::hypervisor_present(),
-            hvci,
-            super::query_vbs_enabled(hvci),
-            super::query_power_saver_active()
-        );
-    }
-
-    #[test]
-    fn only_the_power_saver_plan_counts_as_power_saver() {
-        assert!(super::is_power_saver_guid(0xa1841308_3541_4fab_bc81_f71556f20b4a));
-        // Balanced and High performance.
-        assert!(!super::is_power_saver_guid(0x381b4222_f694_41f0_9685_ff5bb260df2e));
-        assert!(!super::is_power_saver_guid(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c));
-    }
-}
 
 #[cfg(windows)]
 pub fn hardware() -> Hardware {
     use windows::{
         Win32::{
             Foundation::{LPARAM, RECT},
-            Graphics::{Dxgi::*, Dxgi::Common::*, Gdi::*},
+            Graphics::{Dxgi::Common::*, Dxgi::*, Gdi::*},
         },
         core::{BOOL, Interface, PCWSTR},
     };
@@ -995,6 +1076,7 @@ pub fn hardware() -> Hardware {
         ram_mib: memory_mib(),
         pagefile_mib: pagefile_mib(),
         hags_enabled: query_hags_enabled(),
+        is_windows_11_or_newer: is_windows_11_or_newer(),
         developer_mode: query_developer_mode(),
         hvci_enabled,
         vbs_enabled: query_vbs_enabled(hvci_enabled),
@@ -1007,6 +1089,17 @@ pub fn hardware() -> Hardware {
     let mut hdr_by_device: Map<bool> = Map::new();
     unsafe {
         if let Ok(f) = CreateDXGIFactory1::<IDXGIFactory6>() {
+            // Platform support for variable-refresh presentation. DXGI does not
+            // expose a per-monitor VRR range through the output descriptor.
+            let mut tearing = BOOL(0);
+            hw.vrr_supported = f
+                .CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&mut tearing as *mut BOOL).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                )
+                .ok()
+                .map(|()| tearing.as_bool());
             if let Ok(a) = f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
                 0,
                 DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
@@ -1016,8 +1109,7 @@ pub fn hardware() -> Hardware {
                 let gpu_name = name(&d.Description);
                 hw.vendor = Some(d.VendorId);
                 hw.dedicated_mib = Some(d.DedicatedVideoMemory >> 20);
-                hw.gpu_arch =
-                    detect_gpu_arch(Some(d.VendorId), Some(&gpu_name)).map(Into::into);
+                hw.gpu_arch = detect_gpu_arch(Some(d.VendorId), Some(&gpu_name)).map(Into::into);
                 hw.gpu = Some(gpu_name);
             }
             for i in 0..16 {
@@ -1032,10 +1124,10 @@ pub fn hardware() -> Hardware {
                             .cast::<IDXGIOutput6>()
                             .ok()
                             .and_then(|o6| o6.GetDesc1().ok())
-                            .is_some_and(|d1| {
-                                d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-                            });
-                        hdr_by_device.insert(dev, hdr);
+                            .map(|d1| d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                        if let Some(hdr) = hdr {
+                            hdr_by_device.insert(dev, hdr);
+                        }
                     }
                 }
             }
@@ -1125,10 +1217,7 @@ pub fn hardware() -> Hardware {
     for (idx, (device, friendly, primary, width, height, refresh)) in
         raw_monitors.into_iter().enumerate()
     {
-        let hdr_capable = hdr_by_device
-            .get(&device.to_ascii_uppercase())
-            .copied()
-            .unwrap_or(false);
+        let hdr_capable = hdr_by_device.get(&device.to_ascii_uppercase()).copied();
         let mon = MonitorInfo {
             index: (idx + 1) as u32,
             device: device.clone(),
@@ -1265,6 +1354,7 @@ pub struct Release {
     pub is_v07: bool,
     pub cpu_variant: String,
     pub version_info: Option<VersionManifest>,
+    pub custom_binary_bypass: bool,
 }
 pub enum Inventory {
     Verified(Box<Release>),
@@ -1342,12 +1432,10 @@ pub fn probe_cpu_variant_from_binary(root: &Path) -> Option<String> {
 }
 
 pub fn parse_cpu_variant_output(output: &str) -> Option<String> {
-    let token = output
-        .lines()
-        .find_map(|l| {
-            let t = l.trim().to_ascii_lowercase();
-            (!t.is_empty()).then_some(t)
-        })?;
+    let token = output.lines().find_map(|l| {
+        let t = l.trim().to_ascii_lowercase();
+        (!t.is_empty()).then_some(t)
+    })?;
     match token.as_str() {
         "znver5" | "alderlake" | "x86-64-v3" => Some(token),
         _ => None,
@@ -1427,7 +1515,8 @@ pub fn select_cpu_binary(root: &Path, force_v3: bool) -> (PathBuf, &'static str,
     let probed = if force_v3 || ovr.is_some() || (!has_znver5 && !has_alderlake) {
         None
     } else {
-        probe_cpu_variant_from_binary(root).or_else(|| (has_znver5 && zen()).then(|| "znver5".into()))
+        probe_cpu_variant_from_binary(root)
+            .or_else(|| (has_znver5 && zen()).then(|| "znver5".into()))
     };
     let (leaf, variant) = resolve_cpu_variant_choice(
         ovr.as_deref(),
@@ -1478,26 +1567,83 @@ pub(crate) fn verify_for_launch(root: &Path) -> Result<Release> {
     verify_for_launch_with_options(root, false)
 }
 
+fn parse_env_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes"
+    )
+}
+
+/// Returns `true` ONLY when the user explicitly opted into custom/patched `larp.exe` bypass
+/// via `LARP_ALLOW_CUSTOM_EXE=1` or `[launcher] allow_custom_binary = true` in `lmb.toml`.
+pub fn allow_custom_binary(root: &Path) -> bool {
+    if std::env::var("LARP_ALLOW_CUSTOM_EXE")
+        .ok()
+        .is_some_and(|v| parse_env_truthy(&v))
+    {
+        return true;
+    }
+    if let Ok(cfg) = store::load_lmb(root) {
+        if cfg.launcher.allow_custom_binary {
+            return true;
+        }
+        if cfg
+            .overrides
+            .get("LARP_ALLOW_CUSTOM_EXE")
+            .is_some_and(|v| parse_env_truthy(v))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Result<Release> {
     let base = resolved_root(root)?;
     let root = base.as_path();
     inside(root, Path::new("bin"))?;
+    let allow_custom = allow_custom_binary(root);
+    let mut custom_binary_bypass = false;
     let manifest = root.join("launcher-manifest.json");
     if manifest.try_exists()? {
-        let key =
-            option_env!("LARP_RELEASE_KEY_HEX").context("no production release key configured")?;
-        ensure!(larp_settings::hash(key));
-        let mut pin = [0u8; 32];
-        for (i, k) in pin.iter_mut().enumerate() {
-            *k = u8::from_str_radix(&key[2 * i..2 * i + 2], 16)?
+        let signed = option_env!("LARP_RELEASE_KEY_HEX").and_then(|key| {
+            if !larp_settings::hash(key) {
+                return None;
+            }
+            let mut pin = [0u8; 32];
+            for (i, k) in pin.iter_mut().enumerate() {
+                *k = u8::from_str_radix(&key[2 * i..2 * i + 2], 16).ok()?;
+            }
+            Some(verify_signed(root, &pin))
+        });
+        match signed {
+            Some(Ok(rel)) => return Ok(rel),
+            Some(Err(_)) | None if allow_custom => {
+                custom_binary_bypass = true;
+            }
+            Some(Err(e)) => return Err(e),
+            None => bail!("no production release key configured"),
         }
-        return verify_signed(root, &pin);
     }
-    let version_info = read_version_manifest(root)?;
+    let version_info = match read_version_manifest(root) {
+        Ok(v) => v,
+        Err(_) if allow_custom => {
+            custom_binary_bypass = true;
+            VersionManifest {
+                version: "v0.8.0-custom".into(),
+                ..Default::default()
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let compat = legacy::check_engine_version(&version_info.version);
     let is_v07 = match compat {
-        EngineCompat::V07(_) => true,
+        EngineCompat::V08(_) | EngineCompat::V07(_) => true,
         EngineCompat::V06Legacy(_) => false,
+        EngineCompat::Unsupported(_) if allow_custom => {
+            custom_binary_bypass = true;
+            true
+        }
         EngineCompat::Unsupported(_) => bail!("{}", legacy::REQUIREMENT),
     };
     let l = legacy::load_for(&version_info.version)?;
@@ -1538,6 +1684,7 @@ pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Res
         is_v07,
         cpu_variant: variant.into(),
         version_info: Some(version_info),
+        custom_binary_bypass,
     })
 }
 
@@ -1549,7 +1696,7 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         &["run-v1"],
     )?;
     let is_v07 = match legacy::check_engine_version(&m.release) {
-        EngineCompat::V07(_) => true,
+        EngineCompat::V08(_) | EngineCompat::V07(_) => true,
         EngineCompat::V06Legacy(_) => false,
         EngineCompat::Unsupported(_) => bail!("{}", legacy::REQUIREMENT),
     };
@@ -1609,6 +1756,7 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         is_v07,
         cpu_variant: variant.into(),
         version_info: None,
+        custom_binary_bypass: false,
     })
 }
 
@@ -1667,6 +1815,56 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn hvci_code_integrity_options_require_the_kernel_enforcement_bit() {
+        assert!(hvci_from_code_integrity_options(0x0400));
+        assert!(hvci_from_code_integrity_options(0x0c01));
+        assert!(!hvci_from_code_integrity_options(0));
+        assert!(!hvci_from_code_integrity_options(0x0801));
+    }
+
+    #[test]
+    fn vbs_registry_policy_is_ignored_while_no_hypervisor_is_running() {
+        assert_eq!(
+            resolve_vbs_state(Some(false), Some(true), false),
+            Some(false)
+        );
+        assert_eq!(resolve_vbs_state(None, Some(true), false), Some(false));
+        assert_eq!(resolve_vbs_state(None, None, false), Some(false));
+    }
+
+    #[test]
+    fn vbs_follows_the_registry_policy_under_a_running_hypervisor() {
+        assert_eq!(resolve_vbs_state(Some(false), Some(true), true), Some(true));
+        assert_eq!(resolve_vbs_state(None, Some(true), true), Some(true));
+        assert_eq!(
+            resolve_vbs_state(Some(false), Some(false), true),
+            Some(false)
+        );
+        assert_eq!(resolve_vbs_state(Some(false), None, true), None);
+    }
+
+    #[test]
+    fn running_hvci_reports_vbs_whatever_the_registry_and_cpuid_say() {
+        for reg_vbs in [None, Some(false), Some(true)] {
+            for hypervisor_present in [false, true] {
+                assert_eq!(
+                    resolve_vbs_state(Some(true), reg_vbs, hypervisor_present),
+                    Some(true),
+                    "reg_vbs={reg_vbs:?} hypervisor_present={hypervisor_present}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_power_saver_scheme_guid_matches() {
+        assert!(is_power_saver_guid(0xa1841308_3541_4fab_bc81_f71556f20b4a));
+        assert!(!is_power_saver_guid(0x381b4222_f694_41f0_9685_ff5bb260df2e));
+        assert!(!is_power_saver_guid(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c));
+    }
+
     #[test]
     fn title_manifest_beats_existing_data_and_accepts_exe_hints() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -1772,10 +1970,19 @@ mod tests {
             d.path().join("drive-d/XboxGames"),
             d.path().join("drive-missing/XboxGames"),
         ];
-        assert_eq!(auto_discover_titles(&launcher_root, &[], &[]), Vec::<PathBuf>::new());
+        assert_eq!(
+            auto_discover_titles(&launcher_root, &[], &[]),
+            Vec::<PathBuf>::new()
+        );
         assert_eq!(game(&launcher_root, &[], &[]), None);
-        assert_eq!(auto_discover_titles(&launcher_root, &[], &xbox), vec![listed.clone()]);
-        assert_eq!(game(&launcher_root, &[], &xbox), Some(listed.join("Title.exe")));
+        assert_eq!(
+            auto_discover_titles(&launcher_root, &[], &xbox),
+            vec![listed.clone()]
+        );
+        assert_eq!(
+            game(&launcher_root, &[], &xbox),
+            Some(listed.join("Title.exe"))
+        );
         Ok(())
     }
 
@@ -1802,7 +2009,7 @@ mod tests {
         let Inventory::ReadOnly(reason) = discover(d.path()) else {
             panic!("unsupported runtime accepted")
         };
-        assert!(reason.contains("v0.7"), "{reason}");
+        assert!(reason.contains(legacy::REQUIREMENT), "{reason}");
 
         // Any v0.7.* rebuilt binary is accepted without hardcoded SHA-256 pin!
         fs::write(
@@ -1816,6 +2023,57 @@ mod tests {
         assert!(rel.is_v07);
         assert_eq!(rel.version, "v0.7.0");
         assert_eq!(rel.cpu_variant, "x86-64-v3");
+        Ok(())
+    }
+
+    #[test]
+    fn v08_runtimes_verify_natively_and_future_series_are_refused() -> Result<()> {
+        for version in ["v0.8.0", "v0.8.1"] {
+            let d = tempfile::tempdir()?;
+            fs::create_dir(d.path().join("bin"))?;
+            let manifest = serde_json::json!({
+                "version": version,
+                "compat_version": version,
+                "min_launcher": "0.8.0",
+                "config_schema": 1,
+                "cache_epoch": "v080-a",
+                "shader_hash": "370024dc",
+            });
+            fs::write(
+                d.path().join("bin/version.json"),
+                serde_json::to_vec(&manifest)?,
+            )?;
+            fs::write(d.path().join("bin/larp.exe"), b"rebuilt-v080-binary")?;
+            let rel = match discover(d.path()) {
+                Inventory::Verified(rel) => rel,
+                Inventory::ReadOnly(reason) => panic!("{version} refused: {reason}"),
+            };
+            assert!(rel.is_v07, "{version}");
+            assert!(!rel.custom_binary_bypass, "{version}");
+            assert_eq!(rel.version, version);
+            assert_eq!(rel.cpu_variant, "x86-64-v3");
+            assert_eq!(
+                rel.version_info
+                    .as_ref()
+                    .and_then(|v| v.min_launcher.as_deref()),
+                Some("0.8.0")
+            );
+            assert!(verify_for_launch_with_options(d.path(), false)?.is_v07);
+        }
+        for version in ["v0.9.0", "v2.0.0", "v0.5.0"] {
+            let d = tempfile::tempdir()?;
+            fs::create_dir(d.path().join("bin"))?;
+            fs::write(
+                d.path().join("bin/version.json"),
+                format!(r#"{{"version":"{version}","config_schema":1}}"#),
+            )?;
+            fs::write(d.path().join("bin/larp.exe"), b"future-binary")?;
+            let Inventory::ReadOnly(reason) = discover(d.path()) else {
+                panic!("{version} runtime accepted")
+            };
+            assert!(reason.contains(legacy::REQUIREMENT), "{version}: {reason}");
+            assert!(reason.contains("v0.8.x"), "{reason}");
+        }
         Ok(())
     }
 
@@ -1867,6 +2125,31 @@ mod tests {
     }
 
     #[test]
+    fn custom_binary_bypass_is_opt_in_and_allows_unpinned_custom_exe() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(root.join("bin/larp.exe"), b"custom-dev-build-bytes")?;
+        fs::write(root.join("launcher-manifest.json"), b"{}")?;
+
+        assert!(!allow_custom_binary(root));
+        assert!(verify(root).is_err());
+
+        let mut cfg = larp_settings::lmb_config::LmbConfig::default();
+        cfg.launcher.allow_custom_binary = true;
+        fs::write(root.join("lmb.toml"), cfg.serialize())?;
+        assert!(allow_custom_binary(root));
+        let rel = verify(root)?;
+        assert!(rel.custom_binary_bypass);
+        assert!(rel.is_v07);
+        assert_eq!(
+            rel.exe.file_name().and_then(|n| n.to_str()),
+            Some("larp.exe")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn driver_version_and_dualsense_psvr2_filter() {
         assert_eq!(
             parse_wddm_nvidia_driver("32.0.15.7242").as_deref(),
@@ -1903,12 +2186,32 @@ mod tests {
     fn zen_cpuid_check_requires_authentic_amd_vendor() {
         const ZEN5_9800X3D_EAX: u32 = 0x00B4_0F40; // Family 0x1A
         const ZEN4_7800X3D_EAX: u32 = 0x00A6_0F12; // Family 0x19
-        assert!(is_amd_zen5_signature(b"AuthenticAMD", ZEN5_9800X3D_EAX, true));
-        assert!(!is_amd_zen5_signature(b"AuthenticAMD", ZEN5_9800X3D_EAX, false));
-        assert!(!is_amd_zen5_signature(b"AuthenticAMD", ZEN4_7800X3D_EAX, true));
+        assert!(is_amd_zen5_signature(
+            b"AuthenticAMD",
+            ZEN5_9800X3D_EAX,
+            true
+        ));
+        assert!(!is_amd_zen5_signature(
+            b"AuthenticAMD",
+            ZEN5_9800X3D_EAX,
+            false
+        ));
+        assert!(!is_amd_zen5_signature(
+            b"AuthenticAMD",
+            ZEN4_7800X3D_EAX,
+            true
+        ));
         // Intel / Hygon CPUs must NEVER match even if Family ID collides or is spoofed!
-        assert!(!is_amd_zen5_signature(b"GenuineIntel", ZEN5_9800X3D_EAX, true));
-        assert!(!is_amd_zen5_signature(b"HygonGenuine", ZEN5_9800X3D_EAX, true));
+        assert!(!is_amd_zen5_signature(
+            b"GenuineIntel",
+            ZEN5_9800X3D_EAX,
+            true
+        ));
+        assert!(!is_amd_zen5_signature(
+            b"HygonGenuine",
+            ZEN5_9800X3D_EAX,
+            true
+        ));
     }
 
     #[test]

@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let online = if args.iter().any(|a| a == "--online") {
-        updater::parse_release_list(&WinHttpClient.get_bytes(brand::LIST_API, 8 << 20)?)?
+        updater::parse_releases_json(&WinHttpClient.get_bytes(brand::LIST_API, 8 << 20)?)?
     } else {
         vec![]
     };

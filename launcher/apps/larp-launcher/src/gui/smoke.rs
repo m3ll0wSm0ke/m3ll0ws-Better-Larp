@@ -60,6 +60,7 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
             is_v07: false,
             cpu_variant: "x86-64-v3".into(),
             version_info: None,
+            custom_binary_bypass: false,
         });
         app.banner = None;
         app.load_config();
@@ -161,33 +162,38 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, PRESET + 4)?;
     ensure!(store::load_lmb(root)?.graphics.frame_generation == "off");
     draw(&mut a, "")?;
-    click(&mut a, PRESET + 3)?;
-    ensure!(store::load_lmb(root)?.meta.profile == "ps5-pro");
+    click(&mut a, PRESET)?;
+    ensure!(a.active_preset() == "ps5_pro");
     draw(&mut a, "")?;
     click(&mut a, NAV + 1)?;
     draw(&mut a, "03_graphics")?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu_arch = Some("ada".into());
+    a.save_now("Experimental latency", |cfg| {
+        cfg.edit_document(|doc| {
+            doc.set("graphics", "fg_backend", "fsr");
+            doc.set("graphics", "fg_multiplier", "2x");
+            doc.set("graphics", "latency_mode", "frame_warp");
+        });
+        Ok(())
+    })?;
+    let warp_guard = a
+        .guardrails
+        .iter()
+        .position(|guard| guard.id == "frame_warp")
+        .context("Frame Warp conflict missing")?;
+    let button = GUARD + warp_guard as u32 * 4;
     a.reveal = true;
-    a.focus = ADV_TOGGLE;
-    draw(&mut a, "")?;
-    click(&mut a, ADV_TOGGLE)?;
-    a.edit("Frame generation · 2x", |c| c.graphics.frame_generation = "2x".into())?;
-    draw(&mut a, "")?;
-    a.reveal = true;
-    a.focus = ROW + rows::index("frame_warp") as u32;
-    draw(&mut a, "")?;
-    click(&mut a, ROW + rows::index("frame_warp") as u32)?;
-    ensure!(a.warp_conflict(), "Frame Warp conflict missing");
-    a.scroll = 0.;
-    draw(&mut a, "")?;
-    a.reveal = true;
-    a.focus = WARP_FG_OFF;
+    a.focus = button;
     draw(&mut a, "04_graphics_warp")?;
-    click(&mut a, WARP_FG_OFF)?;
-    ensure!(
-        !a.warp_conflict()
-            && store::load_lmb(root)?.graphics.frame_generation == "off"
-            && a.undo.is_some()
-    );
+    click(&mut a, button)?;
+    ensure!(store::load_lmb(root)?.graphics.frame_generation == "off" && a.undo.is_some());
+    draw(&mut a, "")?;
+    click(&mut a, NAV + 5)?;
+    a.focus = RAW_TOGGLE;
+    a.reveal = true;
+    draw(&mut a, "")?;
+    click(&mut a, RAW_TOGGLE)?;
     draw(&mut a, "05_graphics_advanced")?;
     click(&mut a, NAV + 2)?;
     draw(&mut a, "06_display_hdr")?;
@@ -202,9 +208,28 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "")?;
     click(&mut a, NAV + 3)?;
     draw(&mut a, "")?;
-    click(&mut a, NAV + 4)?;
+    // Seed mock mod inventory and exercise Page::Mods (toggle + Clean Launch)
+    fs::create_dir_all(root.join("bin/scripts"))?;
+    fs::create_dir_all(root.join("bin/plugins"))?;
+    fs::create_dir_all(root.join("bin/mods/stream"))?;
+    fs::write(root.join("bin/scripts/sprint.luau"), b"print('sprint')\n")?;
+    fs::write(root.join("bin/mods/stream/car.ztd"), b"RAGE9STREAM")?;
+    click(&mut a, NAV + 7)?;
+    ensure!(a.page == Page::Mods);
     a.until = 0.;
-    draw(&mut a, "07_tools")?;
+    draw(&mut a, "07_mods")?;
+    click(&mut a, MOD_CLEAN_LAUNCH)?;
+    ensure!(store::load_lmb(root)?.mods.clean_launch);
+    click(&mut a, MOD_CLEAN_LAUNCH)?;
+    ensure!(!store::load_lmb(root)?.mods.clean_launch);
+    draw(&mut a, "")?;
+    click(&mut a, MOD_ITEM_BASE + 1)?;
+    ensure!(root.join("bin/scripts/disabled/sprint.luau").is_file());
+    draw(&mut a, "")?;
+    click(&mut a, NAV + 8)?;
+    ensure!(a.page == Page::Tools);
+    a.until = 0.;
+    draw(&mut a, "08_tools")?;
     click(&mut a, VERSIONS)?;
     ensure!(a.page == Page::Versions && a.versions.iter().any(|e| e.current));
     let demo = |v: &str, notes: &str| updater::ReleaseInfo {
@@ -215,6 +240,11 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
         asset_url: Some("https://example.invalid/build.zip".into()),
         asset_sha256: Some("0".repeat(64)),
         prerelease: v.ends_with(".4"),
+        html_url: None,
+        asset_parts: vec![],
+        checksums_url: None,
+        total_bytes: None,
+        source: None,
     };
     a.version = "0.7.0-better.2".into();
     a.releases = vec![
@@ -267,6 +297,29 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     };
     let archive = zip::ZipArchive::new(fs::File::open(&zip)?)?;
     ensure!(!archive.is_empty() && a.last_report.as_ref() == Some(&zip));
+    // Seed offline achievements and exercise Tools -> Achievements -> Home -> Achievements flow
+    let tid = a.title_id();
+    let mut ach_store = achievements::AchievementStore::for_title(&tid);
+    ach_store.merge_entry(1, 100, Some(1_797_494_400), false);
+    ach_store.merge_entry(2, 100, None, true);
+    ach_store.merge_entry(14, 49, None, false);
+    achievements::save_store(root, &tid, &mut ach_store)?;
+    a.refresh_achievements();
+    draw(&mut a, "")?;
+    click(&mut a, TOOLS_ACHIEVEMENTS)?;
+    ensure!(a.page == Page::Achievements);
+    a.until = 0.;
+    draw(&mut a, "achievements")?;
+    click(&mut a, ACH_SET_PROGRESS_TOASTS)?;
+    ensure!(store::load_lmb(root)?.achievements.progress_toasts);
+    click(&mut a, ACH_SET_PROGRESS_TOASTS)?;
+    ensure!(!store::load_lmb(root)?.achievements.progress_toasts);
+    draw(&mut a, "")?;
+    click(&mut a, BACK)?;
+    ensure!(a.page == Page::Home);
+    draw(&mut a, "")?;
+    click(&mut a, HOME_ACHIEVEMENTS_PILL)?;
+    ensure!(a.page == Page::Achievements);
     a.crash = Some(preflight::decode_crash(0x887A0005_u32 as i32, root));
     a.goto(Page::Crash);
     draw(&mut a, "10_crash")?;
@@ -413,7 +466,12 @@ fn smoke_exercises_all_destinations() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("frames");
     run(dir.path(), &out)?;
-    ensure!(fs::read_dir(&out)?.count() == 14); // 12 screens, smoke.txt, cut.txt
+    ensure!(
+        out.join("achievements.png").is_file(),
+        "Missing achievements.png"
+    );
+    // Screens, smoke.txt and cut.txt.
+    ensure!(fs::read_dir(&out)?.count() == 16);
     Ok(())
 }
 #[test]
@@ -421,4 +479,192 @@ fn idle_title_fixture() {
     if std::env::var_os("LARP_IDLE_FIXTURE").is_some() {
         std::io::stdin().read_line(&mut String::new()).unwrap();
     }
+}
+
+#[test]
+fn mods_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut a = fixture(root, None, root.join("art"))?;
+    fs::create_dir_all(root.join("bin/scripts"))?;
+    fs::create_dir_all(root.join("bin/plugins"))?;
+    fs::create_dir_all(root.join("bin/mods/stream"))?;
+    fs::write(root.join("bin/scripts/nofilter.luau"), b"print('ok')\n")?;
+    fs::write(root.join("bin/mods/stream/custom.ztd"), b"STREAM")?;
+    a.goto(Page::Mods);
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        let spec = OutputSpec::new(w, h, 1);
+        a.paint(spec)?;
+        a.soft_publish();
+        let hits: Vec<_> = a
+            .hits
+            .iter()
+            .filter(|hit| hit.part != Part::Label && hit.slot & a.mask != 0)
+            .copied()
+            .collect();
+        ensure!(!hits.is_empty(), "No hits on Page::Mods at {w}x{h}");
+        for hit in hits {
+            let cx = hit.rect.x + hit.rect.w * 0.5;
+            let cy = hit.rect.y + hit.rect.h * 0.5;
+            ensure!(
+                hit.clip.contains(cx, cy),
+                "Clipped hit {} ({:?}) at {w}x{h}",
+                hit.node,
+                hit.part
+            );
+            let got = a.hits.test(cx, cy, a.displayed, a.mask);
+            ensure!(
+                got.is_some_and(|g| g.node == hit.node && g.part == hit.part),
+                "Covered or overlapping hit {} ({:?}) at {w}x{h}: got {:?}",
+                hit.node,
+                hit.part,
+                got
+            );
+        }
+    }
+    // Now also verify active VISE state (Master toggle, Trainer Menu toggle, Rollback, Conflicts)
+    a.mod_inv.vise = mods::ViseStatus::Active {
+        version: "0.8.0".into(),
+    };
+    a.mod_inv.vise_menu_enabled = Some(true);
+    a.mod_inv.vise_rollback_version = Some("0.7.1".into());
+    a.mod_inv.conflicts.push(mods::ModConflict {
+        id: "mods.vise_mnk_collision".into(),
+        kind: mods::ConflictKind::ViseMnkCollision,
+        severity: mods::ConflictSeverity::Warning,
+        title: "vise-mnk.asi conflicts with LMB KB&M".into(),
+        detail: "Disable vise-mnk.asi to avoid double input.".into(),
+        fix_label: Some("Disable vise-mnk.asi".into()),
+        fix: Some(mods::ConflictFix::DisableViseMnk),
+        related_mod_id: None,
+    });
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        let spec = OutputSpec::new(w, h, 1);
+        a.paint(spec)?;
+        a.soft_publish();
+        for hit in a
+            .hits
+            .iter()
+            .filter(|hit| hit.part != Part::Label && hit.slot & a.mask != 0)
+        {
+            let cx = hit.rect.x + hit.rect.w * 0.5;
+            let cy = hit.rect.y + hit.rect.h * 0.5;
+            ensure!(
+                hit.clip.contains(cx, cy),
+                "Clipped hit {} at {w}x{h}",
+                hit.node
+            );
+            let got = a.hits.test(cx, cy, a.displayed, a.mask);
+            ensure!(
+                got.is_some_and(|g| g.node == hit.node && g.part == hit.part),
+                "Covered hit {} ({:?}) at {w}x{h}: got {:?}",
+                hit.node,
+                hit.part,
+                got
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut a = fixture(root, None, root.join("art"))?;
+    let tid = a.title_id();
+
+    let mut st = achievements::AchievementStore::for_title(&tid);
+    st.merge_entry(1, 100, Some(1_797_494_400), false);
+    st.merge_entry(2, 100, None, true);
+    st.merge_entry(14, 49, None, false);
+    st.merge_entry(41, 65, None, false);
+    achievements::save_store(root, &tid, &mut st)?;
+
+    // Also add an external achievement DLL so the Auto-yield status badge renders
+    fs::create_dir_all(root.join("mods"))?;
+    let mut pe = vec![0u8; 0x200];
+    pe[0] = b'M';
+    pe[1] = b'Z';
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes());
+    fs::write(root.join("mods/Achievements.dll"), &pe)?;
+
+    a.refresh_mods();
+    a.refresh_achievements();
+    assert!(achievements::detect_external_achievement_mod(&a.mod_inv).is_some());
+
+    let verify_hits = |app: &mut AppState, w: u32, h: u32, png_path: Option<&Path>| -> Result<()> {
+        let spec = OutputSpec::new(w, h, 1);
+        app.paint(spec)?;
+        app.soft_publish();
+        if let Some(out) = png_path {
+            let img = app.software();
+            ensure!(img.width == w && img.height == h);
+            image::RgbaImage::from_raw(img.width, img.height, img.rgba)
+                .context("software image")?
+                .save(out)?;
+        }
+        let hits: Vec<_> = app
+            .hits
+            .iter()
+            .filter(|hit| hit.part != Part::Label && hit.slot & app.mask != 0)
+            .copied()
+            .collect();
+        ensure!(!hits.is_empty(), "No hits on {:?} at {w}x{h}", app.page);
+        for hit in hits {
+            let cx = hit.rect.x + hit.rect.w * 0.5;
+            let cy = hit.rect.y + hit.rect.h * 0.5;
+            ensure!(
+                hit.clip.contains(cx, cy),
+                "Clipped hit {} ({:?}) on {:?} at {w}x{h}",
+                hit.node,
+                hit.part,
+                app.page
+            );
+            let got = app.hits.test(cx, cy, app.displayed, app.mask);
+            ensure!(
+                got.is_some_and(|g| g.node == hit.node && g.part == hit.part),
+                "Covered or overlapping hit {} ({:?}) on {:?} at {w}x{h}: got {:?}",
+                hit.node,
+                hit.part,
+                app.page,
+                got
+            );
+        }
+        Ok(())
+    };
+
+    // Verify Home Trophy pill & Tools Achievements button at both 1280x800 and 1024x680
+    for page in [Page::Home, Page::Tools] {
+        a.goto(page);
+        for (w, h) in [(1280, 800), (1024, 680)] {
+            verify_hits(&mut a, w, h, None)?;
+        }
+    }
+
+    // Verify Page::Achievements at 1280x800 & 1024x680 (and render achievements.png)
+    let png_dir = tempfile::tempdir()?;
+    a.goto(Page::Achievements);
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        let out_png = png_dir.path().join(format!("{w}x{h}_achievements.png"));
+        verify_hits(&mut a, w, h, Some(&out_png))?;
+        ensure!(out_png.is_file() && fs::metadata(&out_png)?.len() > 1024);
+    }
+
+    // Verify scrolled mid-list, revealed secrets, Locked filter, and armed Reset confirm
+    a.scroll = 265.;
+    a.cfg.achievements.hide_secrets = false;
+    a.ach_reset_arm = Some(Instant::now() + Duration::from_secs(5));
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        verify_hits(&mut a, w, h, None)?;
+    }
+    a.ach_filter = AchievementFilter::Unlocked;
+    a.scroll = 0.;
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        verify_hits(&mut a, w, h, None)?;
+    }
+    Ok(())
 }

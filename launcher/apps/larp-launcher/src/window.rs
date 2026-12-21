@@ -1,7 +1,7 @@
 //! HWND and swap chain ownership ends before crossing the Play boundary.
-use crate::gui::{Action, AppState, Input};
+use crate::gui::{Action, AppState, CloseGate, Input};
 use anyhow::{Context, Result, ensure};
-use larp_launcher::{self as core, discover};
+use larp_launcher::{self as core, discover, updater::relaunch_launcher};
 use larp_ui::{
     primitives::{OutputSpec, SLOT_MIDDLE},
     raster::Image,
@@ -25,7 +25,12 @@ use windows::{
             Gdi::*,
         },
         System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{Common::COMDLG_FILTERSPEC, *},
+            WindowsAndMessaging::*,
+        },
     },
     core::{HSTRING, Interface, w},
 };
@@ -433,8 +438,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 send(Event::Input(Input::Search));
                 LRESULT(0)
             }
-            WM_KEYDOWN if matches!(w.0, 8 | 9 | 13 | 27 | 37..=40) => {
-                if w.0 != 13 || l.0 & (1 << 30) == 0 {
+            WM_DROPFILES => {
+                let hdrop = HDROP(w.0 as *mut _);
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                let mut paths = Vec::new();
+                for i in 0..count.min(64) {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len > 0 && len < 4096 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if got > 0 {
+                            paths.push(PathBuf::from(String::from_utf16_lossy(
+                                &buf[..got as usize],
+                            )));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    send(Event::Input(Input::DropFiles(paths)));
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if matches!(w.0, 8 | 9 | 13 | 27 | 32 | 37..=40) => {
+                if !matches!(w.0, 13 | 32) || l.0 & (1 << 30) == 0 {
                     send(Event::Input(Input::Key(w.0 as u32)));
                 }
                 LRESULT(0)
@@ -571,6 +598,7 @@ impl Surface {
                 (&dark as *const i32).cast(),
                 4,
             );
+            DragAcceptFiles(hwnd, true);
             let _ = ShowWindow(hwnd, if smoke { SW_SHOWNOACTIVATE } else { SW_SHOW });
             let tier = match std::env::var("LARP_GUI_RENDERER").as_deref() {
                 Ok("warp") => 1,
@@ -767,6 +795,43 @@ fn folder(hwnd: HWND, title: windows::core::PCWSTR) -> Result<Option<PathBuf>> {
         Ok(Some(PathBuf::from(path?)))
     }
 }
+fn pick_files(
+    hwnd: HWND,
+    title: windows::core::PCWSTR,
+    multi: bool,
+    filters: &[COMDLG_FILTERSPEC],
+) -> Result<Vec<PathBuf>> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let mut opts = FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+        if multi {
+            opts |= FOS_ALLOWMULTISELECT;
+        }
+        dialog.SetOptions(opts)?;
+        dialog.SetTitle(title)?;
+        if !filters.is_empty() {
+            dialog.SetFileTypes(filters)?;
+        }
+        if let Err(e) = dialog.Show(Some(hwnd)) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(Vec::new());
+            }
+            return Err(e.into());
+        }
+        let results = dialog.GetResults()?;
+        let count = results.GetCount()?;
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let item = results.GetItemAt(i)?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string();
+            CoTaskMemFree(Some(name.0.cast()));
+            out.push(PathBuf::from(path?));
+        }
+        Ok(out)
+    }
+}
 fn work_area(hwnd: Option<HWND>) -> RECT {
     unsafe {
         if let Some(hwnd) = hwnd {
@@ -846,6 +911,79 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     a.import_saves_from(dir)?;
                 }
             }
+            Action::PickModFiles => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("Supported Mods"),
+                        pszSpec: w!(
+                            "*.zip;*.luau;*.lua;*.asi;*.dll;*.addon64;*.addon;*.ini;*.zdr;*.ztd;*.zft;*.zcd;*.zdd;*.zbn;*.zmap;*.ztyp;*.zmt;*.mrf;*.meta;*.ymt;*.pso"
+                        ),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("All Files"),
+                        pszSpec: w!("*.*"),
+                    },
+                ];
+                let files = pick_files(
+                    hwnd,
+                    w!("Select mod files or .zip archives"),
+                    true,
+                    &filters,
+                )
+                .context("Could not open mod file picker")?;
+                if !files.is_empty() {
+                    a.import_mods(files)?;
+                }
+            }
+            Action::PickViseZip => {
+                let filters = [COMDLG_FILTERSPEC {
+                    pszName: w!("VISE Runner Bundle (.zip)"),
+                    pszSpec: w!("*.zip"),
+                }];
+                let files = pick_files(hwnd, w!("Select VISE Runner Bundle .zip"), false, &filters)
+                    .context("Could not open VISE archive picker")?;
+                if let Some(zip_path) = files.into_iter().next() {
+                    a.install_vise_zip(zip_path)?;
+                }
+            }
+            Action::PickMfgUnlocker => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("MFG Unlocker (*.dll;*.zip)"),
+                        pszSpec: w!("*.dll;*.zip"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("DLL files (*.dll)"),
+                        pszSpec: w!("*.dll"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("ZIP archives (*.zip)"),
+                        pszSpec: w!("*.zip"),
+                    },
+                ];
+                let files = pick_files(hwnd, w!("Select MFG Unlocker DLL or ZIP"), false, &filters)
+                    .context("Could not open the MFG Unlocker file picker")?;
+                if let Some(path) = files.into_iter().next() {
+                    a.install_mfg_unlocker_file(path)?;
+                }
+            }
+            Action::PickPresetImport => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("LMB Presets (.toml)"),
+                        pszSpec: w!("*.toml"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("All Files"),
+                        pszSpec: w!("*.*"),
+                    },
+                ];
+                let files = pick_files(hwnd, w!("Import preset (.toml)"), false, &filters)
+                    .context("Could not open preset picker")?;
+                if let Some(preset_path) = files.into_iter().next() {
+                    a.import_preset_file(preset_path)?;
+                }
+            }
             Action::Reveal(path) => {
                 std::process::Command::new("explorer.exe")
                     .arg("/select,")
@@ -904,10 +1042,8 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 let child = handoff(a.root(), &a.hw, session.as_ref()).context(crate::GameStart)?;
                 a.begin_launch(Box::new(child));
             }
-            Action::Quit => {
-                a.prepare_close();
-                return Ok(Some(Action::Quit));
-            }
+            Action::Restart(exe) => return Ok(Some(Action::Restart(exe))),
+            Action::Quit => return Ok(Some(Action::Quit)),
         }
         Ok(None)
     })();
@@ -925,11 +1061,11 @@ struct View {
     surface: Surface,
     spec: OutputSpec,
     last_error: Option<String>,
-    closing: bool,
+    exit: CloseGate,
 }
 impl View {
     fn dispatch(&mut self, event: Event) -> Option<Action> {
-        if self.closing {
+        if self.exit.closing() {
             return None;
         }
         let a = &mut self.app;
@@ -955,13 +1091,10 @@ impl View {
         self.finish(effect)
     }
     fn finish(&mut self, effect: Result<Action>) -> Option<Action> {
-        let act = handle(&mut self.app, self.surface.hwnd, effect);
-        if act == Some(Action::Quit) && self.app.busy() {
-            self.closing = true;
-            self.app.toast("Finishing operation…".into(), None);
-            return None;
-        }
-        act
+        let act = handle(&mut self.app, self.surface.hwnd, effect)?;
+        self.exit
+            .request(&mut self.app, act, relaunch_launcher)
+            .then_some(Action::Quit)
     }
     fn render(&mut self, dirty: bool) -> bool {
         let hwnd = self.surface.hwnd;
@@ -1045,7 +1178,7 @@ fn interact(root: &Path) -> Result<()> {
         surface,
         spec: OutputSpec::new(0, 0, 0),
         last_error: None,
-        closing: false,
+        exit: CloseGate::default(),
     }));
     VIEW.with_borrow_mut(|v| *v = Rc::downgrade(&state));
     let mut pad = 0u16;
@@ -1075,7 +1208,7 @@ fn interact(root: &Path) -> Result<()> {
             }
             let now = Instant::now();
             let active = GetForegroundWindow() == hwnd;
-            if active && now >= next_pad && !v.closing {
+            if active && now >= next_pad && !v.exit.closing() {
                 let mut input = XINPUT_STATE::default();
                 let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
                 let b = if connected { buttons(&input) } else { 0 };
@@ -1087,7 +1220,7 @@ fn interact(root: &Path) -> Result<()> {
                     repeat = now + Duration::from_millis(105)
                 }
                 pad = b;
-                for bit in [1, 2, 4, 8, 256, 512, 4096, 8192] {
+                for bit in [1, 2, 4, 8, 256, 512, 4096, 8192, 16384, 32768] {
                     if pressed & bit != 0 {
                         if v.dispatch(Event::Input(Input::Pad(bit))).is_some() {
                             break 'events;
@@ -1097,14 +1230,16 @@ fn interact(root: &Path) -> Result<()> {
                 }
                 next_pad = now + Duration::from_millis(if connected { 24 } else { 900 });
             }
+            dirty |= v.app.check_game_owner();
             if v.app.polling() {
                 let effect = v.app.poll();
-                if !v.closing && v.finish(effect).is_some() {
+                if !v.exit.closing() && v.finish(effect).is_some() {
                     break 'events;
                 }
                 dirty = true;
             }
-            if v.closing && !v.app.busy() {
+            let view = &mut *v;
+            if view.exit.settle(&mut view.app, relaunch_launcher) {
                 break 'events;
             }
             let visible = v.render(dirty);
@@ -1130,6 +1265,7 @@ fn interact(root: &Path) -> Result<()> {
             } else {
                 u32::MAX
             };
+            wait = wait.min(750);
             if active {
                 wait = wait.min(
                     next_pad
@@ -1204,7 +1340,7 @@ mod tests {
             surface,
             spec: OutputSpec::new(0, 0, 0),
             last_error: None,
-            closing: false,
+            exit: CloseGate::default(),
         };
         QUEUE.with_borrow_mut(VecDeque::clear);
         unsafe {
@@ -1287,7 +1423,9 @@ mod tests {
             "Rejected UI packet"
         )));
         assert!(Surface::transient(&anyhow::anyhow!("DXGI wait timeout")));
-        assert!(!Surface::transient(&anyhow::anyhow!("CreateSwapChainForHwnd failed")));
+        assert!(!Surface::transient(&anyhow::anyhow!(
+            "CreateSwapChainForHwnd failed"
+        )));
         assert!(!Surface::transient(
             &windows::core::Error::from(E_NOINTERFACE).into()
         ));

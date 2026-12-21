@@ -828,14 +828,14 @@ fn async_dsp_enabled() -> bool {
     })
 }
 
-fn dsp_fast_setting(raw: Option<&str>) -> bool {
-    parse_dsp_toggle(raw).unwrap_or(false)
+fn default_on_setting(raw: Option<&str>) -> bool {
+    parse_dsp_toggle(raw).unwrap_or(true)
 }
 
 fn dsp_fast_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = dsp_fast_setting(std::env::var("LARP_DSP_FAST").ok().as_deref());
+        let on = default_on_setting(std::env::var("LARP_DSP_FAST").ok().as_deref());
         if on {
             tracing::info!(
                 dsp_fast = on,
@@ -846,13 +846,10 @@ fn dsp_fast_enabled() -> bool {
     })
 }
 
-/// Runtime opt-in for skipping convolution FFT/MAC/IFFT on fully decayed
-/// silent blocks (`LARP_DSP_SILENCE_SKIP=1`; default OFF).
 fn dsp_silence_skip_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_dsp_toggle(std::env::var("LARP_DSP_SILENCE_SKIP").ok().as_deref())
-            .unwrap_or(false);
+        let on = default_on_setting(std::env::var("LARP_DSP_SILENCE_SKIP").ok().as_deref());
         if on {
             tracing::info!(
                 dsp_silence_skip = on,
@@ -2160,14 +2157,15 @@ mod tests {
     }
 
     #[test]
-    fn dsp_fast_is_opt_in() {
-        assert!(!dsp_fast_setting(None));
-        assert!(!dsp_fast_setting(Some("")));
-        assert!(!dsp_fast_setting(Some("0")));
-        assert!(!dsp_fast_setting(Some("off")));
-        assert!(!dsp_fast_setting(Some("fast")));
+    fn dsp_fast_and_silence_skip_are_on_unless_switched_off() {
+        for on in [None, Some(""), Some("fast")] {
+            assert!(default_on_setting(on), "{on:?}");
+        }
+        for off in ["0", "off", " OFF ", "false", "No"] {
+            assert!(!default_on_setting(Some(off)), "{off:?}");
+        }
         for on in ["1", "on", "true", " TRUE ", "yes"] {
-            assert!(dsp_fast_setting(Some(on)), "{on:?}");
+            assert!(default_on_setting(Some(on)), "{on:?}");
         }
     }
 

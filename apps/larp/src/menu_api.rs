@@ -60,7 +60,7 @@ pub extern "C" fn LarpSettingLine(index: u32, to: *mut u8, room: u32) -> u32 {
 /// Applies and saves a setting: 0 live, 1 the picture restarts, 2 at the next start, -1 refused.
 #[unsafe(no_mangle)]
 pub extern "C" fn LarpSettingChange(index: u32, value: u32) -> i32 {
-    let Ok(value) = u8::try_from(value) else { return -1 };
+    let Ok(value) = u16::try_from(value) else { return -1 };
     match catch_unwind(|| ingame::change_setting(index as usize, value)) {
         Ok(Some(When::Now)) => 0,
         Ok(Some(When::Reset)) => 1,

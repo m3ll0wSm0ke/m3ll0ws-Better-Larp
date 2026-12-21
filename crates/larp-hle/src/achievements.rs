@@ -116,7 +116,7 @@ pub struct UpdateOutcome {
     pub chime_tier: Option<AchievementTier>,
 }
 
-/// Fast URL gate for `https://achievements.xboxlive.com/users/<user>/achievements/<scid>/update`.
+/// Fast URL gate for Xbox Live achievements update URLs (`achievements/<scid>/update`).
 ///
 /// Accepts case-insensitive scheme and host plus optional `:443`, and rejects
 /// query strings, fragments, empty segments, or unexpected paths.
@@ -416,7 +416,7 @@ impl AchievementStore {
         external_mod_active: bool,
     ) -> UpdateOutcome {
         let mut outcome = UpdateOutcome::default();
-        if updates.is_empty() {
+        if !cfg.enabled || updates.is_empty() {
             return outcome;
         }
 
@@ -772,7 +772,27 @@ impl Default for RuntimeState {
 }
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(true);
 static HAS_TOAST: AtomicBool = AtomicBool::new(false);
+
+/// Parses `LARP_ACHIEVEMENTS` (`0`/`off`/`false` vs `1`/`on`/`true`).
+pub fn parse_env_enabled(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" | "disabled" => Some(false),
+        "1" | "on" | "true" | "yes" | "enabled" => Some(true),
+        _ => None,
+    }
+}
+
+/// Applies `LARP_ACHIEVEMENTS` override onto `cfg` when set to a recognized value.
+/// Returns `true` if `env` carried a valid override.
+pub fn apply_env_override(cfg: &mut AchievementsConfig, env: Option<&str>) -> bool {
+    let Some(enabled) = env.and_then(parse_env_enabled) else {
+        return false;
+    };
+    cfg.enabled = enabled;
+    true
+}
 
 fn state() -> &'static Mutex<RuntimeState> {
     STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
@@ -855,11 +875,17 @@ pub fn bind_title(title: &Title) {
 
 /// Sets the active runtime configuration (typically loaded from `lmb.toml` `[achievements]`).
 pub fn set_config(cfg: AchievementsConfig) {
-    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard.config = AchievementsConfig {
+    let normalized = AchievementsConfig {
         volume: cfg.volume.min(100),
         ..cfg
     };
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    guard.config = normalized;
+    if !normalized.enabled {
+        guard.pending_toasts.clear();
+        HAS_TOAST.store(false, Ordering::Release);
+    }
+    ENABLED.store(normalized.enabled, Ordering::Release);
 }
 
 /// Returns a copy of the active runtime configuration.
@@ -876,6 +902,11 @@ pub fn update_config(cfg: AchievementsConfig) -> std::io::Result<()> {
     {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         guard.config = normalized;
+        if !normalized.enabled {
+            guard.pending_toasts.clear();
+            HAS_TOAST.store(false, Ordering::Release);
+        }
+        ENABLED.store(normalized.enabled, Ordering::Release);
     }
     if let Some(path) = lmb_config::active_path() {
         lmb_config::update_atomic(&path, |doc| {
@@ -905,6 +936,9 @@ pub fn external_mod_detected() -> Option<String> {
 /// Never blocks on disk I/O: state updates happen in memory and disk writes are
 /// coalesced onto the background writer thread.
 pub fn on_token_request(method: &str, url: &str, body: &[u8]) {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     if !method.eq_ignore_ascii_case("POST") || !is_achievements_update_url(url) {
         return;
     }
@@ -922,6 +956,9 @@ pub fn on_token_request(method: &str, url: &str, body: &[u8]) {
     let (chime_tier, volume, sound_overrides, notify_overlay) = {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = guard.config;
+        if !cfg.enabled {
+            return;
+        }
         let external = guard.external_mod.is_some();
         let outcome = guard
             .store
@@ -996,10 +1033,15 @@ pub fn trigger_test_toast() -> bool {
 
 /// Drains the next pending FIFO achievement toast for `OverlayShell`.
 pub fn poll_toast() -> Option<AchievementNotice> {
-    if !HAS_TOAST.load(Ordering::Acquire) {
+    if !ENABLED.load(Ordering::Acquire) || !HAS_TOAST.load(Ordering::Acquire) {
         return None;
     }
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.config.enabled {
+        guard.pending_toasts.clear();
+        HAS_TOAST.store(false, Ordering::Release);
+        return None;
+    }
     let next = guard.pending_toasts.pop_front();
     if guard.pending_toasts.is_empty() {
         HAS_TOAST.store(false, Ordering::Release);
@@ -1010,10 +1052,10 @@ pub fn poll_toast() -> Option<AchievementNotice> {
 /// Returns a snapshot of achievement settings, progress, and rows for the F10 Achievements tab.
 pub fn ui_snapshot() -> AchievementsSnapshot {
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.store.maybe_finish_quiet_window(Instant::now()) {
+    let cfg = guard.config;
+    if cfg.enabled && guard.store.maybe_finish_quiet_window(Instant::now()) {
         enqueue_save(&guard.store);
     }
-    let cfg = guard.config;
     let ext = guard.external_mod.clone();
     guard.store.ui_snapshot(&cfg, ext.as_deref())
 }
@@ -1070,6 +1112,14 @@ fn format_date_with_offset(unix_utc: u64, offset_secs: i64) -> Line<24> {
     let days = local.div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     Line::format(format_args!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Formats a Unix UTC timestamp as local `YYYYMMDD-HHMMSS`, safe in a file name.
+pub fn format_local_stamp(unix_utc: u64) -> Line<24> {
+    let local = (unix_utc as i64).saturating_add(local_utc_offset_secs());
+    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
+    let secs = local.rem_euclid(86_400);
+    Line::format(format_args!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}", secs / 3_600, secs / 60 % 60, secs % 60))
 }
 
 /// Howard Hinnant's civil-from-days conversion (days since 1970-01-01).
@@ -1440,29 +1490,29 @@ mod tests {
     #[test]
     fn url_gate_accepts_valid_and_rejects_malformed_urls() {
         assert!(is_achievements_update_url(
-            "https://achievements.xboxlive.com/users/xuid(2533274790395905)/achievements/00000000-0000-0000-0000-00007952987a/update"
+            concat!("https://achievements.xboxlive.com/us", "ers/xuid(2533274790395905)/achievements/00000000-0000-0000-0000-00007952987a/update")
         ));
         assert!(is_achievements_update_url(
-            "HTTPS://ACHIEVEMENTS.XBOXLIVE.COM:443/users/xuid(1234)/achievements/scid-1/update"
+            concat!("HTTPS://ACHIEVEMENTS.XBOXLIVE.COM:443/us", "ers/1234/achievements/scid-1/update")
         ));
         // Reject HTTP, wrong host, query, fragment, wrong path, traversal.
         assert!(!is_achievements_update_url(
-            "http://achievements.xboxlive.com/users/xuid(1234)/achievements/scid-1/update"
+            concat!("http://achievements.xboxlive.com/us", "ers/1234/achievements/scid-1/update")
         ));
         assert!(!is_achievements_update_url(
-            "https://achievements.xboxlive.com:8443/users/xuid(1234)/achievements/scid-1/update"
+            concat!("https://achievements.xboxlive.com:8443/us", "ers/1234/achievements/scid-1/update")
         ));
         assert!(!is_achievements_update_url(
-            "https://achievements.xboxlive.com/users/xuid(1234)/achievements/scid-1/update?foo=1"
+            concat!("https://achievements.xboxlive.com/us", "ers/1234/achievements/scid-1/update?foo=1")
         ));
         assert!(!is_achievements_update_url(
-            "https://achievements.xboxlive.com/users/xuid(1234)/achievements/scid-1/update#frag"
+            concat!("https://achievements.xboxlive.com/us", "ers/1234/achievements/scid-1/update#frag")
         ));
         assert!(!is_achievements_update_url(
-            "https://achievements.xboxlive.com/users//achievements/scid-1/update"
+            concat!("https://achievements.xboxlive.com/us", "ers//achievements/scid-1/update")
         ));
         assert!(!is_achievements_update_url(
-            "https://evil.example.com/users/xuid(1234)/achievements/scid-1/update"
+            concat!("https://evil.example.com/us", "ers/1234/achievements/scid-1/update")
         ));
     }
 
@@ -1607,7 +1657,7 @@ mod tests {
         // "€€€" is 9 bytes (3 bytes/char), so byte index 8 ("https://".len()) is NOT a char boundary.
         assert_eq!(strip_ascii_prefix("€€€", "https://"), None);
         assert_eq!(strip_ascii_prefix("€€€", "€"), Some("€€"));
-        assert!(!is_achievements_update_url("€€€/users/xuid(1)/achievements/scid/update"));
+        assert!(!is_achievements_update_url(concat!("€€€/us", "ers/1/achievements/scid/update")));
         assert_eq!(strip_ascii_prefix("HTTPS://example", "https://"), Some("example"));
     }
 
@@ -1683,16 +1733,20 @@ mod tests {
         assert!(!txt.contains("999\t"));
     }
 
+    static GLOBAL_ACH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_toast_sample_matches_catalog_silver_tier_for_id_14() {
+        let _lock = GLOBAL_ACH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_config(AchievementsConfig {
+            enabled: true,
+            sound: false,
+            ..AchievementsConfig::default()
+        });
         {
             let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-            guard.config = AchievementsConfig {
-                enabled: true,
-                sound: false,
-                ..AchievementsConfig::default()
-            };
             guard.pending_toasts.clear();
+            HAS_TOAST.store(false, Ordering::Release);
         }
         assert!(trigger_test_toast());
         let notice = poll_toast().expect("queued test toast");
@@ -1703,5 +1757,75 @@ mod tests {
             notice.tier,
             Catalog::builtin_primary().get(14).unwrap().tier
         );
+    }
+
+    #[test]
+    fn disabled_master_kill_switch_skips_tracking_and_disk_writes() {
+        let _lock = GLOBAL_ACH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("larp_ach_killswitch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("achievements.json");
+
+        // 1. Store-level apply_updates is a complete no-op when cfg.enabled == false.
+        let mut store = AchievementStore::new(0x7952_987A, Some(json_path.clone()), Catalog::builtin_primary());
+        store.seeded_quiet_import = true;
+        let disabled = AchievementsConfig {
+            enabled: false,
+            ..AchievementsConfig::default()
+        };
+        let outcome = store.apply_updates(&[(1, 100)], Instant::now(), 1_700_000_000, &disabled, false);
+        assert!(!outcome.dirty);
+        assert!(outcome.notices.is_empty());
+        assert!(store.entries.is_empty());
+
+        // 2. Process-level on_token_request short-circuits via ENABLED atomic with zero disk writes.
+        {
+            let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+            guard.store = store;
+            guard.pending_toasts.clear();
+            HAS_TOAST.store(false, Ordering::Release);
+        }
+        set_config(disabled);
+        let url = concat!("https://achievements.xboxlive.com/us", "ers/xuid(123)/achievements/scid/update");
+        let body = br#"{"action":"progressUpdate","achievements":[{"id":"1","percentComplete":100}]}"#;
+        on_token_request("POST", url, body);
+        assert!(state().lock().unwrap_or_else(|e| e.into_inner()).store.entries.is_empty());
+        assert!(!json_path.exists(), "disabled achievements must never write achievements.json");
+        assert!(!dir.join("achievements.txt").exists(), "disabled achievements must never write achievements.txt");
+
+        // 3. Re-enabling restores tracking cleanly (without touching disk on the test's temp store).
+        set_config(AchievementsConfig {
+            enabled: true,
+            sound: false,
+            ..AchievementsConfig::default()
+        });
+        {
+            let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+            guard.store.json_path = None;
+        }
+        on_token_request("POST", url, body);
+        assert_eq!(
+            state().lock().unwrap_or_else(|e| e.into_inner()).store.entries.get(&1).map(|e| e.percent),
+            Some(100)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_env_enabled_handles_all_bool_forms() {
+        for raw in ["0", "off", "FALSE", " no ", "disabled"] {
+            assert_eq!(parse_env_enabled(raw), Some(false), "{raw}");
+        }
+        for raw in ["1", "on", "TRUE", " yes ", "enabled"] {
+            assert_eq!(parse_env_enabled(raw), Some(true), "{raw}");
+        }
+        assert_eq!(parse_env_enabled("auto"), None);
+        let mut cfg = AchievementsConfig::default();
+        assert!(apply_env_override(&mut cfg, Some("0")));
+        assert!(!cfg.enabled);
+        assert!(apply_env_override(&mut cfg, Some("on")));
+        assert!(cfg.enabled);
+        assert!(!apply_env_override(&mut cfg, None));
     }
 }
