@@ -31,7 +31,7 @@ $row = $null
 $events = New-Object System.Collections.Generic.List[string]
 $reflex = $null
 foreach ($raw in [System.IO.File]::ReadLines((Resolve-Path $Log))) {
-    $line = $raw -replace "`e\[[0-9;]*m", ''
+    $line = $raw -replace "$([char]27)\[[0-9;]*m", ''
     $t = [regex]::Match($line, '^\d{4}-\d\d-\d\dT(\d\d:\d\d:\d\d)')
     if (-not $t.Success) { continue }
     $time = $t.Groups[1].Value
