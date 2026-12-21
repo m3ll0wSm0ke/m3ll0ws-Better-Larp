@@ -59,3 +59,15 @@ Not done, on purpose:
 
 For Agent B:
 - The same F5 steps on PC B (3060 Ti 8 GB) with `LARP_RESIDENCY_PRIORITY` off and on would double the sample.
+
+## 2026-12-21 19:30 UTC, Agent B
+
+m3ll0w asked for am-not-a-dog's changes to go into the build, and for anything that breaks something to be fixed or left out.
+- In 1.3: launcher PRs #1-#4 and #6-#14, multiplayer PRs #1-#3.
+- **Reverted: PR #5 (frame generation live from F10).** It started Streamline on every run with DLSS as the generator, FG on
+  or off. The comment on `BackendInputs::fg_asked` (`slfg.rs`) records the cost with FG off: 1.6% to 4.3% lower FPS and
+  about 10 s more startup (RTX 5090). It also failed `unified_boot_and_sheet_use_the_same_choices_despite_legacy_files`.
+  A version that starts Streamline only when the player turns FG on would be welcome.
+- MangoMenu itself is not in the release: the ViceHook choice in `docs/mangomenu-bundle.md` is m3ll0w's and still open.
+- Still not measured: the card memory reservation (`LARP_VRAM_RESERVE`) and the lighter preset change. Nothing of 1.3 was
+  tested in the game by Agent B.
