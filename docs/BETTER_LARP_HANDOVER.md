@@ -42,8 +42,8 @@ tested. What was taken and why: section "1.2" below.
   Each change: a reason, a compatibility check, a measured or tested benefit. Ask m3ll0w before replacing a subsystem.
 - **Never publish.** No GitHub Releases, tags or pushes to `main` without m3ll0w's yes and an exact summary of what
   changed. Work on your own branch and open a pull request.
-- **Test before you claim.** Run the tests (below); say plainly what was not tested (anything in the game needs a
-  person playing). Never invent numbers.
+- **Test before you claim.** Run the tests (below); say plainly what was not tested (anything in the game needs
+  someone playing it: a person or Claude, scripted test runs included; see the workspace's docs/TESTING_IN_GAME.md). Never invent numbers.
 - **No game files** in the repo, zips or messages. **No NVIDIA DLLs or the DLSS 5 model** in a zip: the launcher
   downloads the model. Check a license before copying code (this project is GPL-3.0-or-later).
 - **Never change Windows security settings** (VBS, Memory Integrity, Defender) or make permanent system changes on
