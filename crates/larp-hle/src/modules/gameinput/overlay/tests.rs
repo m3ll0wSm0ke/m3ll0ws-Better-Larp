@@ -1,19 +1,16 @@
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::showcase::{RecordingHost, display_4k};
 use larp_ingame_ui::input::PadButton;
-use larp_ingame_ui::settings::Tab;
 use larp_ingame_ui::{GamePauseState, InputEvent, OverlayShell, Replays, Routed, SettingId, Settings, SheetState};
 
-use super::super::{A, B, DOWN, KeyState, MENU, PADS, PadState, RIGHT_SHOULDER, VIEW, menu_held, menu_reads};
-use super::{Bridge, Router, live};
-use crate::settings::MenuProbe;
+use super::super::{A, B, DOWN, KeyState, MENU, PADS, PadState, RIGHT_SHOULDER, VIEW};
+use super::{Bridge, Router};
 
 struct Rig {
     shell: OverlayShell,
     host: RecordingHost,
     t: f64,
     bench: bool,
-    taken: usize,
 }
 
 impl Router for Rig {
@@ -40,10 +37,6 @@ impl Router for Rig {
     fn now(&self) -> f64 {
         self.t
     }
-
-    fn handing_off(&self) -> bool {
-        self.host.full_menus > self.taken
-    }
 }
 
 struct Game {
@@ -58,8 +51,8 @@ impl Game {
     }
 
     fn booted(pause: GamePauseState, chord: bool, bench: bool) -> Self {
-        let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u8::from(chord));
-        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench, taken: 0 };
+        let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u16::from(chord));
+        let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench };
         Self { rig, bridge: Bridge::default(), pause }
     }
 
@@ -70,8 +63,8 @@ impl Game {
     }
 
     fn flip_pad_chord(&mut self, mut t: f64, held: u32) -> f64 {
-        while self.rig.shell.tab() != Tab::Controls {
-            assert!(t < 50.0, "RB reaches Controls & HUD");
+        while self.rig.shell.tab() != SettingId::PadChord.spec().home {
+            assert!(t < 50.0, "RB reaches the chord row's tab");
             t = self.tap(t, held, RIGHT_SHOULDER);
         }
         while self.rig.shell.focused() != Some(SettingId::PadChord) {
@@ -92,7 +85,6 @@ impl Game {
 
     fn poll_pads(&mut self, t: f64, held: &[Option<u32>], vks: &[u8]) -> ([Option<u32>; PADS], Vec<u8>) {
         self.rig.t = t;
-        self.rig.taken = self.rig.host.full_menus;
         let mut pads = pads_of(held);
         let mut keys = keys_of(vks);
         self.bridge.poll(&mut self.rig, &mut pads, &keys, self.pause, true);
@@ -340,117 +332,15 @@ fn two_pads_never_make_one_chord() {
 }
 
 #[test]
-fn shift_f10_hands_over_to_the_full_menu_and_the_game_sees_neither_key() {
-    let mut g = Game::new(GamePauseState::Playing, true);
-    let (_, keys) = g.poll(1.0, 0, &[0x10, 0x79]);
-    assert_eq!(keys, [0x10], "F10 is the overlay's, Shift alone the game's");
-    assert_eq!(g.rig.host.full_menus, 1);
-    assert!(!g.open(), "the quick sheet stays closed when the full menu takes over");
-    g.poll(1.1, 0, &[]);
-    let (_, keys) = g.poll(1.2, 0, &[0x79]);
-    assert!(keys.is_empty());
-    assert!(g.open(), "plain F10 is still the quick sheet");
-    assert_eq!(g.rig.host.full_menus, 1);
-}
-
-#[test]
-fn enter_on_all_settings_and_f10_in_one_poll_open_only_the_full_menu() {
-    let mut g = Game::new(GamePauseState::Playing, true);
-    g.poll(1.0, 0, &[0x79]);
-    g.poll(1.1, 0, &[]);
-    let mut t = 2.0;
-    while !g.rig.shell.full_menu_focused() {
-        assert!(t < 20.0, "Down reaches All Settings");
-        g.poll(t, 0, &[0x28]);
-        g.poll(t + 0.05, 0, &[]);
-        t += 0.1;
-    }
-    let (_, keys) = g.poll(t, 0, &[0x0D, 0x79]);
-    assert_eq!(g.rig.host.full_menus, 1);
-    assert!(!g.open(), "an F10 behind Enter never reopens the quick sheet");
-    assert!(keys.is_empty(), "the game sees neither key");
-}
-
-#[test]
-fn a_start_select_in_the_hand_off_poll_never_reopens_the_quick_sheet() {
-    let mut g = Game::new(GamePauseState::Playing, true);
-    let (pads, keys) = g.poll_pads(1.0, &[Some(MENU | VIEW)], &[0x10, 0x79]);
-    assert_eq!(g.rig.host.full_menus, 1);
-    assert!(!g.open(), "routing stops once the full menu is asked for");
-    assert_eq!((pads[0], keys), (Some(MENU | VIEW), vec![0x10]));
-}
-
-struct Host {
-    game: Game,
-    full: MenuProbe,
-    stood_down: bool,
-}
-
-impl Host {
-    fn poll(&mut self, t: f64, vks: &[u8]) {
-        let host = (pads_of(&[Some(0)]), keys_of(vks));
-        let (mut pads, mut keys) = (host.0, host.1.clone());
-        let overlay = live(true, self.full.open());
-        if overlay {
-            if std::mem::take(&mut self.stood_down) {
-                self.game.bridge = Bridge::seeded(&host.0, &host.1);
-            }
-            let g = &mut self.game;
-            g.rig.t = t;
-            g.rig.taken = g.rig.host.full_menus;
-            g.bridge.poll(&mut g.rig, &mut pads, &keys, g.pause, true);
-            g.bridge.filter_keys(&mut keys);
-        } else {
-            self.stood_down = true;
-        }
-        let handed = self.game.rig.handing_off() && self.full.hand_over();
-        self.game.rig.taken = self.game.rig.host.full_menus;
-        let (menu_pads, menu_keys) = menu_reads(handed, (&host.0, host.1.as_slice()), (&pads, keys.as_slice()));
-        self.full.poll(menu_held(menu_pads, menu_keys, overlay, self.full.open()));
-    }
-}
-
-#[test]
-fn shift_f10_held_into_the_full_menu_fires_nothing_there_and_fresh_presses_work_in_both_menus() {
-    let mut h = Host { game: Game::new(GamePauseState::Playing, true), full: MenuProbe::new(), stood_down: false };
-    h.poll(1.0, &[0x10, 0x79]);
-    assert_eq!(h.game.rig.host.full_menus, 1);
-    assert!(h.full.open() && !h.game.open());
-    assert!(crate::settings::legacy_open(), "the bridge stands down while the full menu is open");
-    h.poll(1.1, &[0x10, 0x79]);
-    h.poll(1.2, &[0x10, 0x79]);
-    assert!(h.full.open(), "Shift+F10 held across polls never closes the full menu");
-    h.poll(1.3, &[]);
-    assert!(h.full.open());
-    h.poll(1.4, &[0x79]);
-    assert!(!h.full.open(), "a fresh F10 closes the full menu");
-    assert!(!crate::settings::legacy_open());
-    h.poll(1.5, &[]);
-    h.poll(1.6, &[0x79]);
-    assert!(h.game.open() && !h.full.open(), "the next fresh F10 is the quick sheet's");
-    h.poll(1.7, &[]);
-    h.poll(1.8, &[0x79]);
-    assert!(!h.game.open() && !h.full.open());
-    assert_eq!(h.game.rig.host.full_menus, 1);
-}
-
-#[test]
 fn a_bridge_made_while_input_is_held_fires_nothing_until_it_is_let_go() {
     let mut g = Game::new(GamePauseState::Playing, true);
     g.bridge = Bridge::seeded(&pads_of(&[Some(MENU | VIEW)]), &keys_of(&[0x79]));
     let (pads, keys) = g.poll_pads(1.00, &[Some(MENU | VIEW)], &[0x79]);
-    assert!(!g.open(), "a held chord or F10 from the full menu does not open the sheet");
+    assert!(!g.open(), "a held chord or F10 does not open the sheet");
     assert_eq!((pads[0], keys), (Some(MENU | VIEW), vec![0x79]));
     g.poll_pads(1.10, &[Some(0)], &[]);
     g.poll(1.20, 0, &[0x79]);
     assert!(g.open(), "the next press is the overlay's");
-}
-
-#[test]
-fn the_quick_sheet_stands_down_while_the_full_menu_is_open() {
-    assert!(live(true, false));
-    assert!(!live(true, true), "never both menus at once");
-    assert!(!live(false, false));
 }
 
 #[test]
@@ -473,13 +363,13 @@ fn frontend_start_select_opens_the_sheet_and_f9_cycles_the_hud() {
 }
 
 #[test]
-fn frontend_f10_opens_only_the_quick_sheet_and_passes_start_through_when_closed() {
-    let mut h = Host { game: Game::new(GamePauseState::Loading, true), full: MenuProbe::new(), stood_down: false };
-    h.poll(0.0, &[]);
-    h.poll(0.1, &[0x79]);
-    assert!(h.game.open() && !h.full.open());
-    h.poll(0.2, &[]);
-    h.poll(0.3, &[0x79]);
-    assert!(!h.game.open() && !h.full.open());
-    assert_eq!(h.game.game_buttons(0.4, MENU), MENU);
+fn frontend_f10_opens_the_drawer_and_passes_start_through_when_closed() {
+    let mut g = Game::new(GamePauseState::Loading, true);
+    g.poll(0.0, 0, &[]);
+    g.poll(0.1, 0, &[0x79]);
+    assert!(g.open());
+    g.poll(0.2, 0, &[]);
+    g.poll(0.3, 0, &[0x79]);
+    assert!(!g.open());
+    assert_eq!(g.game_buttons(0.4, MENU), MENU);
 }

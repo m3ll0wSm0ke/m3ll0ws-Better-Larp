@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
+mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
@@ -27,9 +28,12 @@ mod poolfull;
 #[cfg(windows)]
 mod precompile;
 mod prompt_switch;
+mod rain;
 mod run;
 mod settings_schema;
 mod shader;
+mod shader_cert;
+mod bench_route;
 mod spawn_spot;
 mod subrender;
 mod thread_policy;
@@ -430,6 +434,9 @@ enum Command {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
+        /// Set only the shader heap, leaving the driver's disk cache unchanged.
+        #[arg(long, requires = "mb", conflicts_with_all = ["remove", "settings"])]
+        heap_only: bool,
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
@@ -442,6 +449,9 @@ enum Command {
         /// Additional driver profile settings offered by the launcher (ID=VALUE).
         #[arg(long = "set", value_name = "ID=VALUE", value_parser = nvprofile::parse_driver_setting, requires = "mb", conflicts_with = "remove")]
         settings: Vec<(u32, u32)>,
+        /// Internal marker set when self-elevated via Windows UAC to prevent re-elevation loops.
+        #[arg(long, hide = true)]
+        elevated: bool,
     },
     #[cfg(windows)]
     #[command(about = "Print the build this CPU should run: znver5, alderlake or x86-64-v3")]
@@ -449,6 +459,11 @@ enum Command {
     #[cfg(windows)]
     #[command(about = "Compile the host pipelines a cache's recipe catalog lists, in worker processes, into its packfile")]
     Precompile(precompile::Args),
+    #[command(about = "Produce or inspect VICCERT2 incremental shader translation certificates")]
+    ShaderCert {
+        #[command(subcommand)]
+        action: shader_cert::Action,
+    },
     #[command(about = "Print every setting the layer reads as canonical JSON")]
     SettingsSchema {
         #[arg(long)]
@@ -637,15 +652,43 @@ fn main() -> Result<()> {
             }
             larp_gpu::progress::init_from_env();
             larp_gpu::progress::emit("starting", 0, 0, "Starting engine...");
+            #[cfg(windows)]
+            let real_exe = std::env::current_exe().ok();
             // Establish the host name and all configuration seeds before a proxy DLL
             // or the NVIDIA probe can observe them in its initialization routine.
             let host = execute.then(host_name::apply);
+            let _settings_claim = larp_hle::settings::boot::ReleaseOnDrop;
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
                 mods::load_xinput()?;
             }
             #[cfg(windows)]
-            larp_hle::settings::shader_heap_is(nvprofile::startup_shader_heap(), nvprofile::running_heap_mb);
+            {
+                let startup_heap = nvprofile::startup_shader_heap();
+                larp_hle::settings::shader_heap_is(startup_heap, nvprofile::running_heap_mb);
+                if execute {
+                    match nvprofile::guard_startup_shader_heap(
+                        real_exe.as_deref(),
+                        startup_heap,
+                        &title_args,
+                    ) {
+                        nvprofile::StartupGuardOutcome::Continue => {}
+                        nvprofile::StartupGuardOutcome::Exit(code) => {
+                            drop(host);
+                            larp_hle::settings::boot::release_lock();
+                            larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
+                            std::process::exit(code);
+                        }
+                        nvprofile::StartupGuardOutcome::Relaunch => {
+                            drop(host);
+                            larp_hle::settings::boot::release_lock();
+                            larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
+                            let code = nvprofile::relaunch_and_wait(real_exe.as_deref());
+                            std::process::exit(code);
+                        }
+                    }
+                }
+            }
             let deferred = host.map(|host| {
                 // Load early mods before `advisor::check()` (which pulls in `nvapi64.dll` ->
                 // `winmm.dll` proxies like OptiScaler; loading mods first avoids re-entrant
@@ -673,16 +716,34 @@ fn main() -> Result<()> {
             larp_pipeline::catalog::merge(&inputs, &out).map(|stats| println!("{stats}"))
         }
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, force, exes, settings } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
+        Command::NvProfile {
+            mb,
+            heap_only,
+            remove,
+            force,
+            exes,
+            settings,
+            elevated,
+        } => {
+            let running = std::env::current_exe().ok();
+            let own = running
+                .as_deref()
+                .and_then(std::path::Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned());
             if remove {
                 nvprofile::remove(force)
             } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names, &settings)
+                let names = nvprofile::install_exe_names(running.as_deref(), &exes);
+                nvprofile::install_cli(
+                    running.as_deref(),
+                    mb,
+                    &names,
+                    &settings,
+                    heap_only,
+                    elevated,
+                )
             } else {
+                let names = nvprofile::exe_names(own.as_deref(), &exes);
                 nvprofile::status(&names)
             }
         }
@@ -693,6 +754,7 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Precompile(args) => precompile::run(&args),
+        Command::ShaderCert { action } => shader_cert::run(action),
         Command::SettingsSchema { json } => {
             if json {
                 print_settings_schema()
@@ -739,6 +801,63 @@ mod tests {
         let parsed = Cli::try_parse_from(["larp", "cpu-variant"]).unwrap();
         assert!(matches!(parsed.command, Command::CpuVariant));
         assert!(Cli::try_parse_from(["larp", "cpu-variant", "extra"]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_parses_mb_exes_and_hidden_elevated_flag() {
+        let parsed = Cli::try_parse_from(["larp-znver5.exe", "nv-profile", "--mb", "2048"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::NvProfile {
+                mb: Some(2048),
+                remove: false,
+                heap_only: false,
+                elevated: false,
+                ..
+            }
+        ));
+        let elev = Cli::try_parse_from([
+            "larp-znver5.exe", "nv-profile", "--mb", "2048", "--elevated", "--exe", "larp-znver5.exe",
+        ]).unwrap();
+        assert!(matches!(
+            elev.command,
+            Command::NvProfile { mb: Some(2048), remove: false, elevated: true, .. }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_heap_only_requires_mb_and_excludes_other_writes() {
+        let parsed = Cli::try_parse_from([
+            "larp.exe",
+            "nv-profile",
+            "--mb",
+            "2048",
+            "--heap-only",
+            "--elevated",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::NvProfile {
+                mb: Some(2048),
+                heap_only: true,
+                elevated: true,
+                ..
+            }
+        ));
+
+        for args in [
+            &["--heap-only"][..],
+            &["--heap-only", "--mb", "2048", "--remove"],
+            &["--heap-only", "--mb", "2048", "--set", "0x00AC8497=16384"],
+        ] {
+            let command = ["larp.exe", "nv-profile"]
+                .into_iter()
+                .chain(args.iter().copied());
+            assert!(Cli::try_parse_from(command).is_err(), "{args:?}");
+        }
     }
 
     #[test]

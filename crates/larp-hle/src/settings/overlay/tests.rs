@@ -4,7 +4,7 @@ use larp_game::settings::SETTINGS;
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::{HostError, SettingId, When as Takes};
 
-use super::super::{Opt, State, file, menu, overlay_style_classic, saved_classic};
+use super::super::{Opt, State, file, store};
 use super::{Link, apply, boot_from, fixed, kept_text, link, persist, upscaler_index};
 
 fn scratch(name: &str) -> PathBuf {
@@ -27,10 +27,10 @@ fn fresh(path: PathBuf) -> State {
             Opt { def, wanted, running: wanted, launch_value: None, queued: None, title: None, env: None }
         })
         .collect();
-    State { path, file, opts, menu: menu::Menu::default(), manager: None, live: true, applied: false }
+    State { path, file, opts, store: store::Store::default(), manager: None, live: true, applied: false }
 }
 
-fn change(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
+fn change(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostError> {
     let takes = apply(s, id, v)?;
     persist(s, id, v)?;
     Ok(takes)
@@ -46,6 +46,61 @@ fn wanted(s: &State, key: &str) -> Option<&'static str> {
 }
 
 #[test]
+fn restored_advanced_rows_use_the_engine_options_and_full_ranges() {
+    use larp_ingame_ui::settings::Rows;
+
+    let mut count = 0;
+    for id in SettingId::ALL
+        .into_iter()
+        .filter(|id| id.game_key().is_some())
+    {
+        let Link::Opt { key, picks } = link(id) else {
+            panic!("{id:?} must use the existing game option");
+        };
+        let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+        let spec = id.spec();
+        assert!(spec.advanced, "{key}");
+        assert_eq!(spec.when, super::takes(def.when), "{key}");
+        assert_eq!(picks[0], "", "{key}");
+        assert_eq!(spec.default, 0, "{key}");
+        assert!(
+            picks[1..]
+                .iter()
+                .copied()
+                .eq(def.choices.iter().map(|c| c.text)),
+            "{key}"
+        );
+        assert!(
+            Rows::for_tab(spec.home, true).as_slice().contains(&id),
+            "{key}"
+        );
+        assert!(
+            !Rows::for_tab(spec.home, false).as_slice().contains(&id),
+            "{key}"
+        );
+        for query in ["hdr", "renodx", "lut", "grade"]
+            .into_iter()
+            .filter(|_| key.starts_with("hdr_"))
+        {
+            assert!(
+                Rows::search(query, false).as_slice().contains(&id),
+                "{key}: {query}"
+            );
+        }
+        count += 1;
+    }
+    assert_eq!(count, 27);
+
+    let path = scratch("full-hdr-range").join("settings.ini");
+    let mut state = fresh(path.clone());
+    let id = SettingId::HdrExposure;
+    let highest = (id.spec().options.len() - 1) as u16;
+    assert!(highest > u16::from(u8::MAX));
+    assert_eq!(change(&mut state, id, highest), Ok(Takes::Now));
+    assert_eq!(boot_from(&fresh(path)).known(id), Some(highest));
+}
+
+#[test]
 fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
     let path = scratch("round-trip").join("settings.ini");
     let mut s = fresh(path.clone());
@@ -57,6 +112,7 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
     assert_eq!(change(&mut s, SettingId::RtQuality, 1), Ok(Takes::Start));
     assert_eq!(change(&mut s, SettingId::BootHint, value::OFF), Ok(Takes::Now));
     assert_eq!(change(&mut s, SettingId::PerfHud, value::HUD_EXPANDED), Ok(Takes::Now));
+    assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Medium);
 
     let ini = kept(&path, "settings.ini");
     assert!(ini.lines().any(|l| l.trim() == "frame_rate = 60"), "{ini}");
@@ -71,9 +127,55 @@ fn a_change_is_applied_kept_in_the_files_and_read_back_at_the_next_start() {
     assert_eq!(next.get(SettingId::RtQuality), 1);
     assert_eq!(next.get(SettingId::BootHint), value::OFF);
     assert_eq!(next.get(SettingId::PerfHud), value::HUD_EXPANDED);
+    change(&mut s, SettingId::PerfHud, value::HUD_COMPACT).unwrap();
+    assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Small);
     change(&mut s, SettingId::PerfHud, value::HUD_OFF).unwrap();
+    assert_eq!(larp_gpu::overlay::perf::size(), larp_gpu::overlay::perf::Size::Off);
     assert!(kept(&s.path, "menu_style.ini").contains("overlay_hud = off"));
     assert_eq!(boot_from(&fresh(s.path.clone())).known(SettingId::PerfHud), Some(value::HUD_OFF));
+}
+
+#[test]
+fn ds_ps5_feel_round_trips_registry_f10_and_startup_environment() {
+    use super::super::lmb_config::{LmbDocument, StartupEnv, build_startup_plan, read_menu_values};
+    use larp_settings_core::registry::{Backend, PresetScope, SettingId as CoreId, When, setting};
+
+    let def = setting(CoreId::DsPs5Feel);
+    let id = SettingId::DsPs5Feel;
+    let canon = id.canon().unwrap();
+    assert_eq!((def.section, def.key, def.default), (canon.section, canon.key, "auto"));
+    assert_eq!(def.when, When::Restart);
+    assert_eq!(def.preset_scope, PresetScope::UserPersonal);
+    assert_eq!(def.backend, Backend::Engine("LARP_DS_PS5_FEEL"));
+    let path = scratch("ds-ps5-feel").join("settings.ini");
+    for (index, (token, env)) in canon.tokens.iter().zip([None, Some("1"), Some("0")]).enumerate() {
+        let index = u16::try_from(index).unwrap();
+        assert!(def.accepts(token));
+        let mut state = fresh(path.clone());
+        let mut doc = LmbDocument::from_file_text("");
+        assert_eq!(apply(&mut state, id, index), Ok(Takes::Start));
+        let edit = super::stage_lmb_persist(&mut state, id, index).unwrap();
+        super::apply_pending_lmb_edit(&mut doc, edit, false);
+
+        let reloaded = LmbDocument::from_file_text(&doc.to_file_text());
+        assert_eq!(reloaded.get_str(canon.section, canon.key).as_deref(), Some(*token));
+        let mut reboot = fresh(path.clone());
+        for (key, value) in read_menu_values(&reloaded) {
+            store::set_cached_value(&mut reboot, &key, Some(&value));
+        }
+        assert_eq!(boot_from(&reboot).known(id), Some(index), "{token}");
+
+        let plan = build_startup_plan(&reloaded, false);
+        let vars = plan.resolve(|_| false);
+        let exported = vars.iter().find_map(|v| match v {
+            StartupEnv::Menu("LARP_DS_PS5_FEEL", value) => Some(value.as_str()),
+            _ => None,
+        });
+        assert_eq!(exported, env);
+        if let Some(value) = env {
+            assert_eq!(kept_text(canon.key, Some(Some(value.to_owned())), None).as_deref(), Some(*token));
+        }
+    }
 }
 
 #[test]
@@ -110,7 +212,7 @@ fn ray_reconstruction_rides_on_dlss_and_is_refused_without_it() {
 fn an_option_the_environment_fixes_is_refused_and_left_alone() {
     let path = scratch("env").join("settings.ini");
     let mut s = fresh(path.clone());
-    s.menu.lock_policy.benchmark = true;
+    s.store.lock_policy.benchmark = true;
     let o = s.opts.iter().position(|o| o.def.key == "frame_rate").expect("frame_rate");
     s.opts[o].env = Some(("120".to_owned(), 120.0));
     assert_eq!(apply(&mut s, SettingId::Refresh, 1), Err(HostError::Rejected));
@@ -136,33 +238,40 @@ fn an_out_of_range_value_is_refused_and_a_failed_write_is_reported() {
 
 #[test]
 fn the_streamline_row_keeps_fg_backend_and_leaves_the_frame_generator_alone() {
+    const AUTO: u16 = 0;
+    const STREAMLINE: u16 = 2;
+    const NGX: u16 = 3;
     let path = scratch("streamline").join("settings.ini");
     let mut s = fresh(path.clone());
-    assert_eq!(change(&mut s, SettingId::StreamlineFg, value::ON), Ok(Takes::Start));
+    assert_eq!(change(&mut s, SettingId::StreamlineFg, STREAMLINE), Ok(Takes::Start));
     assert!(kept(&path, "menu_style.ini").lines().any(|l| l.trim() == "fg_backend = streamline"));
     assert_eq!(wanted(&s, "frame_generator"), None, "the frame generator is never written");
-    assert_eq!(boot_from(&fresh(path.clone())).known(SettingId::StreamlineFg), Some(value::ON));
+    assert_eq!(boot_from(&fresh(path.clone())).known(SettingId::StreamlineFg), Some(STREAMLINE));
 
-    assert_eq!(change(&mut s, SettingId::StreamlineFg, value::OFF), Ok(Takes::Start));
+    assert_eq!(change(&mut s, SettingId::StreamlineFg, AUTO), Ok(Takes::Start));
     assert!(!kept(&path, "menu_style.ini").contains("fg_backend"));
     assert_eq!(wanted(&s, "frame_generator"), None);
-    assert_eq!(boot_from(&fresh(path.clone())).known(SettingId::StreamlineFg), Some(value::OFF));
+    assert_eq!(boot_from(&fresh(path.clone())).known(SettingId::StreamlineFg), Some(AUTO));
 
-    menu::write_value(&mut s, "fg_backend", Some("ngx")).expect("ngx");
+    store::write_value(&mut s, "fg_backend", Some("ngx")).expect("ngx");
     assert_eq!(
         boot_from(&fresh(path)).known(SettingId::StreamlineFg),
-        Some(value::OFF),
-        "explicit NGX does not request Streamline"
+        Some(NGX),
+        "explicit NGX maps to NVIDIA NGX"
     );
 }
 
 #[test]
 fn values_the_sheet_cannot_show_stay_custom_and_layer_defaults_show_at_boot() {
     let path = scratch("boot").join("settings.ini");
-    std::fs::write(&path, "frame_rate = 40\nupscaler_mode = ultra performance\n").expect("settings.ini");
+    std::fs::write(&path, "frame_rate = 90\nupscaler_mode = ultra performance\n").expect("settings.ini");
     let boot = boot_from(&fresh(path));
-    assert_eq!(boot.known(SettingId::Refresh), None, "40 FPS has no row and is kept as is");
-    assert_eq!(boot.known(SettingId::UpscaleQuality), None, "ultra performance has no row and is kept as is");
+    assert_eq!(boot.known(SettingId::Refresh), None, "90 FPS has no row and is kept as is");
+    assert_eq!(boot.known(SettingId::UpscaleQuality), Some(5), "ultra performance has its own row choice");
+    let uq_path = scratch("boot-uq").join("settings.ini");
+    std::fs::write(&uq_path, "upscaler_mode = ultra quality\n").expect("settings.ini");
+    let uq_boot = boot_from(&fresh(uq_path));
+    assert_eq!(uq_boot.known(SettingId::UpscaleQuality), Some(3), "ultra quality maps to F10 Ultra Quality instead of downgrading");
     assert_eq!(boot.label(SettingId::Refresh), larp_ingame_ui::settings::CUSTOM);
 
     let empty = boot_from(&fresh(scratch("boot-empty").join("settings.ini")));
@@ -175,76 +284,27 @@ fn values_the_sheet_cannot_show_stay_custom_and_layer_defaults_show_at_boot() {
 fn unset_hud_starts_compact_unless_a_counter_size_was_selected() {
     use super::inherited_hud;
     assert_eq!(inherited_hud(None), value::HUD_COMPACT);
-    for (s, mode) in [("0", value::HUD_OFF), ("off", value::HUD_OFF), ("mini", value::HUD_COMPACT), ("1", value::HUD_EXPANDED)] {
-        assert_eq!(inherited_hud(Some(s)), mode);
+    for (s, mode) in [
+        ("0", value::HUD_OFF),
+        ("off", value::HUD_OFF),
+        ("mini", value::HUD_COMPACT),
+        ("small", value::HUD_COMPACT),
+        ("compact", value::HUD_COMPACT),
+        ("1", value::HUD_EXPANDED),
+        ("medium", value::HUD_EXPANDED),
+        ("expanded", value::HUD_EXPANDED),
+        ("detail", value::HUD_EXPANDED),
+        ("detailed", value::HUD_EXPANDED),
+        ("full", value::HUD_EXPANDED),
+    ] {
+        assert_eq!(inherited_hud(Some(s)), mode, "{s:?}");
     }
-}
-
-#[test]
-fn the_menu_style_is_kept_in_settings_ini_and_read_back_both_ways() {
-    let path = scratch("style").join("settings.ini");
-    let mut s = fresh(path.clone());
-    assert!(!overlay_style_classic(&s), "quick is the default");
-    assert_eq!(boot_from(&s).known(SettingId::MenuStyle), Some(value::STYLE_QUICK));
-
-    assert_eq!(change(&mut s, SettingId::MenuStyle, value::STYLE_CLASSIC), Ok(Takes::Now));
-    assert!(kept(&path, "settings.ini").lines().any(|l| l.trim() == "overlay_style = classic"));
-    assert!(larp_gpu::overlay::ingame::classic(), "F10 goes to the full menu at once");
-    let next = fresh(path.clone());
-    assert!(overlay_style_classic(&next));
-    assert_eq!(boot_from(&next).known(SettingId::MenuStyle), Some(value::STYLE_CLASSIC));
-
-    assert_eq!(change(&mut s, SettingId::MenuStyle, value::STYLE_QUICK), Ok(Takes::Now));
-    let ini = kept(&path, "settings.ini");
-    assert!(ini.lines().any(|l| l.trim() == "overlay_style = quick"), "{ini}");
-    assert!(!ini.contains("classic"), "{ini}");
-    assert!(!larp_gpu::overlay::ingame::classic());
-    assert!(!overlay_style_classic(&fresh(path)));
-    assert_eq!(apply(&mut s, SettingId::MenuStyle, 2), Err(HostError::Rejected));
-
-    for style in ["classic", "new"] {
-        let mut full = fresh(s.path.clone());
-        menu::set_value(&mut full, "style", Some(style));
-        change(&mut full, SettingId::MenuStyle, value::STYLE_CLASSIC).unwrap();
-        full.menu.open = true;
-        menu::step(&mut full, menu::CONFIRM, true, &[]);
-        assert!(full.menu.open_quick, "{style} must request an immediate handoff");
-        assert!(!overlay_style_classic(&full));
-        full.menu.open_quick = false;
-        menu::step(&mut full, menu::RESET, true, &[]);
-        assert!(!full.menu.open_quick, "reset must leave the full menu open");
-        menu::step(&mut full, menu::CONFIRM, true, &[]);
-        assert!(full.menu.open_quick, "confirm on Quick must hand off");
-        menu::close(&mut full);
-    }
-
-    for (text, classic) in [("overlay_style = classic", true), ("overlay_style = default", false), ("overlay_style = sideways", false)] {
-        assert_eq!(saved_classic(&file::File::parse(text)), classic, "{text}");
-    }
-}
-
-#[test]
-fn the_legacy_switch_beats_a_saved_quick_style() {
-    use larp_gpu::overlay::ingame::classic_style;
-    assert!(classic_style(true, false), "LARP_OVERLAY_LEGACY=1 over a saved quick");
-    assert!(classic_style(true, true));
-    assert!(classic_style(false, true), "a saved classic");
-    assert!(!classic_style(false, false), "quick by default");
-}
-
-#[test]
-fn the_full_menu_opens_with_what_is_held_spent() {
-    let mut s = fresh(scratch("full").join("settings.ini"));
-    s.menu.open = true;
-    menu::open_full(&mut s);
-    assert_eq!(s.menu.held, !0, "keys and buttons held into the handoff fire nothing in the full menu");
-    assert!(s.menu.open, "asking again keeps one menu open");
 }
 
 #[test]
 fn every_frame_generation_multiplier_has_a_quick_row_and_is_kept() {
     for (row, text) in ["off", "2x", "3x", "4x", "5x", "6x"].into_iter().enumerate() {
-        let shown = u8::try_from(row).expect("row");
+        let shown = u16::try_from(row).expect("row");
         let path = scratch(&format!("fg-boot-{text}")).join("settings.ini");
         std::fs::write(&path, format!("frame_generation = {text}\n")).expect("settings.ini");
         assert_eq!(boot_from(&fresh(path)).known(SettingId::FrameGen), Some(shown), "{text}");
@@ -259,7 +319,7 @@ fn every_frame_generation_multiplier_has_a_quick_row_and_is_kept() {
 
 #[test]
 fn thirty_and_240_fps_have_rows_and_unlisted_caps_stay_custom() {
-    for (text, shown) in [("frame_rate = 30", Some(value::FPS_30)), ("frame_rate = 40", None), ("frame_rate = 240", Some(value::FPS_240))] {
+    for (text, shown) in [("frame_rate = 30", Some(value::FPS_30)), ("frame_rate = 40", Some(value::FPS_40)), ("frame_rate = 90", None), ("frame_rate = 240", Some(value::FPS_240))] {
         let path = scratch("caps").join("settings.ini");
         std::fs::write(&path, text).expect("settings.ini");
         assert_eq!(boot_from(&fresh(path)).known(SettingId::Refresh), shown, "{text}");
@@ -281,8 +341,8 @@ fn sl_in_the_environment_reads_as_streamline_and_a_saved_sl_stays_custom() {
 
     let path = scratch("sl").join("settings.ini");
     let mut s = fresh(path.clone());
-    for (saved, shown) in [("sl", None), ("SL", None), ("streamline", Some(value::ON)), ("ngx", Some(value::OFF))] {
-        menu::write_value(&mut s, "fg_backend", Some(saved)).expect("fg_backend");
+    for (saved, shown) in [("sl", None), ("SL", None), ("streamline", Some(2)), ("ngx", Some(3))] {
+        store::write_value(&mut s, "fg_backend", Some(saved)).expect("fg_backend");
         let boot = boot_from(&fresh(path.clone()));
         assert_eq!(boot.known(SettingId::StreamlineFg), shown, "a saved {saved:?} shows what the launcher starts");
     }
@@ -292,7 +352,7 @@ fn pad_chord_with_env(value: &str) -> (larp_ingame_ui::Settings, bool, Result<Ta
     const VAR: &str = "LARP_OVERLAY_PAD_CHORD";
     let mut s = fresh(scratch("pad-chord-env").join("settings.ini"));
     unsafe { std::env::set_var(VAR, value) };
-    s.menu.lock_policy.launch = true;
+    s.store.lock_policy.launch = true;
     let seen = (boot_from(&s), fixed(&s, SettingId::PadChord), apply(&mut s, SettingId::PadChord, value::ON));
     unsafe { std::env::remove_var(VAR) };
     seen
@@ -328,7 +388,7 @@ fn the_pad_chord_starts_on_round_trips_live_and_the_environment_overrides_it() {
 #[test]
 fn rows_the_environment_fixes_are_reported_fixed() {
     let mut s = fresh(scratch("fixed").join("settings.ini"));
-    s.menu.lock_policy.benchmark = true;
+    s.store.lock_policy.benchmark = true;
     for id in [SettingId::Refresh, SettingId::Upscaler, SettingId::RayReconstruction] {
         assert!(!fixed(&s, id), "{id:?}");
     }
@@ -349,7 +409,7 @@ fn dlss_auto_and_all_four_presets_round_trip_through_menu_style() {
     assert_eq!(boot_from(&s).label(id), "Auto");
 
     for (i, preset) in ["j", "k", "l", "m"].into_iter().enumerate() {
-        let v = i as u8 + 1;
+        let v = i as u16 + 1;
         assert_eq!(change(&mut s, id, v), Ok(Takes::Reset));
         let menu_file = kept(&path, "menu_style.ini");
         assert!(menu_file.lines().any(|l| l.trim() == format!("dlss_preset = {preset}")), "{menu_file}");
@@ -377,7 +437,7 @@ fn an_unset_upscaler_shows_the_effective_backend_and_a_configured_choice_stays_e
     assert_eq!(upscaler_index(dlss::FSR), Some(1));
     assert_eq!(upscaler_index(dlss::XESS), Some(2));
     assert_eq!(upscaler_index(dlss::OWN), Some(3));
-    assert_eq!(upscaler_index(dlss::DITTO), None, "DittoSR has no row and shows as Custom");
+    assert_eq!(upscaler_index(dlss::DITTO), Some(5), "DittoSR has its own row");
 
     let s = fresh(scratch("fallback").join("settings.ini"));
     let effective = upscaler_index(dlss::effective_upscaler());
@@ -444,7 +504,7 @@ fn texture_detail_motion_blur_and_the_rr_mode_round_trip_through_settings_ini() 
 fn texture_detail_and_the_rr_mode_fixed_by_the_environment_are_refused() {
     let path = scratch("quick-env").join("settings.ini");
     let mut s = fresh(path.clone());
-    s.menu.lock_policy.benchmark = true;
+    s.store.lock_policy.benchmark = true;
     for (key, id, env, v) in [
         ("texture_detail", SettingId::TextureDetail, ("1", 1.0), 2),
         ("rr_mode", SettingId::RrMode, ("0.5", 0.5), 1),
@@ -487,15 +547,17 @@ fn motion_blur_preserves_strength_when_off_and_replaces_a_seeded_scale() {
 #[test]
 fn hdr_peak_offers_100_nit_steps_and_keeps_a_custom_peak_until_the_row_is_moved() {
     let Link::Opt { key, picks } = link(SettingId::HdrPeak) else { panic!("the HDR peak row is a settings option") };
-    assert_eq!(picks.to_vec(), (4..=100).map(|hundreds| (hundreds * 100).to_string()).collect::<Vec<_>>());
+    let stops: Vec<String> = (4..=100).map(|hundreds| (hundreds * 100).to_string()).chain(["display".to_owned()]).collect();
+    assert_eq!(picks.to_vec(), stops);
     let def = SETTINGS.iter().find(|d| d.key == key).expect("hdr_peak_nits");
     let labels = SettingId::HdrPeak.spec().options;
     assert_eq!(labels.len(), picks.len());
     for (pick, label) in picks.iter().zip(labels) {
         assert!(def.choices.iter().any(|c| c.text == *pick), "{pick} is a settings choice");
-        assert_eq!(*label, format!("{pick} nits"));
+        let expected = if *pick == "display" { "Display".to_owned() } else { format!("{pick} nits") };
+        assert_eq!(*label, expected);
     }
-    assert_eq!(labels[usize::from(SettingId::HdrPeak.spec().default)], "1000 nits");
+    assert_eq!(labels[usize::from(SettingId::HdrPeak.spec().default)], "Display");
 
     let path = scratch("hdr-peak-1300").join("settings.ini");
     std::fs::write(&path, "hdr_peak_nits = 1300\n").expect("settings.ini");
@@ -504,7 +566,8 @@ fn hdr_peak_offers_100_nit_steps_and_keeps_a_custom_peak_until_the_row_is_moved(
     let path = scratch("hdr-peak-custom").join("settings.ini");
     std::fs::write(&path, "hdr_peak_nits = 1350\n").expect("settings.ini");
     let mut s = fresh(path.clone());
-    assert_eq!(boot_from(&s).known(SettingId::HdrPeak), Some(9), "1350 shows the nearest stop and is kept as is");
+    assert_eq!(boot_from(&s).known(SettingId::HdrPeak), None, "1350 stays custom instead of snapping");
+    assert_eq!(super::custom_label(&s, SettingId::HdrPeak).map(|l| l.as_str().to_owned()).as_deref(), Some("1350 nits"));
     assert_eq!(change(&mut s, SettingId::Refresh, value::FPS_60), Ok(Takes::Now));
     assert!(kept(&path, "settings.ini").lines().any(|l| l.trim() == "hdr_peak_nits = 1350"));
     assert_eq!(change(&mut s, SettingId::HdrPeak, 8), Ok(Takes::Now));
@@ -514,8 +577,7 @@ fn hdr_peak_offers_100_nit_steps_and_keeps_a_custom_peak_until_the_row_is_moved(
 }
 
 #[test]
-fn launcher_values_outside_the_old_native_lists_still_seed_their_rows() {
-    use crate::native_settings::catalog::{NativeRowId, ROWS, cell_round_trip};
+fn launcher_values_outside_the_old_lists_still_seed_their_rows() {
     use super::super::lmb_config::{LmbDocument, set_game_setting, set_menu_value};
     use super::shown;
     let mut doc = LmbDocument::new();
@@ -526,15 +588,20 @@ fn launcher_values_outside_the_old_native_lists_still_seed_their_rows() {
     let state = reloaded(&path, &doc.serialize());
     for (id, expected) in [(SettingId::ControlPreset, 2), (SettingId::DlssPreset, 1), (SettingId::HdrPeak, 11)] {
         assert_eq!(shown(&state, id), Some(expected), "{id:?}");
-        let row = ROWS.iter().find(|row| row.id == NativeRowId::Setting(id)).expect("native row");
-        let native = (0..row.option_count()).find(|&i| cell_round_trip(row, i) == Some(expected));
-        assert!(native.is_some(), "{id:?} choice {expected} has a native option");
     }
     assert_eq!(boot_from(&state).known(SettingId::HdrPeak), Some(11));
-    for (peak, stop) in [("1525", 11), ("4100", 37), ("10000", 96), ("150", 0)] {
+    for (peak, stop) in [("1525", None), ("4100", Some(37)), ("10000", Some(96)), ("150", None)] {
         let path = scratch("hdr-peak-off-grid").join("settings.ini");
         std::fs::write(&path, format!("hdr_peak_nits = {peak}\n")).expect("settings.ini");
-        assert_eq!(shown(&fresh(path), SettingId::HdrPeak), Some(stop), "{peak}");
+        let s = fresh(path);
+        assert_eq!(shown(&s, SettingId::HdrPeak), stop, "{peak}");
+        if stop.is_none() {
+            assert_eq!(
+                super::custom_label(&s, SettingId::HdrPeak).map(|l| l.as_str().to_owned()),
+                Some(format!("{peak} nits")),
+                "{peak}"
+            );
+        }
     }
 }
 
@@ -630,32 +697,6 @@ fn v070_2560x1080_preset_m_dlss_rr_paper_white_and_lmb_unlock_semantics() {
     unsafe { std::env::remove_var(var_name) };
 }
 
-fn write_lmb(doc: &mut super::super::lmb_config::LmbDocument, id: SettingId, value: usize) {
-    use super::super::lmb_config::{set_control_entry, set_game_setting, set_menu_value};
-    use super::{MOTION_BLUR, MOTION_BLUR_SCALE, UPSCALER, UPSCALERS, blur_choice};
-    match link(id) {
-        Link::Opt { key, picks } => set_game_setting(doc, key, picks[value]),
-        Link::MotionBlur => {
-            let (enabled, scale) = blur_choice(value).unwrap();
-            set_game_setting(doc, MOTION_BLUR, enabled);
-            if let Some(scale) = scale {
-                set_game_setting(doc, MOTION_BLUR_SCALE, scale);
-            }
-        }
-        Link::Upscaler => set_game_setting(doc, UPSCALER, UPSCALERS[value]),
-        Link::RayReconstruction => set_game_setting(doc, UPSCALER, if value == 0 { "dlss" } else { "dlss-rr" }),
-        Link::Kept { key, values, .. } => {
-            let text = values[value];
-            set_menu_value(doc, key, (!text.is_empty()).then_some(text));
-        }
-        Link::MenuStyle => set_menu_value(doc, "overlay_style", Some(if value == 0 { "quick" } else { "full" })),
-        Link::KbmEnabled | Link::KeyboardDriving => {
-            let key = if id == SettingId::KbmEnabled { "enabled" } else { "keyboard_driving" };
-            set_control_entry(doc, key, Some(if value == 0 { "0" } else { "1" }));
-        }
-    }
-}
-
 fn reloaded(path: &Path, text: &str) -> State {
     use super::super::lmb_config::{LmbDocument, read_game_settings, read_menu_values};
     use super::pick_of;
@@ -664,10 +705,6 @@ fn reloaded(path: &Path, text: &str) -> State {
     let ini: String = values.iter().filter(|(_, value)| !value.is_empty()).map(|(key, value)| format!("{key} = {value}\n")).collect();
     std::fs::write(path.with_file_name("menu_style.ini"), ini).unwrap();
     let mut state = fresh(path.to_path_buf());
-    let style = reloaded.get_str("ui", "overlay_style").unwrap_or_default();
-    if !style.is_empty() {
-        state.file = file::File::parse(&format!("overlay_style = {style}"));
-    }
     for (key, text) in read_game_settings(&reloaded) {
         let index = state.opts.iter().position(|opt| opt.def.key == key).unwrap();
         state.opts[index].wanted = pick_of(&state, index, Some(&text)).unwrap_or_else(|_| {
@@ -678,99 +715,49 @@ fn reloaded(path: &Path, text: &str) -> State {
 }
 
 #[test]
-fn every_native_row_and_choice_round_trips_through_lmb_toml() {
-    use crate::native_settings::catalog::{NativeRowId, ROWS, cell_round_trip};
-    use super::super::lmb_config::{LmbDocument, read_controls_entries};
-    use super::shown;
-
-    let path = scratch("toml-parity").join("settings.ini");
-    for row in ROWS {
-        let NativeRowId::Setting(id) = row.id else { continue };
-        let choices = (0..).map_while(|index| row.option_label(index).map(|_| {
-            cell_round_trip(row, index).expect("native option can pass through its cell")
-        }));
-        for expected in choices {
-            let mut doc = LmbDocument::new();
-            let value = usize::from(expected);
-            write_lmb(&mut doc, id, value);
-            if matches!(link(id), Link::KbmEnabled | Link::KeyboardDriving) {
-                let key = if id == SettingId::KbmEnabled { "enabled" } else { "keyboard_driving" };
-                let (controls, _) = read_controls_entries(&LmbDocument::parse(&doc.serialize()));
-                assert_eq!(controls[key], value.to_string(), "{id:?}");
-                continue;
-            }
-            let state = reloaded(&path, &doc.serialize());
-            assert_eq!(shown(&state, id), Some(expected), "{id:?}, choice {value}\n{}", doc.serialize());
-        }
+fn a_sparse_unified_file_shows_quality_and_saved_modes_show_their_rows() {
+    for (lmb, row) in [
+        ("", 2),
+        ("[graphics]\nupscaler = \"dlss\"\n", 2),
+        ("[graphics]\nupscaler_mode = \"perf\"\n", 0),
+        ("[graphics]\nupscaler_mode = \"ultra-quality\"\n", 3),
+    ] {
+        let state = reloaded(&scratch("sparse-upscale-quality").join("settings.ini"), lmb);
+        assert_eq!(boot_from(&state).known(SettingId::UpscaleQuality), Some(row), "{lmb:?}");
     }
 }
 
 #[test]
-fn a_native_row_edit_goes_through_h3_into_lmb_toml_and_reads_back() {
-    use crate::native_settings::catalog::NativeValue;
-    use crate::native_settings::rows::Backend;
-    use crate::native_settings::rows::tests::commit_through_h3;
-    use larp_ingame_ui::Settings;
-    use super::super::lmb_config::update_atomic;
-    use super::shown;
-
-    struct Toml {
-        state: State,
-        lmb: PathBuf,
+fn an_unlisted_launcher_fps_cap_shows_custom_and_survives_an_unrelated_f10_edit() {
+    use super::super::lmb_config::{LmbDocument, read_game_settings};
+    use super::{apply_pending_lmb_edit, shown, stage_lmb_persist};
+    const LMB: &str = "[display]\nframe_rate = 90\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"quality\"\n";
+    let mut state = fresh(scratch("fps-cap-90").join("settings.ini"));
+    for (key, text) in read_game_settings(&LmbDocument::parse(LMB)) {
+        let o = state.opts.iter_mut().find(|o| o.def.key == key).expect("option");
+        assert!(super::super::take_saved(o, &text), "{key} = {text}");
     }
-
-    impl Backend for Toml {
-        fn commit(&mut self, id: SettingId, choice: u8) -> Result<Takes, HostError> {
-            let takes = apply(&mut self.state, id, choice)?;
-            update_atomic(&self.lmb, |doc| write_lmb(doc, id, usize::from(choice))).map_err(|_| HostError::Io)?;
-            Ok(takes)
-        }
-
-        fn current(&self, id: SettingId) -> Option<u8> {
-            shown(&self.state, id)
-        }
-
-        fn fixed(&self, id: SettingId) -> bool {
-            fixed(&self.state, id)
-        }
-
-        fn snapshot(&self) -> Option<Settings> {
-            Some(boot_from(&self.state))
-        }
-
-        fn timing(&self, id: SettingId) -> Takes {
-            super::timing(&self.state, id)
-        }
-
-        fn preset(&self) -> Option<u8> {
-            None
-        }
-
-        fn commit_preset(&mut self, _: u8) -> Result<Takes, HostError> {
-            Err(HostError::Unavailable)
-        }
+    for opt in &mut state.opts {
+        opt.running = opt.wanted;
     }
+    let frame_rate = state.opts.iter().position(|o| o.def.key == "frame_rate").expect("frame_rate");
+    state.opts[frame_rate].title = Some(60.0);
+    assert_eq!(shown(&state, SettingId::Refresh), None, "90 FPS has no row and shows as custom, not the title's cap");
+    assert_eq!(super::super::startup_frame_rate(&state.opts), Some(90));
 
-    let dir = scratch("native-h3");
-    let ini = dir.join("settings.ini");
-    let mut backend = Toml { state: fresh(ini.clone()), lmb: dir.join("lmb.toml") };
-    for (id, edited, expected) in [
-        (SettingId::PerfHud, NativeValue::Index(2), value::HUD_EXPANDED),
-        (SettingId::SharpenMode, NativeValue::Index(1), value::SHARPEN_CAS),
-        (SettingId::HdrBrightness, NativeValue::Float(1.5), value::HDR_BRIGHTNESS_NEUTRAL + 10),
-        (SettingId::PadFirstPerson, NativeValue::Index(2), value::PAD_FIRST_PERSON_GRIP),
-    ] {
-        let (result, choice, info, _) = commit_through_h3(id, edited, &mut backend);
-        assert_eq!((result, choice, info), (Ok(Takes::Now), Some(expected), 1), "{id:?}");
-    }
-    let saved = std::fs::read_to_string(dir.join("lmb.toml")).expect("H3 wrote lmb.toml");
-    let state = reloaded(&ini, &saved);
-    assert_eq!(shown(&state, SettingId::PerfHud), Some(value::HUD_EXPANDED), "{saved}");
-    assert_eq!(shown(&state, SettingId::SharpenMode), Some(value::SHARPEN_CAS), "{saved}");
-    assert_eq!(shown(&state, SettingId::HdrBrightness), Some(value::HDR_BRIGHTNESS_NEUTRAL + 10), "{saved}");
-    assert_eq!(shown(&state, SettingId::PadFirstPerson), Some(value::PAD_FIRST_PERSON_GRIP), "{saved}");
-    assert_eq!(larp_gpu::sharpen::mode(), larp_gpu::sharpen::Mode::Cas);
-    assert!((larp_gpu::tonemap::brightness() - 1.5).abs() < 1e-6);
+    assert!(apply(&mut state, SettingId::UpscaleQuality, 0).is_ok());
+    let edit = stage_lmb_persist(&mut state, SettingId::UpscaleQuality, 0).expect("staged");
+    let mut doc = LmbDocument::parse(LMB);
+    apply_pending_lmb_edit(&mut doc, edit, false);
+    let saved = LmbDocument::parse(&doc.serialize());
+    assert_eq!(saved.get_i64("display", "frame_rate"), Some(90));
+    assert_eq!(saved.get_str("graphics", "upscaler_mode").as_deref(), Some("perf"));
+    assert_eq!(state.opts[frame_rate].written(), Some(90.0), "the cap still applies after the edit");
+
+    assert!(apply(&mut state, SettingId::Refresh, value::FPS_60).is_ok());
+    assert_eq!(shown(&state, SettingId::Refresh), Some(value::FPS_60));
+    let sixty = state.opts[frame_rate].def.choices.iter().position(|c| c.value == 60.0);
+    assert_eq!(state.opts[frame_rate].queued, Some(sixty), "the 60 FPS pick waits for the live apply");
 }
 
 #[test]
@@ -810,7 +797,7 @@ fn launch_seeds_allow_live_edits_and_only_configured_locks_refuse_them() {
         return;
     };
     let mut state = fresh(scratch("launch-seeds").join("settings.ini"));
-    state.menu.lock_policy = super::extra::LockPolicy::startup();
+    state.store.lock_policy = super::extra::LockPolicy::startup();
     for opt in &mut state.opts { opt.env = super::super::env(opt.def); }
     for (var, _, id, value) in vars {
         if mode == "overrides" { super::extra::record_override(var); }
@@ -818,7 +805,7 @@ fn launch_seeds_allow_live_edits_and_only_configured_locks_refuse_them() {
             "seeds" => None,
             "benchmark" => Some("Locked by benchmark"),
             "launch" => Some("Locked by launch flag"),
-            _ => Some("Locked by [overrides]"),
+            _ => Some("Overridden by [overrides]"),
         };
         assert_eq!(super::lock_reason(&state, id).map(|reason| reason.label()), expected, "{id:?}");
         if mode == "seeds" {
@@ -843,7 +830,101 @@ fn launch_seeds_allow_live_edits_and_only_configured_locks_refuse_them() {
 }
 
 #[test]
+fn beer_rr_enables_and_saves_dlss_prerequisites_together() {
+    use super::super::lmb_config::{self, LmbDocument};
+    use larp_ingame_ui::OverlayHost;
+
+    const CHILD: &str = "LARP_TEST_BEER_RR";
+    if std::env::var_os(CHILD).is_none() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "settings::overlay::tests::beer_rr_enables_and_saves_dlss_prerequisites_together",
+        ])
+        .env(CHILD, "1");
+        for var in [
+            "LARP_LOCK_ENV",
+            "LARP_UPSCALER",
+            "LARP_DLSS_RR",
+            "LARP_RR_RAW",
+            "LARP_RT_ULTRA",
+        ] {
+            cmd.env_remove(var);
+        }
+        assert!(cmd.status().unwrap().success());
+        return;
+    }
+
+    let dir = scratch("beer-rr");
+    let path = dir.join("lmb.toml");
+    std::fs::write(
+        &path,
+        "[graphics]\nupscaler = 'fsr'\nrr_raw = false\nrt_ultra = 'off'\nrr_rt_blend = 'on'\n",
+    )
+    .unwrap();
+    lmb_config::set_active_path(Some(path.clone()));
+    super::super::load(dir.join("settings.ini"));
+    let mut host = super::OverlaySettings;
+    assert_eq!(host.current(SettingId::RayReconstruction), Some(value::OFF));
+
+    assert_eq!(host.current(SettingId::RtQuality), Some(value::RT_STOCK));
+    let check_combo = |host: &mut super::OverlaySettings, quality, mode| {
+        for v in [value::ON, value::OFF] {
+            assert_eq!(
+                host.apply_live_setting(SettingId::RrRaw, v, Takes::Start),
+                Ok(Takes::Start)
+            );
+            assert_eq!(
+                host.current(SettingId::Upscaler),
+                Some(value::UPSCALER_DLSS_RR)
+            );
+            assert_eq!(host.current(SettingId::RayReconstruction), Some(value::ON));
+            assert_eq!(host.current(SettingId::RtQuality), Some(quality));
+            assert_eq!(host.current(SettingId::RrRtBlend), Some(value::OFF));
+            host.persist_setting(SettingId::RrRaw, v).unwrap();
+            lmb_config::flush_lmb_writes_sync().unwrap();
+            let doc = LmbDocument::load_file(&path).unwrap().canonical_doc();
+            assert_eq!(
+                doc.get("graphics", "upscaler").and_then(|v| v.as_str()),
+                Some("dlss")
+            );
+            assert_eq!(
+                doc.get("graphics", "ray_reconstruction"),
+                Some(&larp_settings_core::toml::LmbValue::Bool(true))
+            );
+            assert_eq!(
+                doc.get("graphics", "rt_ultra").and_then(|v| v.as_str()),
+                Some(mode)
+            );
+            assert_eq!(
+                doc.get("graphics", "rr_rt_blend").and_then(|v| v.as_str()),
+                Some("off")
+            );
+            assert_eq!(
+                doc.get("graphics", "rr_raw"),
+                Some(&larp_settings_core::toml::LmbValue::Bool(v == value::ON))
+            );
+        }
+    };
+    check_combo(&mut host, value::RT_CRISP, "crisp");
+    assert_eq!(
+        host.apply_live_setting(SettingId::RtQuality, value::RT_MAX, Takes::Start),
+        Ok(Takes::Start)
+    );
+    host.persist_setting(SettingId::RtQuality, value::RT_MAX)
+        .unwrap();
+    assert_eq!(
+        host.apply_live_setting(SettingId::RrRtBlend, 1, Takes::Start),
+        Err(HostError::Rejected)
+    );
+    check_combo(&mut host, value::RT_MAX, "max");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn clean_boot_has_no_pending_restarts_or_experimental_features() {
+    use larp_ingame_ui::OverlayHost;
+
     const CHILD: &str = "LARP_TEST_R4_CLEAN_BOOT";
     if std::env::var_os(CHILD).is_none() {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
@@ -862,7 +943,7 @@ fn clean_boot_has_no_pending_restarts_or_experimental_features() {
     for text in ["off", "0", "false"] {
         let mut state = fresh(scratch("explicit-off").join("settings.ini"));
         for (id, key) in [(SettingId::Hdr, "hdr"), (SettingId::FrameWarp, "frame_warp"), (SettingId::DlssNr, "dlss_nr"), (SettingId::RtGiUltra, "rt_gi_ultra")] {
-            menu::write_value(&mut state, key, Some(text)).unwrap();
+            store::write_value(&mut state, key, Some(text)).unwrap();
             assert_eq!(super::shown(&state, id), Some(value::OFF));
         }
     }
@@ -873,368 +954,98 @@ fn clean_boot_has_no_pending_restarts_or_experimental_features() {
         let state = guard.as_mut().unwrap();
         // A stale next-launch menu entry cannot turn an inactive renderer feature on.
         for key in ["hdr", "frame_warp", "dlss_nr", "rt_gi_ultra"] {
-            menu::write_value(state, key, Some("1")).unwrap();
+            store::write_value(state, key, Some("1")).unwrap();
         }
     }
     assert!(restart.pending(&super::overlay_boot()).is_empty());
-    super::commit_native_setting(SettingId::Hdr, value::ON).unwrap();
+    let mut host = super::OverlaySettings;
+    host.apply_live_setting(SettingId::Hdr, value::ON, Takes::Now).unwrap();
+    host.persist_setting(SettingId::Hdr, value::ON).unwrap();
     assert_eq!(restart.pending(&super::overlay_boot()).count(), 1);
 }
 
-mod presets {
-    use std::path::PathBuf;
+#[test]
+fn f10_edits_of_preset_settings_make_a_named_preset_custom_and_other_edits_keep_it() {
+    use larp_settings_core::presets::{BUILTIN_PRESETS, apply_preset, detect_active_preset};
+    use larp_settings_core::toml::LmbDoc;
+    use super::super::lmb_config::LmbDocument;
+    use super::{PRESET_SETTINGS, Preset, apply_pending_lmb_edit, shown, should_leave_preset, stage_lmb_persist};
 
-    use larp_ingame_ui::settings::value;
-    use larp_ingame_ui::{HostError, Settings, SettingId, When as Takes};
+    const CUSTOM_LMB: &str = "[meta]\nprofile = \"custom\"\nconsole = \"series-x\"\n\n[display]\nresolution = \"2560x1440\"\nframe_rate = 60\nhdr_peak_nits = 1500\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"quality\"\nfg_backend = \"auto\"\nfg_multiplier = \"off\"\nlatency_mode = \"reflex\"\nrt_ultra = \"max\"\nrt_gi_ultra = true\ndlss_preset = \"k\"\nvignette = false\n\n[controls]\npreset = \"vodka\"\n";
+    const SERIES_X: u16 = 2;
 
-    use super::super::super::State;
-    use super::super::super::lmb_config::{GRAPHICS_PRESETS, LmbDocument, apply_graphics_preset, graphics_preset_choice, read_game_settings, update_atomic};
-    use super::super::{PRESET_SETTINGS, Preset, apply, apply_preset, boot_from, fixed, leave_preset, persist, shown, shown_preset, timing};
-    use super::{fresh, reloaded, scratch, write_lmb};
-    use crate::native_settings::catalog::{NativeRowId, NativeValue};
-    use crate::native_settings::rows::Backend;
-    use crate::native_settings::rows::tests::{DISPLAY_LEAF, NAME_LEAF, Screen, VALUE_LEAF};
-
-    const CUSTOM_LMB: &str = "[meta]\nprofile = \"custom\"\nconsole = \"series-x\"\n\n[display]\nresolution = \"2560x1440\"\nframe_rate = 60\nhdr_peak_nits = 1500\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"quality\"\nframe_generator = \"dlss\"\nframe_generation = \"off\"\nreflex = \"on\"\nrt_ultra = \"max\"\nrt_gi_ultra = true\ndlss_preset = \"k\"\nvignette = false\n\n[graphics.game]\ntexture_quality = \"high\"\nmotion_blur = \"on\"\nhdr_vignette = \"0.50\"\n\n[controls]\npreset = \"vodka\"\n";
-    const HIGH_END: u8 = 5;
-    const SERIES_X: u8 = 3;
-    const PRESET_ROW: NativeRowId = NativeRowId::GraphicsPreset;
-
-    fn after(lmb: &str, presets: &[u8]) -> String {
-        let mut doc = LmbDocument::parse(lmb);
-        for &preset in presets {
-            assert!(apply_graphics_preset(&mut doc, GRAPHICS_PRESETS[usize::from(preset)]));
-        }
-        doc.serialize()
-    }
-
-    struct Launched {
-        state: State,
-        lmb: PathBuf,
-        name: String,
-    }
-
-    impl Launched {
-        fn with(name: &str, lmb_text: &str) -> Self {
-            let dir = scratch(name);
-            let lmb = dir.join("lmb.toml");
-            std::fs::write(&lmb, lmb_text).unwrap();
-            let mut state = reloaded(&dir.join("settings.ini"), lmb_text);
-            for opt in &mut state.opts {
-                opt.running = opt.wanted;
-            }
-            state.menu.preset = Some(Preset::read(&LmbDocument::parse(lmb_text)));
-            Self { state, lmb, name: name.to_owned() }
-        }
-
-        fn saved(&self) -> String {
-            std::fs::read_to_string(&self.lmb).unwrap()
-        }
-
-        fn wanted(&self) -> Vec<(&'static str, Option<usize>)> {
-            self.state.opts.iter().map(|opt| (opt.def.key, opt.wanted)).collect()
-        }
-
-        fn relaunched(&self) -> State {
-            self.relaunched_ignoring(&[])
-        }
-
-        fn relaunched_ignoring(&self, unknown: &[&str]) -> State {
-            let mut saved = LmbDocument::parse(&self.saved());
-            let known = |key: &str| self.state.opts.iter().any(|opt| opt.def.key == key);
-            let ignored: Vec<String> = read_game_settings(&saved).into_iter().map(|(key, _)| key).filter(|key| !known(key)).collect();
-            assert_eq!(ignored, unknown);
-            for key in &ignored {
-                saved.remove("graphics.game", key);
-            }
-            reloaded(&scratch(&format!("{}-relaunched", self.name)).join("settings.ini"), &saved.serialize())
-        }
-
-        fn env_fixes(&mut self, key: &str, text: &str) {
-            let opt = self.state.opts.iter_mut().find(|opt| opt.def.key == key).unwrap();
-            let choice = opt.def.choices.iter().find(|choice| choice.text == text).unwrap();
-            opt.env = Some((text.to_owned(), choice.value));
-        }
-    }
-
-    impl Backend for Launched {
-        fn commit(&mut self, id: SettingId, choice: u8) -> Result<Takes, HostError> {
-            if fixed(&self.state, id) {
-                return Err(HostError::Rejected);
-            }
-            let takes = apply(&mut self.state, id, choice)?;
-            persist(&mut self.state, id, choice)?;
-            update_atomic(&self.lmb, |doc| write_lmb(doc, id, usize::from(choice))).map_err(|_| HostError::Io)?;
-            leave_preset(&mut self.state, &self.lmb, id);
-            Ok(takes)
-        }
-
-        fn current(&self, id: SettingId) -> Option<u8> {
-            shown(&self.state, id)
-        }
-
-        fn fixed(&self, id: SettingId) -> bool {
-            fixed(&self.state, id)
-        }
-
-        fn snapshot(&self) -> Option<Settings> {
-            Some(boot_from(&self.state))
-        }
-
-        fn timing(&self, id: SettingId) -> Takes {
-            timing(&self.state, id)
-        }
-
-        fn preset(&self) -> Option<u8> {
-            shown_preset(&self.state)
-        }
-
-        fn commit_preset(&mut self, choice: u8) -> Result<Takes, HostError> {
-            apply_preset(&mut self.state, &self.lmb, choice)
-        }
-    }
-
-    fn assert_screen_matches(screen: &mut Screen, backend: &Launched) {
-        for id in screen.settings() {
-            if let Some(held) = shown(&backend.state, id) {
-                assert_eq!(screen.shows(id), Some(held), "{id:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn high_end_on_the_native_screen_saves_the_launcher_preset_and_moves_every_row_it_owns() {
-        let mut backend = Launched::with("preset-high-end", CUSTOM_LMB);
-        let mut screen = Screen::graphics(&backend);
-        assert_eq!(screen.preset(), 0);
-        assert_screen_matches(&mut screen, &backend);
-        let before: Vec<_> = PRESET_SETTINGS.map(|id| shown(&backend.state, id)).into();
-
-        let (result, notified) = screen.edit(PRESET_ROW, NativeValue::Index(u32::from(HIGH_END)), &mut backend);
-        assert_eq!(result, Ok(Takes::Start));
-        assert_eq!(backend.saved(), after(CUSTOM_LMB, &[HIGH_END]));
-        assert_eq!((screen.preset(), backend.preset()), (u32::from(HIGH_END), Some(HIGH_END)));
-        assert!(screen.asks_for_restart(PRESET_ROW));
-        assert_screen_matches(&mut screen, &backend);
-
-        let held = PRESET_SETTINGS.map(|id| shown(&backend.state, id));
-        assert_eq!(
-            held,
-            [
-                Some(value::UPSCALER_DLSS_RR),
-                Some(1),
-                Some(value::FG_2X),
-                Some(2),
-                Some(value::ON),
-                Some(0),
-                Some(value::RT_STOCK),
-                Some(value::OFF),
-                Some(value::FPS_UNLIMITED),
-            ]
-        );
-        for (id, (was, now)) in PRESET_SETTINGS.into_iter().zip(before.into_iter().zip(held)) {
-            assert_ne!(was, now, "{id:?} starts away from the preset");
-            let on_screen = screen.settings().contains(&id);
-            assert_eq!(notified.contains(&(NativeRowId::Setting(id), VALUE_LEAF)), on_screen, "{id:?} {notified:?}");
-        }
-        assert_eq!(PRESET_SETTINGS.into_iter().filter(|id| !screen.settings().contains(id)).collect::<Vec<_>>(), [SettingId::Refresh]);
-
-        let relaunched = backend.relaunched();
-        let next_start: Vec<_> = relaunched.opts.iter().map(|opt| (opt.def.key, opt.wanted)).collect();
-        assert_eq!(backend.wanted(), next_start);
-        for id in screen.settings() {
-            assert_eq!(shown(&backend.state, id), shown(&relaunched, id), "{id:?}");
-        }
-    }
-
-    #[test]
-    fn every_preset_leaves_the_running_menu_holding_what_the_saved_file_starts_with() {
-        for start in [CUSTOM_LMB.to_owned(), after(CUSTOM_LMB, &[HIGH_END])] {
-            for choice in 1..=HIGH_END {
-                let mut backend = Launched::with(&format!("preset-reload-{choice}"), &start);
-                assert!(backend.commit_preset(choice).is_ok());
-                assert_eq!(backend.saved(), after(&start, &[choice]));
-                let low_end_only: &[&str] = if choice == 1 { &["shadow_quality"] } else { &[] };
-                let relaunched = backend.relaunched_ignoring(low_end_only);
-                let next_start: Vec<_> = relaunched.opts.iter().map(|opt| (opt.def.key, opt.wanted)).collect();
-                assert_eq!(backend.wanted(), next_start, "{}", GRAPHICS_PRESETS[usize::from(choice)]);
-                assert_eq!(backend.preset(), Some(choice));
-                assert_eq!(Preset::read(&LmbDocument::parse(&backend.saved())).choice, choice);
-            }
-        }
-    }
-
-    #[test]
-    fn custom_on_the_native_screen_only_renames_the_profile() {
-        let series_x = after(CUSTOM_LMB, &[SERIES_X]);
-        let mut backend = Launched::with("preset-custom", &series_x);
-        let mut screen = Screen::graphics(&backend);
-        assert_eq!(screen.preset(), u32::from(SERIES_X));
-        let wanted = backend.wanted();
-
-        let (result, notified) = screen.edit(PRESET_ROW, NativeValue::Index(0), &mut backend);
-        assert_eq!(result, Ok(Takes::Now));
-        assert_eq!(notified, [(PRESET_ROW, DISPLAY_LEAF), (PRESET_ROW, NAME_LEAF)]);
-        assert_eq!(backend.saved(), series_x.replace("profile = \"series-x\"", "profile = \"custom\""));
-        assert_eq!((backend.wanted(), backend.preset(), screen.preset()), (wanted, Some(0), 0));
-        assert!(!screen.asks_for_restart(PRESET_ROW));
-    }
-
-    #[test]
-    fn going_back_to_the_preset_the_game_started_with_needs_no_restart() {
-        let series_x = after(CUSTOM_LMB, &[HIGH_END, SERIES_X]);
-        let mut backend = Launched::with("preset-back", &series_x);
-        assert_eq!(backend.commit_preset(HIGH_END), Ok(Takes::Start));
-        assert_eq!(backend.commit_preset(SERIES_X), Ok(Takes::Now));
-        assert_eq!(backend.saved(), series_x);
-        assert_eq!(backend.commit_preset(2), Ok(Takes::Start), "Series S is another console");
-        assert_eq!(backend.commit_preset(6), Err(HostError::Rejected));
-        assert_eq!(backend.preset(), Some(2));
-    }
-
-    #[test]
-    fn a_hand_edit_of_upscaling_quality_makes_the_preset_custom_and_vignette_keeps_it() {
-        let series_x = after(CUSTOM_LMB, &[SERIES_X]);
-        let mut backend = Launched::with("preset-flip", &series_x);
-        let mut screen = Screen::graphics(&backend);
-        let quality = NativeRowId::Setting(SettingId::UpscaleQuality);
-        let (result, notified) = screen.edit(quality, NativeValue::Index(0), &mut backend);
-        assert!(result.is_ok());
-        assert_eq!(notified, [(PRESET_ROW, DISPLAY_LEAF), (PRESET_ROW, VALUE_LEAF), (PRESET_ROW, NAME_LEAF),
-            (quality, DISPLAY_LEAF), (quality, NAME_LEAF)]);
-        assert_eq!((backend.preset(), screen.preset()), (Some(0), 0));
-        let mut expected = LmbDocument::parse(&series_x);
-        write_lmb(&mut expected, SettingId::UpscaleQuality, 0);
-        assert!(apply_graphics_preset(&mut expected, "custom"));
-        assert_eq!(backend.saved(), expected.serialize());
-        assert_screen_matches(&mut screen, &backend);
-        drop(screen);
-
-        let mut backend = Launched::with("preset-keep", &series_x);
-        let mut screen = Screen::graphics(&backend);
-        let vignette = NativeRowId::Setting(SettingId::Vignette);
-        let on = shown(&backend.state, SettingId::Vignette).unwrap();
-        let (result, notified) = screen.edit(vignette, NativeValue::Bool(on ^ 1), &mut backend);
-        assert!(result.is_ok());
-        assert_eq!(notified, []);
-        assert_eq!((backend.preset(), screen.preset()), (Some(SERIES_X), u32::from(SERIES_X)));
-        let mut expected = LmbDocument::parse(&series_x);
-        write_lmb(&mut expected, SettingId::Vignette, usize::from(on ^ 1));
-        assert_eq!(backend.saved(), expected.serialize());
-        assert_eq!(shown(&backend.state, SettingId::Vignette), Some(on ^ 1));
-    }
-
-    #[test]
-    fn preset_settings_and_manual_rr_quality_edits_make_a_named_preset_custom() {
-        let series_x = after(CUSTOM_LMB, &[SERIES_X]);
-        let edits = [
-            (SettingId::Upscaler, 1),
-            (SettingId::UpscaleQuality, 0),
-            (SettingId::FrameGen, value::FG_2X),
-            (SettingId::Reflex, 0),
-            (SettingId::RayReconstruction, value::ON),
-            (SettingId::DlssPreset, 1),
-            (SettingId::RtQuality, value::RT_MAX),
-            (SettingId::RtGiUltra, value::ON),
-            (SettingId::Refresh, value::FPS_60),
-        ];
-        assert_eq!(edits.map(|(id, _)| id), PRESET_SETTINGS);
-        for (id, choice) in edits.into_iter().chain([(SettingId::RrMode, 2)]) {
-            let mut backend = Launched::with("preset-owned", &series_x);
-            assert_ne!(shown(&backend.state, id), Some(choice), "{id:?}");
-            assert!(backend.commit(id, choice).is_ok(), "{id:?}");
-            assert_eq!(backend.preset(), Some(0), "{id:?}");
-            assert_eq!(graphics_preset_choice(&LmbDocument::parse(&backend.saved())), 0, "{id:?}");
-        }
-        let mut backend = Launched::with("preset-kept", &series_x);
-        for id in SettingId::ALL.into_iter().filter(|id| !PRESET_SETTINGS.contains(id) && *id != SettingId::RrMode) {
-            leave_preset(&mut backend.state, &backend.lmb, id);
-            assert_eq!((backend.preset(), backend.saved()), (Some(SERIES_X), series_x.clone()), "{id:?}");
-        }
-        for (id, choice) in [(SettingId::HeatHaze, 0), (SettingId::MotionBlur, 2), (SettingId::TextureDetail, 1)] {
-            assert_ne!(shown(&backend.state, id), Some(choice), "{id:?}");
-            assert!(backend.commit(id, choice).is_ok(), "{id:?}");
-            assert_eq!(backend.preset(), Some(SERIES_X), "{id:?}");
-            assert_eq!(graphics_preset_choice(&LmbDocument::parse(&backend.saved())), SERIES_X, "{id:?}");
-        }
-        let mut custom = Launched::with("preset-already-custom", CUSTOM_LMB);
-        assert!(custom.commit(SettingId::Reflex, 0).is_ok());
-        assert_eq!(custom.preset(), Some(0));
-    }
-
-    #[test]
-    fn a_setting_the_environment_fixes_is_saved_but_left_running_as_it_is() {
-        let mut backend = Launched::with("preset-env", CUSTOM_LMB);
-        backend.state.menu.lock_policy.launch = true;
-        backend.env_fixes("upscaler", "fsr");
-        backend.env_fixes("reflex", "off");
-        let fixed_rows = [SettingId::Upscaler, SettingId::RayReconstruction, SettingId::Reflex];
-        let before = fixed_rows.map(|id| shown(&backend.state, id));
-        assert!(fixed_rows.into_iter().all(|id| fixed(&backend.state, id)));
-
-        assert!(backend.commit_preset(HIGH_END).is_ok());
-        assert_eq!(backend.saved(), after(CUSTOM_LMB, &[HIGH_END]));
-        assert_eq!(fixed_rows.map(|id| shown(&backend.state, id)), before);
-        assert_eq!(shown(&backend.state, SettingId::FrameGen), Some(value::FG_2X));
-        assert_eq!(shown(&backend.state, SettingId::UpscaleQuality), Some(1));
-        let relaunched = backend.relaunched();
-        let next_start: Vec<_> = relaunched.opts.iter().map(|opt| (opt.def.key, opt.wanted)).collect();
-        assert_eq!(backend.wanted(), next_start);
-    }
-
-    #[test]
-    fn a_preset_takes_over_launch_seeds_and_leaves_launch_locked_values_running() {
-        const CHILD: &str = "LARP_TEST_PRESET_SEEDS";
-        const TEST: &str = "settings::overlay::tests::presets::a_preset_takes_over_launch_seeds_and_leaves_launch_locked_values_running";
-        let Ok(mode) = std::env::var(CHILD) else {
-            for mode in ["seeds", "launch"] {
-                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-                cmd.arg("--exact").arg(TEST).env(CHILD, mode).env_remove("LARP_BENCH_PROFILE").env_remove("LARP_LOCK_ENV");
-                for (var, text) in [("LARP_UPSCALER", "fsr"), ("LARP_REFLEX", "off"), ("LARP_DLSS_PRESET", "m"), ("LARP_RT_GI_ULTRA", "1")] {
-                    cmd.env(var, text);
-                }
-                if mode == "launch" {
-                    cmd.env("LARP_LOCK_ENV", "1");
-                }
-                assert!(cmd.status().unwrap().success(), "{mode}");
-            }
-            return;
-        };
-        let lmb = CUSTOM_LMB.replace("rt_gi_ultra = true", "rt_gi_ultra = false");
-        let mut backend = Launched::with("preset-seeds", &lmb);
-        backend.state.menu.lock_policy = super::super::super::extra::LockPolicy::startup();
-        backend.state.menu.startup_switches =
-            Some(super::super::StartupSwitches { hdr: false, frame_warp: false, neural_rendering: false, gi_ultra: true });
-        for opt in &mut backend.state.opts {
-            opt.env = super::super::super::env(opt.def);
-        }
-        let seeded = [SettingId::Upscaler, SettingId::Reflex, SettingId::DlssPreset, SettingId::RtGiUltra];
-        let high_end = [Some(value::UPSCALER_DLSS_RR), Some(2), Some(0), Some(value::OFF)];
-        let locked = mode == "launch";
-        let before = seeded.map(|id| shown(&backend.state, id));
-        assert_eq!(seeded.map(|id| fixed(&backend.state, id)), [locked; 4]);
-        for (id, (was, preset)) in seeded.into_iter().zip(before.into_iter().zip(high_end)) {
-            assert_ne!(was, preset, "{id:?} starts away from the preset");
-        }
-
-        assert!(backend.commit_preset(HIGH_END).is_ok());
-        assert_eq!(backend.saved(), after(&lmb, &[HIGH_END]));
-        assert_eq!(backend.preset(), Some(HIGH_END));
-        assert_eq!(seeded.map(|id| shown(&backend.state, id)), if locked { before } else { high_end });
-        assert_eq!(seeded.map(|id| fixed(&backend.state, id)), [locked; 4]);
-        assert_eq!(shown(&backend.state, SettingId::UpscaleQuality), Some(1));
-    }
-
-    #[test]
-    fn without_an_lmb_toml_there_is_no_preset_to_show_or_choose() {
-        let dir = scratch("preset-ini-only");
+    fn launched(name: &str, lmb: &str) -> State {
+        let dir = scratch(name);
+        let cfg = dir.join("lmb.toml");
+        std::fs::write(&cfg, lmb).expect("lmb.toml");
+        let doc = LmbDocument::from_file_text(lmb);
         let mut state = fresh(dir.join("settings.ini"));
-        let lmb = dir.join("lmb.toml");
-        assert_eq!(shown_preset(&state), None);
-        assert_eq!(apply_preset(&mut state, &lmb, HIGH_END), Err(HostError::Unavailable));
-        leave_preset(&mut state, &lmb, SettingId::Reflex);
-        assert!(!lmb.exists());
+        for (k, v) in super::super::lmb_config::read_game_settings(&doc) {
+            if let Some(o) = state.opts.iter_mut().find(|o| o.def.key == k)
+                && super::super::take_saved(o, &v)
+            {
+                o.running = o.wanted;
+            }
+        }
+        for (k, v) in super::super::lmb_config::read_menu_values(&doc) {
+            store::set_cached_value(&mut state, &k, Some(&v));
+        }
+        let _ = state.store.canon_doc.set(doc.canonical_doc());
+        state.store.preset = Some(Preset::read(&doc));
+        state
     }
+
+    fn f10_edit(state: &mut State, lmb: &str, id: SettingId, choice: u16) -> String {
+        assert!(apply(state, id, choice).is_ok(), "{id:?}");
+        let edit = stage_lmb_persist(state, id, choice).expect("staged");
+        let leave = should_leave_preset(state, id);
+        if leave {
+            state.store.preset.iter_mut().for_each(|preset| preset.choice = 0);
+        }
+        let mut doc = LmbDocument::from_file_text(lmb);
+        apply_pending_lmb_edit(&mut doc, edit, leave);
+        doc.to_file_text()
+    }
+
+    let mut canon = LmbDoc::parse(CUSTOM_LMB);
+    let series_x_preset = BUILTIN_PRESETS.iter().find(|p| p.name == "series_x").expect("series_x");
+    apply_preset(&mut canon, series_x_preset);
+    canon.set("meta", "profile", "series_x");
+    let series_x = canon.to_toml();
+    assert_eq!(detect_active_preset(&LmbDoc::parse(&series_x), &*BUILTIN_PRESETS), "series_x");
+
+    let edits = [
+        (SettingId::Upscaler, 1),
+        (SettingId::UpscaleQuality, 0),
+        (SettingId::FrameGen, value::FG_OFF),
+        (SettingId::Reflex, 0),
+        (SettingId::RayReconstruction, value::ON),
+        (SettingId::DlssPreset, 1),
+        (SettingId::RtQuality, value::RT_MAX),
+        (SettingId::RtGiUltra, value::ON),
+    ];
+    assert_eq!(edits.map(|(id, _)| id), PRESET_SETTINGS);
+    for (id, choice) in edits.into_iter().chain([(SettingId::RrMode, 2)]) {
+        let mut state = launched("f10-preset-owned", &series_x);
+        assert_ne!(shown(&state, id), Some(choice), "{id:?}");
+        let saved = f10_edit(&mut state, &series_x, id, choice);
+        assert_eq!(state.store.preset.as_ref().map(|preset| preset.choice), Some(0), "{id:?}");
+        assert_eq!(detect_active_preset(&LmbDoc::parse(&saved), &*BUILTIN_PRESETS), "Custom", "{id:?}");
+    }
+    let mut state = launched("f10-preset-kept", &series_x);
+    for id in SettingId::ALL.into_iter().filter(|id| !PRESET_SETTINGS.contains(id) && *id != SettingId::RrMode) {
+        assert!(!should_leave_preset(&state, id), "{id:?}");
+    }
+    for (id, choice) in [(SettingId::Refresh, value::FPS_120), (SettingId::Gamma, 20), (SettingId::ReduceMotion, value::ON), (SettingId::Prompts, value::PROMPTS_XBOX)] {
+        assert_ne!(shown(&state, id), Some(choice), "{id:?}");
+        let saved = f10_edit(&mut state, &series_x, id, choice);
+        assert_eq!(state.store.preset.as_ref().map(|preset| preset.choice), Some(SERIES_X), "{id:?}");
+        assert_eq!(detect_active_preset(&LmbDoc::parse(&saved), &*BUILTIN_PRESETS), "series_x", "{id:?}");
+    }
+    let mut custom = launched("f10-preset-already-custom", CUSTOM_LMB);
+    let saved = f10_edit(&mut custom, CUSTOM_LMB, SettingId::Reflex, 0);
+    assert_eq!(custom.store.preset.as_ref().map(|preset| preset.choice), Some(0));
+    assert_eq!(detect_active_preset(&LmbDoc::parse(&saved), &*BUILTIN_PRESETS), "Custom");
 }
 
 #[test]
@@ -1253,7 +1064,7 @@ fn a_generator_edit_across_the_streamline_proxy_waits_for_the_restart_with_its_m
     }
     let dir = scratch("proxied-generator");
     let cfg = dir.join("lmb.toml");
-    let doc = LmbDocument::parse("[graphics]\nframe_generation = \"2x\"\nframe_generator = \"dlss\"\nupscaler = \"dlss\"\nstreamline = \"auto\"\n");
+    let doc = LmbDocument::parse("[graphics]\nframe_generation = \"2x\"\nframe_generator = \"dlss\"\nupscaler = \"dlss\"\nstreamline = \"on\"\n");
     std::fs::write(&cfg, doc.serialize()).unwrap();
     lmb_config::set_active_path(Some(cfg.clone()));
     for change in lmb_config::build_startup_plan(&doc, false).resolve(|_| false) {
@@ -1275,8 +1086,8 @@ fn a_generator_edit_across_the_streamline_proxy_waits_for_the_restart_with_its_m
         let o = super::opt(s, "frame_generator").unwrap();
         let pick = s.opts[o].def.choices.iter().position(|c| c.text == text);
         assert!(pick.is_some(), "{text}");
-        let takes = super::takes(menu::apply_pick(s, o, pick));
-        menu::persist_pick(s, o).unwrap();
+        let takes = super::takes(store::apply_pick(s, o, pick));
+        store::persist_pick(s, o).unwrap();
         let opt = &s.opts[o];
         assert_eq!(opt.wanted, pick, "{text}");
         (takes, opt.running.map(|i| opt.def.choices[i].text))
@@ -1317,19 +1128,6 @@ fn a_generator_edit_across_the_streamline_proxy_waits_for_the_restart_with_its_m
     assert_eq!(multiplier_running(), Some("2x"));
     assert_eq!(larp_gpu::dlssfg::asked_count(), 1);
 
-    let imported = {
-        use super::super::share;
-        let mut guard = super::super::state();
-        let s = guard.as_mut().unwrap();
-        let lines = share::parse("[larp-settings]\nversion = 1\n[settings]\nframe_generator = fsr\n").unwrap();
-        let outcome = share::apply(s, share::plan(&lines));
-        let opt = &s.opts[super::opt(s, "frame_generator").unwrap()];
-        (outcome.applied, outcome.restart, opt.running.map(|i| opt.def.choices[i].text))
-    };
-    assert_eq!(imported, (1, true, Some("dlss")));
-    assert!(larp_gpu::dlssfg::dlss_generator_selected(), "an imported generator waits for the restart too");
-    assert_eq!(saved("frame_generator").as_deref(), Some("fsr"));
-    assert_eq!(host.timing(SettingId::FrameGen), Takes::Start);
 }
 
 #[test]
@@ -1359,6 +1157,7 @@ fn unified_boot_and_sheet_use_the_same_choices_despite_legacy_files() {
     let armed = scenario == "armed";
     let forced = scenario == "cold-streamline-on";
     let cold = scenario == "cold" || forced;
+    let explicit_sl = armed || forced;
     let live = ngx || armed;
     let mut doc = LmbDocument::parse(r#"[graphics]
 frame_generation = "2x"
@@ -1371,7 +1170,7 @@ perf_overlay = "mini"
 pad_chord = false
 "#);
     if cold { doc.set("graphics", "frame_generation", lmb_config::LmbValue::Str("off".into())); }
-    if forced { doc.set("graphics", "streamline", lmb_config::LmbValue::Str("on".into())); }
+    if explicit_sl { doc.set("graphics", "streamline", lmb_config::LmbValue::Str("on".into())); }
     if ngx { doc.set("graphics", "streamline", lmb_config::LmbValue::Str("off".into())); }
     std::fs::write(&cfg, doc.serialize()).unwrap();
     lmb_config::set_active_path(Some(cfg.clone()));
@@ -1386,12 +1185,16 @@ pad_chord = false
         ("LARP_UPSCALER", "dlss"), ("LARP_REFLEX", "boost"), ("LARP_PERF_OVERLAY", "mini")] {
         assert_eq!(std::env::var(key).as_deref(), Ok(expected));
     }
-    if !cold || forced {
-        assert_eq!(std::env::var("LARP_FG_BACKEND").unwrap(), if ngx { "ngx" } else { "streamline" });
+    if ngx {
+        assert_eq!(std::env::var("LARP_FG_BACKEND").as_deref(), Ok("ngx"));
+    } else if explicit_sl {
+        assert_eq!(std::env::var("LARP_FG_BACKEND").as_deref(), Ok("streamline"));
+    } else {
+        assert!(std::env::var("LARP_FG_BACKEND").is_err(), "streamline=auto leaves LARP_FG_BACKEND unset ({scenario})");
     }
     super::super::prime_frame_generation();
     assert_eq!(larp_gpu::dlssfg::asked_count(), u32::from(!cold));
-    assert_eq!(larp_gpu::slfg::backend_streamline(), !cold && !ngx, "{scenario}");
+    assert_eq!(larp_gpu::slfg::backend_streamline(), armed, "{scenario}");
     super::super::load(ini.clone());
     assert_eq!(perf::size(), Size::Small);
     let mut host = super::OverlaySettings;
@@ -1404,7 +1207,7 @@ pad_chord = false
     if armed {
         super::super::STREAMLINE_ARMED.set(Some(true));
         assert_eq!(host.timing(SettingId::FrameGen), Takes::Now);
-    } else if !ngx {
+    } else if cold {
         assert_eq!(host.timing(SettingId::FrameGen), Takes::Start);
     }
     for (v, expected) in [(0, Takes::Now), (1, if live { Takes::Now } else { Takes::Start })] {
@@ -1425,4 +1228,247 @@ pad_chord = false
         }
     }
     assert!(std::fs::read_to_string(ini).unwrap().contains("frame_generation = off"));
+}
+
+#[test]
+fn aim_vignette_waits_for_restart_in_overlay() {
+    let dir = scratch("aim-vignette");
+    let mut s = fresh(dir.join("settings.ini"));
+    assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::ON));
+    assert_eq!(super::timing(&s, SettingId::AimVignette), Takes::Start);
+    assert_eq!(change(&mut s, SettingId::AimVignette, value::OFF), Ok(Takes::Start));
+    assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::OFF));
+    assert_eq!(super::shown(&s, SettingId::Vignette), Some(value::ON));
+    assert_eq!(change(&mut s, SettingId::AimVignette, value::ON), Ok(Takes::Start));
+    assert_eq!(super::shown(&s, SettingId::AimVignette), Some(value::ON));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rain_fix_applies_live_and_weather_fix_waits_for_restart_in_overlay() {
+    use super::{shown, timing};
+    let prev_rain = super::super::rain_fix_enabled();
+    let dir = scratch("weather-rain-overlay");
+    let mut s = fresh(dir.join("settings.ini"));
+
+    // Both default to ON when unset.
+    assert_eq!(shown(&s, SettingId::WeatherFix), Some(value::ON));
+    assert_eq!(shown(&s, SettingId::RainFix), Some(value::ON));
+    assert_eq!(timing(&s, SettingId::WeatherFix), Takes::Start);
+    assert_eq!(timing(&s, SettingId::RainFix), Takes::Now);
+
+    // RainFix toggles live and publishes atomically for apps/larp/src/rain.rs.
+    assert_eq!(change(&mut s, SettingId::RainFix, value::OFF), Ok(Takes::Now));
+    assert!(!super::super::rain_fix_enabled());
+    assert_eq!(super::super::rain_fix(), Some(false));
+    assert_eq!(shown(&s, SettingId::RainFix), Some(value::OFF));
+    assert_eq!(change(&mut s, SettingId::RainFix, value::ON), Ok(Takes::Now));
+    assert!(super::super::rain_fix_enabled());
+    assert_eq!(super::super::rain_fix(), Some(true));
+    assert_eq!(shown(&s, SettingId::RainFix), Some(value::ON));
+
+    // WeatherFix persists cleanly and reports restart timing.
+    assert_eq!(change(&mut s, SettingId::WeatherFix, value::OFF), Ok(Takes::Start));
+    assert_eq!(shown(&s, SettingId::WeatherFix), Some(value::OFF));
+    assert_eq!(change(&mut s, SettingId::WeatherFix, value::ON), Ok(Takes::Start));
+    assert_eq!(shown(&s, SettingId::WeatherFix), Some(value::ON));
+
+    super::super::set_rain_fix_enabled(prev_rain);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn first_person_fov_applies_live_persists_and_is_never_locked_by_the_launcher() {
+    let dir = scratch("first-person-fov");
+    let path = dir.join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(boot_from(&s).get(SettingId::FirstPersonFov), 0);
+    assert!(!fixed(&s, SettingId::FirstPersonFov));
+
+    assert_eq!(change(&mut s, SettingId::FirstPersonFov, 31), Ok(Takes::Now));
+    assert_eq!(wanted(&s, "first_person_fov"), Some("90"));
+    assert_eq!(super::super::first_person_fov(), Some(90.0));
+    assert_eq!(boot_from(&s).get(SettingId::FirstPersonFov), 31);
+    assert_eq!(boot_from(&fresh(path.clone())).get(SettingId::FirstPersonFov), 31);
+    assert!(!fixed(&s, SettingId::FirstPersonFov));
+    assert!(!super::should_leave_preset(&s, SettingId::FirstPersonFov));
+    let lmb = |s: &mut State, v: u16| {
+        let mut doc = super::super::lmb_config::LmbDocument::parse("[controls]\nfirst_person = true\n");
+        let edit = super::stage_lmb_persist(s, SettingId::FirstPersonFov, v).expect("staged");
+        super::apply_pending_lmb_edit(&mut doc, edit, false);
+        super::super::lmb_config::LmbDocument::parse(&doc.serialize())
+    };
+    let doc = lmb(&mut s, 31);
+    assert_eq!(doc.get("controls", "first_person_fov"), Some(&super::super::lmb_config::LmbValue::Int(90)));
+    assert_eq!(doc.get_bool("controls", "first_person"), Some(true));
+    assert_eq!(doc.get("graphics.game", "first_person_fov"), None);
+
+    assert_eq!(change(&mut s, SettingId::FirstPersonFov, 0), Ok(Takes::Now));
+    assert_eq!(wanted(&s, "first_person_fov"), None);
+    assert_eq!(super::super::first_person_fov(), None);
+    assert_eq!(boot_from(&s).get(SettingId::FirstPersonFov), 0);
+    assert_eq!(lmb(&mut s, 0).get("controls", "first_person_fov"), Some(&super::super::lmb_config::LmbValue::Int(0)));
+    assert_eq!(change(&mut s, SettingId::FirstPersonFov, 62), Err(HostError::Rejected));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn controls_rows_map_every_choice_onto_a_kept_start_value_and_refuse_the_rest() {
+    let rows = [
+        SettingId::LookSensitivity,
+        SettingId::InvertY,
+        SettingId::WheelInvert,
+        SettingId::VehicleAutoCenter,
+        SettingId::MixedInput,
+    ];
+    for id in rows {
+        let Link::Start { key, picks } = link(id) else {
+            panic!("{id:?} is not a start row");
+        };
+        let row = &super::super::extra::STARTS[super::super::extra::start(key).expect(key)];
+        assert_eq!(picks.len(), id.spec().options.len(), "{id:?}");
+        for pick in picks {
+            assert!(row.values.iter().any(|(value, _)| value == pick), "{id:?} {pick}");
+        }
+        let mut s = fresh(scratch(key).join("settings.ini"));
+        let past = u16::try_from(picks.len()).unwrap();
+        assert_eq!(apply(&mut s, id, past), Err(HostError::Rejected), "{id:?}");
+    }
+    let Link::Kept { values, .. } = link(SettingId::ControlPreset) else {
+        panic!("ControlPreset is not a kept row");
+    };
+    assert_eq!(values, &["default", "vodka", "classic", "custom"]);
+    assert_eq!(values.len(), SettingId::ControlPreset.spec().options.len());
+}
+
+#[test]
+fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
+    use super::super::lmb_config;
+    use larp_ingame_ui::OverlayHost;
+    use larp_settings_core::presets::{BUILTIN_PRESETS, Preset, apply_preset, detect_active_preset, export_preset, import_preset};
+    use larp_settings_core::toml::LmbDoc;
+
+    const CHILD: &str = "LARP_TEST_RAW_TEMPLATES";
+    const NAME: &str = "settings::overlay::tests::raw_rows_templates_and_exports_round_trip_through_lmb_toml";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1").env_remove("LARP_LOCK_ENV").env_remove("LARP_BENCH_PROFILE")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    const SERIES_X: u16 = 2;
+    const FIRST_SAVED: u16 = 6;
+    let dir = scratch("raw-templates");
+    let cfg = dir.join("lmb.toml");
+    let original = "[meta]\nprofile = \"custom\"\n\n[graphics]\nupscaler = \"dlss\"\n";
+    std::fs::write(&cfg, original).unwrap();
+    let mut mine = LmbDoc::default();
+    apply_preset(&mut mine, &BUILTIN_PRESETS[2]);
+    mine.set("graphics", "lod_scale", "1.5");
+    std::fs::create_dir_all(dir.join("presets")).unwrap();
+    std::fs::write(dir.join("presets").join("mine.toml"), export_preset(&mine, "Mine")).unwrap();
+    lmb_config::set_active_path(Some(cfg.clone()));
+    super::super::load(dir.join("settings.ini"));
+    let mut host = super::OverlaySettings;
+    let saved = || lmb_config::canonical_snapshot(&cfg).unwrap();
+    let text = |doc: &LmbDoc, section: &str, key: &str| doc.get(section, key).and_then(|value| value.scalar_text());
+    let all: Vec<Preset> = BUILTIN_PRESETS.iter().cloned().chain([import_preset(&std::fs::read_to_string(dir.join("presets/mine.toml")).unwrap()).unwrap().preset]).collect();
+
+    let names = host.saved_preset_names();
+    assert_eq!(names[0].map(|name| name.as_str().to_owned()).as_deref(), Some("Mine"));
+    assert!(names[1..].iter().all(Option::is_none));
+    assert_eq!(host.current(SettingId::GraphicsPreset), Some(0));
+
+    assert_eq!(host.timing(SettingId::RawTweaks), Takes::Now);
+    assert_eq!(host.apply_live_setting(SettingId::RawTweaks, value::ON, Takes::Now), Ok(Takes::Now));
+    host.persist_setting(SettingId::RawTweaks, value::ON).unwrap();
+    assert_eq!(host.current(SettingId::RawTweaks), Some(value::ON));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "Raw Engine Tweaks is never saved");
+
+    assert_eq!(host.timing(SettingId::GraphicsPreset), Takes::Start);
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, SERIES_X, Takes::Now), Ok(Takes::Start));
+    host.persist_setting(SettingId::GraphicsPreset, SERIES_X).unwrap();
+    let doc = saved();
+    assert_eq!(text(&doc, "meta", "profile").as_deref(), Some("series_x"));
+    assert_eq!(detect_active_preset(&doc, &all), "series_x");
+    assert_eq!(host.current(SettingId::GraphicsPreset), Some(SERIES_X));
+
+    let (raw, v) = SettingId::ALL
+        .into_iter()
+        .filter(|id| id.is_raw() && id.canon().unwrap().tokens.len() > 3)
+        .find_map(|id| {
+            let canon = id.canon().unwrap();
+            let v = (1..canon.tokens.len()).find(|&v| {
+                let mut edited = doc.clone();
+                edited.set("raw_block", canon.key, larp_settings_core::toml::LmbValue::from(canon.tokens[v]));
+                detect_active_preset(&edited, &all) == "Custom"
+            })?;
+            Some((id, u16::try_from(v).unwrap()))
+        })
+        .expect("a raw field series_x owns");
+    let canon = raw.canon().unwrap();
+    assert_eq!(host.timing(raw), Takes::Start);
+    assert_eq!(host.apply_live_setting(raw, v, Takes::Now), Ok(Takes::Start));
+    host.persist_setting(raw, v).unwrap();
+    let doc = saved();
+    assert_eq!(text(&doc, "raw_block", canon.key).as_deref(), Some(canon.tokens[usize::from(v)]), "{raw:?}");
+    assert_eq!(text(&doc, "meta", "profile").as_deref(), Some("custom"));
+    assert_eq!(host.current(SettingId::GraphicsPreset), Some(0));
+    assert_eq!(host.current(raw), Some(v));
+    assert_eq!(host.apply_live_setting(raw, 0, Takes::Now), Ok(Takes::Start));
+    host.persist_setting(raw, 0).unwrap();
+    assert_eq!(saved().get("raw_block", canon.key), None, "Game default takes {} out", canon.key);
+    assert_eq!(host.current(raw), Some(0));
+
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, FIRST_SAVED, Takes::Now), Ok(Takes::Start));
+    host.persist_setting(SettingId::GraphicsPreset, FIRST_SAVED).unwrap();
+    let doc = saved();
+    assert_eq!(detect_active_preset(&doc, &all), "Mine");
+    assert_eq!(text(&doc, "meta", "profile").as_deref(), Some("custom"));
+    assert_eq!(host.current(SettingId::GraphicsPreset), Some(FIRST_SAVED));
+    assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, FIRST_SAVED + 1, Takes::Now), Err(HostError::Rejected));
+
+    let exported = host.export_preset().unwrap();
+    let stem = exported.as_str().strip_suffix(".toml").expect("toml name");
+    assert!(stem.starts_with("exported-"), "{stem}");
+    let file = std::fs::read_to_string(dir.join("presets").join(exported.as_str())).unwrap();
+    let imported = import_preset(&file).unwrap().preset;
+    assert_eq!(imported.name, stem);
+    assert_eq!(detect_active_preset(&doc, std::slice::from_ref(&imported)), stem);
+
+    lmb_config::flush_lmb_writes_sync().unwrap();
+    let before = host.current(raw).expect("raw row shown");
+    let other = (1..canon.tokens.len())
+        .map(|i| u16::try_from(i).unwrap())
+        .find(|&i| i != before && !canon.tokens[usize::from(i)].is_empty())
+        .expect("another raw value");
+    let mut outside = saved();
+    outside.set("raw_block", canon.key, larp_settings_core::toml::LmbValue::from(canon.tokens[usize::from(other)]));
+    std::fs::write(&cfg, outside.to_toml()).unwrap();
+    assert!(host.snapshot().is_some());
+    assert_eq!(host.current(raw), Some(other), "reopening F10 reads what another writer saved");
+}
+
+#[test]
+fn f10_sync_interval_reaches_the_live_present_interval() {
+    let _gpu = store::GPU_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = larp_gpu::explicit_sync_interval();
+    let dir = scratch("sync-interval-live");
+    let mut s = fresh(dir.join("settings.ini"));
+
+    assert_eq!(change(&mut s, SettingId::SyncInterval, 2), Ok(Takes::Reset));
+    assert_eq!(wanted(&s, "sync_interval"), Some("2"));
+    assert_eq!(larp_gpu::explicit_sync_interval(), Some(2));
+
+    assert_eq!(change(&mut s, SettingId::SyncInterval, 4), Ok(Takes::Reset));
+    assert_eq!(larp_gpu::explicit_sync_interval(), Some(4));
+
+    assert_eq!(change(&mut s, SettingId::SyncInterval, 0), Ok(Takes::Reset));
+    assert_eq!(wanted(&s, "sync_interval"), None);
+    assert_eq!(larp_gpu::explicit_sync_interval(), None);
+
+    larp_gpu::set_sync_interval(before);
+    let _ = std::fs::remove_dir_all(&dir);
 }

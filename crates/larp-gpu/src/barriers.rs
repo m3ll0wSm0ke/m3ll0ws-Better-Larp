@@ -652,7 +652,7 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 }
 
 /// Whether a texture in host layout `layout` may be used with `access`
-/// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
+/// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE, UNORDERED_ACCESS) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
 pub(crate) fn holds(layout: u32, access: u32) -> bool {
@@ -660,6 +660,7 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21 | 24 | 25 | 27),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | 24 | 25 | 28),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
+        ACCESS_UNORDERED_ACCESS => matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS),
         _ => false,
     }
 }
@@ -1251,6 +1252,7 @@ pub(crate) struct Read {
     prior_in_list: Vec<(usize, PriorInList)>,
     promoted_clears: Vec<usize>,
     guide_discard: Option<(usize, [u32; 2], bool)>,
+    guide_discard_flag: Option<(usize, [u32; 2], u32)>,
     /// The call is on a direct list, the only kind a target can be cleared
     /// on.
     direct: bool,
@@ -1284,6 +1286,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.prior_in_list.clear();
     read.promoted_clears.clear();
     read.guide_discard = None;
+    read.guide_discard_flag = None;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -1599,7 +1602,10 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let guide = (r.layout[1] == LAYOUT_UNDEFINED && r.layout[0] != LAYOUT_UNDEFINED)
+        const DISCARD_FLAG: u32 = 1;
+        let is_undef_transition = r.layout[1] == LAYOUT_UNDEFINED && r.layout[0] != LAYOUT_UNDEFINED;
+        let has_discard_flag = r.flags & DISCARD_FLAG != 0;
+        let guide = (is_undef_transition || has_discard_flag)
             .then(|| crate::gbuffer::guide_slot(r.resource))
             .flatten();
         let aliased = guide.is_some() && crate::resource::alias_of(resource).is_some();
@@ -1617,11 +1623,16 @@ impl Read {
             }
             let mut after = after;
             if let Some(slot) = guide {
-                let kept = crate::gbuffer::keeps_guide_layout(r.layout, r.flags, true, copy.pooled(), aliased);
-                if kept {
-                    after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+                if has_discard_flag {
+                    self.guide_discard_flag = Some((slot, r.layout, r.flags));
                 }
-                self.guide_discard = Some((slot, r.layout, kept));
+                if is_undef_transition {
+                    let kept = crate::gbuffer::keeps_guide_layout(r.layout, r.flags, true, copy.pooled(), aliased);
+                    if kept {
+                        after = (before.0, ACCESS_NO_ACCESS, SYNC_NONE);
+                    }
+                    self.guide_discard = Some((slot, r.layout, kept));
+                }
             }
             let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, copy)) {
                 Some(at) => at,
@@ -2153,9 +2164,169 @@ pub(crate) static STORE_PROV_READONLY_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STORE_PROV_READONLY_UAV_BINDS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static STORE_PROV_UAV_BARRIERS_ELIDED: AtomicU64 = AtomicU64::new(0);
 
+struct StoreProvTlsCounters {
+    readonly_dispatches: std::cell::Cell<u64>,
+    readonly_uav_binds_skipped: std::cell::Cell<u64>,
+}
+
+impl StoreProvTlsCounters {
+    fn flush(&self) {
+        let dispatches = self.readonly_dispatches.replace(0);
+        let binds = self.readonly_uav_binds_skipped.replace(0);
+        if dispatches != 0 {
+            STORE_PROV_READONLY_DISPATCHES.fetch_add(dispatches, Ordering::Relaxed);
+        }
+        if binds != 0 {
+            STORE_PROV_READONLY_UAV_BINDS_SKIPPED.fetch_add(binds, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for StoreProvTlsCounters {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static STORE_PROV_TLS: StoreProvTlsCounters = const {
+        StoreProvTlsCounters {
+            readonly_dispatches: std::cell::Cell::new(0),
+            readonly_uav_binds_skipped: std::cell::Cell::new(0),
+        }
+    };
+}
+
+#[inline]
+fn note_store_prov_readonly_dispatch() {
+    STORE_PROV_TLS.with(|c| c.readonly_dispatches.set(c.readonly_dispatches.get().wrapping_add(1)));
+}
+
+#[inline]
+pub(crate) fn note_store_prov_readonly_uav_bind_skipped() {
+    STORE_PROV_TLS.with(|c| c.readonly_uav_binds_skipped.set(c.readonly_uav_binds_skipped.get().wrapping_add(1)));
+}
+
+pub(crate) fn flush_store_prov_tls_counters() {
+    let _ = STORE_PROV_TLS.try_with(StoreProvTlsCounters::flush);
+}
+
+#[cfg(test)]
+mod store_prov_tls_tests {
+    use super::*;
+    use std::{hint::black_box, sync::Barrier, thread, time::Instant};
+
+    #[test]
+    fn store_provenance_tls_flush_and_thread_exit_keep_exact_totals() {
+        const WORKERS: u64 = 4;
+        let read = || (
+            STORE_PROV_READONLY_DISPATCHES.load(Ordering::Relaxed),
+            STORE_PROV_READONLY_UAV_BINDS_SKIPPED.load(Ordering::Relaxed),
+        );
+        let before = read();
+        let flushed = Barrier::new(WORKERS as usize + 1);
+        let checked = Barrier::new(WORKERS as usize + 1);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (1..=WORKERS).map(|work| {
+                let (flushed, checked) = (&flushed, &checked);
+                scope.spawn(move || {
+                    for _ in 0..work {
+                        note_store_prov_readonly_dispatch();
+                    }
+                    for _ in 0..work * 2 {
+                        note_store_prov_readonly_uav_bind_skipped();
+                    }
+                    flush_store_prov_tls_counters();
+                    flush_store_prov_tls_counters();
+                    flushed.wait();
+                    checked.wait();
+                    for _ in 0..work {
+                        note_store_prov_readonly_dispatch();
+                        note_store_prov_readonly_uav_bind_skipped();
+                    }
+                })
+            }).collect();
+            let sum: u64 = (1..=WORKERS).sum();
+            flushed.wait();
+            let after_flush = read();
+            checked.wait();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            assert_eq!(after_flush, (before.0 + sum, before.1 + 2 * sum));
+        });
+        let sum: u64 = (1..=WORKERS).sum();
+        assert_eq!(read(), (before.0 + 2 * sum, before.1 + 3 * sum));
+    }
+
+    #[test]
+    #[ignore = "timing-only four-thread counter benchmark"]
+    fn store_provenance_four_thread_counter_microbench() {
+        const WORKERS: usize = 4;
+        const EVENTS_PER_WORKER: usize = 577_500;
+        const EVENTS_PER_LIST: usize = 256;
+        let atomic = AtomicU64::new(0);
+        let mut samples = [[0.0; 9]; 2];
+        for repeat in 0..=samples[0].len() {
+            for shift in 0..samples.len() {
+                let arm = (repeat + shift) % samples.len();
+                let start_gate = Barrier::new(WORKERS + 1);
+                let batched_before = STORE_PROV_READONLY_UAV_BINDS_SKIPPED.load(Ordering::Relaxed);
+                atomic.store(0, Ordering::Relaxed);
+                let elapsed = thread::scope(|scope| {
+                    let workers: Vec<_> = (0..WORKERS).map(|_| {
+                        let (start_gate, atomic) = (&start_gate, &atomic);
+                        scope.spawn(move || {
+                            start_gate.wait();
+                            let mut remaining = EVENTS_PER_WORKER;
+                            while remaining != 0 {
+                                let events = remaining.min(EVENTS_PER_LIST);
+                                if arm == 0 {
+                                    for _ in 0..events {
+                                        black_box(());
+                                        atomic.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    for _ in 0..events {
+                                        black_box(());
+                                        note_store_prov_readonly_uav_bind_skipped();
+                                    }
+                                    flush_store_prov_tls_counters();
+                                }
+                                remaining -= events;
+                            }
+                        })
+                    }).collect();
+                    let start = Instant::now();
+                    start_gate.wait();
+                    for worker in workers {
+                        worker.join().unwrap();
+                    }
+                    start.elapsed()
+                });
+                let expected = (WORKERS * EVENTS_PER_WORKER) as u64;
+                let count = if arm == 0 {
+                    atomic.load(Ordering::Relaxed)
+                } else {
+                    STORE_PROV_READONLY_UAV_BINDS_SKIPPED.load(Ordering::Relaxed) - batched_before
+                };
+                assert_eq!(count, expected);
+                if repeat != 0 {
+                    samples[arm][repeat - 1] = elapsed.as_secs_f64() * 1e9 / expected as f64;
+                }
+            }
+        }
+        for (name, mut ns) in ["atomic", "tls-batched"].into_iter().zip(samples) {
+            ns.sort_unstable_by(f64::total_cmp);
+            eprintln!("[store-provenance-counters] workers={WORKERS} events/worker={EVENTS_PER_WORKER} arm={name} median={:.2} p10={:.2} p90={:.2} ns/event", ns[4], ns[0], ns[8]);
+        }
+    }
+}
+
 pub(crate) fn store_provenance_report() {
     if crate::perf_flags::store_provenance() {
-        tracing::info!(
+        flush_store_prov_tls_counters();
+        tracing::debug!(
             store_prov_readonly_dispatches = STORE_PROV_READONLY_DISPATCHES.load(Ordering::Relaxed),
             store_prov_readonly_uav_binds_skipped = STORE_PROV_READONLY_UAV_BINDS_SKIPPED.load(Ordering::Relaxed),
             store_prov_uav_barriers_elided = STORE_PROV_UAV_BARRIERS_ELIDED.load(Ordering::Relaxed),
@@ -2178,7 +2349,7 @@ fn exact_compute_uav(globals: &[Global], textures: &[Texture]) -> bool {
 
 pub(crate) fn mark_dispatch(list: &HostList, read_only: bool, resource_free: bool) {
     if read_only {
-        STORE_PROV_READONLY_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        note_store_prov_readonly_dispatch();
     }
     if resource_free {
         list.mark_dispatch_without_resources();
@@ -2591,7 +2762,7 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     unsafe { list.list7.Barrier(&[group]) };
 }
 
-fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     if barriers.is_empty() {
         return;
     }
@@ -2720,6 +2891,7 @@ pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst
 pub(crate) fn compute_uav(list: &HostList) {
     flush_for_dispatch(list);
     list.mark_work();
+    list.bump_indirect_epoch();
     record(
         &list.list7,
         &[COMPUTE_UAV],
@@ -2730,6 +2902,7 @@ pub(crate) fn compute_uav(list: &HostList) {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    list.bump_indirect_epoch();
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -2921,7 +3094,7 @@ fn capture_prior_before_stated(list: &HostList, read: &mut Read) {
 
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     if crate::t4::enabled() && count != 0 {
-        list.t4_join_before_barrier();
+        list.t4_join_before_tex_barrier();
     }
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
@@ -2933,11 +3106,25 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if let Some((slot, layout, kept)) = read.guide_discard {
             crate::gbuffer::guide_discarded(slot, layout, kept, list.id());
         }
-        if crate::t4::enabled()
-            && (read.kept.iter().any(|g| g.sync.iter().any(|s| s & SYNC_SPLIT != 0))
-                || read.textures.iter().any(|t| t.sync.iter().any(|s| s & SYNC_SPLIT != 0)))
-        {
-            list.t4_note_split_barrier();
+        if let Some((slot, layout, flags)) = read.guide_discard_flag {
+            crate::gbuffer::guide_discard_flagged(slot, layout, flags, list.id());
+        }
+        if crate::t4::enabled() {
+            let has_split = read.kept.iter().any(|g| g.sync.iter().any(|s| s & SYNC_SPLIT != 0))
+                || read.textures.iter().any(|t| t.sync.iter().any(|s| s & SYNC_SPLIT != 0));
+            if has_split {
+                list.t4_note_split_barrier();
+            }
+            // Non-texture barriers (global, buffer, unknown group, split, or zero/copy
+            // side-effects) must join pending async BLAS flights; pure texture layout
+            // barriers cannot touch vertex/index buffers or RTAS.
+            if has_split
+                || !read.kept.is_empty()
+                || !read.zeroed.is_empty()
+                || !read.copied.is_empty()
+            {
+                list.t4_note_non_tex_barrier();
+            }
         }
         read.widen();
         read.host_access();
@@ -3027,6 +3214,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     zero_textures(list, read, base_idx);
                 }
             }
+            list.bump_indirect_epoch();
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -4216,7 +4404,7 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
     if crate::t4::enabled() {
-        list.t4_join_before_barrier();
+        list.t4_join_before_tex_barrier();
     }
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
@@ -4234,6 +4422,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.bump_indirect_epoch();
     flush(list);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);

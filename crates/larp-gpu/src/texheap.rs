@@ -241,11 +241,12 @@ struct Growth {
     need: crate::cardmem::Need,
     held: Option<crate::cardmem::Reservation>,
     refused: bool,
+    trim_wanted: bool,
 }
 
 impl Growth {
     fn new(need: crate::cardmem::Need) -> Self {
-        Self { need, held: None, refused: false }
+        Self { need, held: None, refused: false, trim_wanted: false }
     }
 
     fn ledger(&mut self) -> LarpLedger {
@@ -253,10 +254,40 @@ impl Growth {
     }
 }
 
+const PRESSURE_TRIM_COOLDOWN_MS: u64 = 500;
+static LAST_PRESSURE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &AtomicU64, alias_draining: bool) -> bool {
+    if alias_draining {
+        return false;
+    }
+    let now = now_ms.max(1);
+    loop {
+        let prev = last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PRESSURE_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_trim_ms.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+    }
+}
+
 extern "C" fn growth_reserve(ctx: *mut c_void, bytes: u64) -> i32 {
     let growth = unsafe { &mut *ctx.cast::<Growth>() };
     growth.held = None;
-    match crate::cardmem::reserve(bytes, growth.need) {
+    let reserved = crate::cardmem::reserve(bytes, growth.need);
+    if growth.need == crate::cardmem::Need::Required
+        && reserved.as_ref().is_none_or(|held| held.past_target())
+        && should_trim_for_pressure(
+            crate::host::now_ms(),
+            &LAST_PRESSURE_TRIM_MS,
+            crate::poolheap::has_replaced(),
+        )
+    {
+        growth.trim_wanted = true;
+    }
+    match reserved {
         Some(held) => {
             let bits = if held.past_target() { LEDGER_PAST } else { LEDGER_WITHIN }
                 | if held.tracked() { LEDGER_TRACKED } else { 0 };
@@ -864,12 +895,19 @@ pub(crate) fn texture(
                 &mut saved,
             )
         };
-        (made, texture, bytes, how, saved, growth.refused)
+        (made, texture, bytes, how, saved, growth.refused, growth.trim_wanted)
     };
-    let (mut made, mut texture, mut bytes, mut how, mut saved, refused) = place(crate::cardmem::Need::Required);
+    let (mut made, mut texture, mut bytes, mut how, mut saved, mut refused, trim_wanted) =
+        place(crate::cardmem::Need::Required);
+    if trim_wanted {
+        crate::mips::try_trim_for_pressure();
+        if refused && how & HOW_REFUSED != 0 {
+            (made, texture, bytes, how, saved, refused, _) = place(crate::cardmem::Need::Required);
+        }
+    }
     if refused && how & HOW_REFUSED != 0 {
         crate::cardmem::relieve();
-        (made, texture, bytes, how, saved, _) = place(crate::cardmem::Need::Emergency);
+        (made, texture, bytes, how, saved, _, _) = place(crate::cardmem::Need::Emergency);
     } else if (made.is_err() || texture.is_null()) && crate::cardmem::commit::is_oom_hresult(made) {
         let mut first = Some(made);
         let retry = crate::cardmem::commit::retry_once_with(
@@ -882,7 +920,7 @@ pub(crate) fn texture(
                 if let Some(hr) = first.take() {
                     return Err(hr);
                 }
-                let (hr, tex, b, h, sv, _) = place(crate::cardmem::Need::Emergency);
+                let (hr, tex, b, h, sv, _, _) = place(crate::cardmem::Need::Emergency);
                 if hr.is_ok() && !tex.is_null() {
                     Ok((hr, tex, b, h, sv))
                 } else {
@@ -1681,5 +1719,24 @@ mod relocate_tests {
         assert_eq!(own.card_bytes(), card - TINY_CARD_BLOCK);
         assert!(read_back(host, &moved) == pattern, "the moved texture outlives the old block");
         drop((moved, ours));
+    }
+
+    #[test]
+    fn pressure_trim_respects_cooldown_and_alias_drain() {
+        let last = AtomicU64::new(0);
+        // Suppressed while a replaced alias pool is draining; does not consume cooldown.
+        assert!(!should_trim_for_pressure(1_000, &last, true));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+
+        // Fires once normal pressure is observed, then enforces the 500 ms cooldown.
+        assert!(should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_499, &last, false));
+
+        // Fires again once the cooldown expires, unless an alias pool is draining.
+        assert!(!should_trim_for_pressure(1_500, &last, true));
+        assert!(should_trim_for_pressure(1_500, &last, false));
+        assert!(!should_trim_for_pressure(1_999, &last, false));
+        assert!(should_trim_for_pressure(2_000, &last, false));
     }
 }

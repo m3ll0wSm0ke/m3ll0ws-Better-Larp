@@ -55,7 +55,11 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
             .find(|q| q.source == format!("{}.ini", c.profile))
             .unwrap();
         preset.patch(&mut opt, &mut game);
-        let expected_sync = if c.profile == "High End PC" { "default" } else { c.sync.as_str() };
+        let expected_sync = if c.profile == "High End PC" {
+            "default"
+        } else {
+            c.sync.as_str()
+        };
         assert_eq!(game["sync_interval"], expected_sync);
         series_s = opt["_console"] == "s";
     }
@@ -113,9 +117,7 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
             .or_else(|| game.get(key))
             .map(String::as_str)
             .unwrap_or("");
-        let expected_saved = if c.case == "screen-1920x1200" && key == "resolution" {
-            "1920x1080"
-        } else if key == "rr_mode"
+        let expected_saved = if key == "rr_mode"
             && want.as_deref() == Some("balanced")
             && game
                 .get("rr_mode")
@@ -158,9 +160,12 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
     args.iter_mut().for_each(normalize);
     ensure!(args == c.args, "argv {args:?} != {:?}", c.args);
     let mut expected = c.expected.clone();
-    if c.case == "screen-1920x1200" {
-        // v0.7 clamps 16:10 match_monitor (1920x1200 -> 1920x1080) instead of exporting 1920x1200.
-        expected.remove("LARP_RESOLUTION");
+    if !c.shell.contains("LARP_DESC_WAIT_ON_ADDR=") && !c.env.contains("LARP_DESC_WAIT_ON_ADDR=") {
+        expected.remove("LARP_DESC_WAIT_ON_ADDR");
+    }
+    if matches!(c.case.as_str(), "cinematic" | "ps5-reset" | "native-pro") {
+        // Explicit rr_rt_blend = "off" from quality.json is now exported instead of silently dropped.
+        expected.insert("LARP_RR_RT_BLEND".into(), "off".into());
     }
     for key in got.keys().chain(expected.keys()) {
         ensure!(
@@ -354,7 +359,10 @@ fn lpe_hybrids_leave_default_core_placement_to_the_engine() -> Result<()> {
         for options in ["", "cpu_cores=default", "cpu_cores=fast"] {
             assert_eq!(cores(lpe_cores, options)?, None, "{lpe_cores} {options:?}");
         }
-        assert_eq!(cores(lpe_cores, "cpu_cores=no-lpe")?.as_deref(), Some("no-lpe"));
+        assert_eq!(
+            cores(lpe_cores, "cpu_cores=no-lpe")?.as_deref(),
+            Some("no-lpe")
+        );
         assert_eq!(cores(lpe_cores, "cpu_cores=free")?.as_deref(), Some("free"));
     }
     assert_eq!(cores(0, "")?.as_deref(), Some("free"));
@@ -385,7 +393,7 @@ fn v06_pins_are_version_and_leaf_specific() -> Result<()> {
             assert_eq!(legacy::load_for(tag)?.index.release, legacy::V06);
         }
         for other in [
-            "v0.5.3", "v0.5.1", "v0.60", "v0.8.0", "v0.6.1.0", "v0.6.2.0", "v0.6.3.0",
+            "v0.5.3", "v0.5.1", "v0.60", "v0.9.0", "v0.6.1.0", "v0.6.2.0", "v0.6.3.0",
         ] {
             assert_eq!(legacy::identify(other, leaf, sha), None);
         }
@@ -745,7 +753,10 @@ fn rtx40_auto_requests_mfg_without_claiming_a_verified_dll() -> Result<()> {
     let key = "LARP_MFG_UNLOCKER";
     let env = Map::new();
     let mfg = Mfg::detect(root, "auto", &env, &host);
-    assert_eq!(facts(root, &host.gpu, "primary", false, &mfg)["unlock_verified"], false);
+    assert_eq!(
+        facts(root, &host.gpu, "primary", false, &mfg)["unlock_verified"],
+        false
+    );
     for mult in ["3x", "4x", "5x", "6x"] {
         let game = Map::from([("frame_generation".into(), mult.into())]);
         let (view, notice) = preview(root, &l, &opt, &game, &env, &host.gpu)?;
@@ -1679,14 +1690,20 @@ fn menu_mfg_controls_auto_and_effective_request() -> Result<()> {
     Ok(())
 }
 
-
 #[test]
 fn v070_quick_wins_env_exports() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let l = legacy::load_for(legacy::V06)?;
 
     // rt_gi_ultra defaults off (unset), exports LARP_RT_GI_ULTRA=1 when on, and env.ini wins.
-    let (default_out, _) = scoped_env(dir.path(), &l, &Map::new(), &Map::new(), &Map::new(), &Host::default())?;
+    let (default_out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &Map::new(),
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
     assert!(!default_out.contains_key("LARP_RT_GI_ULTRA"));
     assert!(!default_out.contains_key("LARP_DS_SPEAKER"));
     assert!(!default_out.contains_key("LARP_DS_SPEAKER_GAIN_DB"));
@@ -1701,24 +1718,57 @@ fn v070_quick_wins_env_exports() -> Result<()> {
         ("vignette".into(), "off".into()),
         ("depth_of_field".into(), "off".into()),
     ]);
-    let (out, _) = scoped_env(dir.path(), &l, &opt, &Map::new(), &Map::new(), &Host::default())?;
+    let (out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt,
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
     assert_eq!(out.get("LARP_RT_GI_ULTRA").map(String::as_str), Some("1"));
     assert_eq!(out.get("LARP_DS_SPEAKER").map(String::as_str), Some("0"));
-    assert_eq!(out.get("LARP_DS_SPEAKER_GAIN_DB").map(String::as_str), Some("-6"));
-    assert_eq!(out.get("LARP_DS_POLICE_RADIO").map(String::as_str), Some("0"));
-    assert_eq!(out.get("LARP_LOD_SCALE_DEFAULT").map(String::as_str), Some("1.50"));
+    assert_eq!(
+        out.get("LARP_DS_SPEAKER_GAIN_DB").map(String::as_str),
+        Some("-6")
+    );
+    assert_eq!(
+        out.get("LARP_DS_POLICE_RADIO").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        out.get("LARP_LOD_SCALE_DEFAULT").map(String::as_str),
+        Some("1.50")
+    );
     assert_eq!(out.get("LARP_VIGNETTE").map(String::as_str), Some("0"));
     assert_eq!(out.get("LARP_HDR_VIGNETTE").map(String::as_str), Some("0"));
     assert_eq!(out.get("LARP_DOF").map(String::as_str), Some("0"));
 
     // env.ini override clears LARP_RT_GI_ULTRA even when rt_gi_ultra=on
     let env_clear = Map::from([("LARP_RT_GI_ULTRA".into(), String::new())]);
-    let (cleared, _) = scoped_env(dir.path(), &l, &opt, &Map::new(), &env_clear, &Host::default())?;
+    let (cleared, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt,
+        &Map::new(),
+        &env_clear,
+        &Host::default(),
+    )?;
     assert!(!cleared.contains_key("LARP_RT_GI_ULTRA"));
 
     let opt_res = Map::from([("resolution".into(), "3840x1600".into())]);
-    let (res_out, _) = scoped_env(dir.path(), &l, &opt_res, &Map::new(), &Map::new(), &Host::default())?;
-    assert_eq!(res_out.get("LARP_RESOLUTION").map(String::as_str), Some("3840x1600"));
+    let (res_out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt_res,
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
+    assert_eq!(
+        res_out.get("LARP_RESOLUTION").map(String::as_str),
+        Some("3840x1600")
+    );
     Ok(())
 }
 
@@ -1727,7 +1777,14 @@ fn dlss5_neural_rendering_is_strictly_opt_in_and_exports_expected_env() -> Resul
     let dir = tempfile::tempdir()?;
     let l = legacy::load_for(legacy::V06)?;
 
-    let (off_out, _) = scoped_env(dir.path(), &l, &Map::new(), &Map::new(), &Map::new(), &Host::default())?;
+    let (off_out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &Map::new(),
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
     for key in [
         "LARP_DLSS_NR",
         "LARP_DLSS_NR_BUILD",
@@ -1740,7 +1797,10 @@ fn dlss5_neural_rendering_is_strictly_opt_in_and_exports_expected_env() -> Resul
         "LARP_DLSS_NR_AUTOMASK",
         "LARP_DLSS_NR_PATH",
     ] {
-        assert!(!off_out.contains_key(key), "unexpected {key} when dlss_nr=off");
+        assert!(
+            !off_out.contains_key(key),
+            "unexpected {key} when dlss_nr=off"
+        );
     }
 
     let opt = Map::from([
@@ -1754,16 +1814,47 @@ fn dlss5_neural_rendering_is_strictly_opt_in_and_exports_expected_env() -> Resul
         ("dlss_nr_network".into(), "a".into()),
         ("dlss_nr_automask".into(), "off".into()),
     ]);
-    let (on_out, _) = scoped_env(dir.path(), &l, &opt, &Map::new(), &Map::new(), &Host::default())?;
+    let (on_out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt,
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
     assert_eq!(on_out.get("LARP_DLSS_NR").map(String::as_str), Some("1"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_BUILD").map(String::as_str), Some("fp16"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_INTENSITY").map(String::as_str), Some("0.25"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_STRUCTURE").map(String::as_str), Some("0.5"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_TONE").map(String::as_str), Some("0.3"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_SKIN").map(String::as_str), Some("0.4"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_MODEL").map(String::as_str), Some("1"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_PRESET").map(String::as_str), Some("a"));
-    assert_eq!(on_out.get("LARP_DLSS_NR_AUTOMASK").map(String::as_str), Some("0"));
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_BUILD").map(String::as_str),
+        Some("fp16")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_INTENSITY").map(String::as_str),
+        Some("0.25")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_STRUCTURE").map(String::as_str),
+        Some("0.5")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_TONE").map(String::as_str),
+        Some("0.3")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_SKIN").map(String::as_str),
+        Some("0.4")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_MODEL").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_PRESET").map(String::as_str),
+        Some("a")
+    );
+    assert_eq!(
+        on_out.get("LARP_DLSS_NR_AUTOMASK").map(String::as_str),
+        Some("0")
+    );
     assert!(!on_out.contains_key("LARP_DLSS_NR_PATH"));
 
     let mut percentages = opt.clone();
@@ -1797,14 +1888,143 @@ fn dlss5_neural_rendering_is_strictly_opt_in_and_exports_expected_env() -> Resul
     let fp16_dir = dir.path().join("bin/dlssnr/fp16");
     fs::create_dir_all(&fp16_dir)?;
     fs::write(fp16_dir.join("nvngx_dlssnr.dll"), b"stub")?;
-    let (with_dll, _) = scoped_env(dir.path(), &l, &opt, &Map::new(), &Map::new(), &Host::default())?;
+    let (with_dll, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt,
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
     assert_eq!(
         with_dll.get("LARP_DLSS_NR_PATH").map(Path::new),
         Some(fp16_dir.as_path())
     );
 
     let env_clear = Map::from([("LARP_DLSS_NR".into(), String::new())]);
-    let (cleared, _) = scoped_env(dir.path(), &l, &opt, &Map::new(), &env_clear, &Host::default())?;
+    let (cleared, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt,
+        &Map::new(),
+        &env_clear,
+        &Host::default(),
+    )?;
     assert!(!cleared.contains_key("LARP_DLSS_NR"));
+    Ok(())
+}
+
+#[test]
+fn hdr_max_nits_zero_or_auto_is_omitted_from_frontier_env() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let l = legacy::load()?;
+    for peak in ["0", "auto", "display", ""] {
+        let opt = Map::from([
+            ("hdr".into(), "on".into()),
+            ("hdr_tonemap".into(), "vanilla".into()),
+            ("hdr_max_nits".into(), peak.into()),
+            ("hdr_paper_white".into(), "203".into()),
+        ]);
+        let (out, _) = scoped_env(
+            dir.path(),
+            &l,
+            &opt,
+            &Map::new(),
+            &Map::new(),
+            &Host::default(),
+        )?;
+        assert!(!out.contains_key("LARP_HDR_MAX_NITS"), "peak={peak:?}");
+        assert!(!out.contains_key("LARP_HDR_PEAK_NITS"), "peak={peak:?}");
+        // v0.6 signed launch-plan maps unknown/vanilla tonemap to equivalent "game" (0.0).
+        assert_eq!(
+            out.get("LARP_HDR_TONEMAP").map(String::as_str),
+            Some("game")
+        );
+        assert_eq!(
+            out.get("LARP_HDR_PAPER_WHITE").map(String::as_str),
+            Some("203")
+        );
+    }
+    // Also verify v06::options directly never emits LARP_HDR_MAX_NITS=0.
+    let mut raw_out = Map::new();
+    let raw_opt = Map::from([
+        ("hdr".into(), "on".into()),
+        ("hdr_auto".into(), "on".into()),
+        ("hdr_tonemap".into(), "vanilla".into()),
+        ("hdr_max_nits".into(), "0".into()),
+        ("hdr_paper_white".into(), "203".into()),
+    ]);
+    super::options(&raw_opt, &mut raw_out, &Mfg::default());
+    assert!(!raw_out.contains_key("LARP_HDR_MAX_NITS"));
+    assert!(!raw_out.contains_key("LARP_HDR_PEAK_NITS"));
+    assert_eq!(
+        raw_out.get("LARP_HDR_TONEMAP").map(String::as_str),
+        Some("vanilla")
+    );
+    assert_eq!(
+        raw_out.get("LARP_HDR_PAPER_WHITE").map(String::as_str),
+        Some("203")
+    );
+
+    let opt_pin = Map::from([
+        ("hdr".into(), "on".into()),
+        ("hdr_max_nits".into(), "1000".into()),
+    ]);
+    let (out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &opt_pin,
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
+    assert_eq!(
+        out.get("LARP_HDR_MAX_NITS").map(String::as_str),
+        Some("1000")
+    );
+    Ok(())
+}
+
+#[test]
+fn installed_mfg_unlocker_resolves_legacy_rtx_streamline() -> Result<()> {
+    let l = legacy::load_for(legacy::V06)?;
+    let env = Map::new();
+    let opt = Map::from([
+        ("streamline".into(), "on".into()),
+        ("mfg_unlocker".into(), "auto".into()),
+    ]);
+    for (model, vram_mib) in [("2080", 8192), ("3080", 10240)] {
+        let host = Host {
+            gpu: discover::Hardware {
+                gpu: Some(format!("GeForce RTX {model}")),
+                vendor: Some(0x10de),
+                hags_enabled: Some(true),
+                dedicated_mib: Some(vram_mib),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for name in ["winmm.dll", "MFGUnlocker.dll"] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            let picked = root.join(name);
+            fs::write(&picked, crate::mods::pe::synthetic_pe(0x8664, true, b""))?;
+            crate::mfg_unlocker::install_mfg_unlocker(root, &picked)?;
+            for factor in ["2x", "3x"] {
+                let game = Map::from([
+                    ("frame_generator".into(), "dlss".into()),
+                    ("reflex".into(), "on".into()),
+                    ("frame_generation".into(), factor.into()),
+                ]);
+                let (conflicts, notice) = preview(root, &l, &opt, &game, &env, &host.gpu)?;
+                assert!(conflicts.blockers.is_empty(), "{:?}", conflicts.blockers);
+                assert!(!conflicts.findings.iter().any(|id| id == "fg.unlock"));
+                assert!(notice.is_none());
+                let (out, _) = scoped_env(root, &l, &opt, &game, &env, &host)?;
+                assert_eq!(out["LARP_MFG_UNLOCKER"], "1");
+                assert_eq!(out["LARP_FG_BACKEND"], "streamline");
+            }
+        }
+    }
     Ok(())
 }

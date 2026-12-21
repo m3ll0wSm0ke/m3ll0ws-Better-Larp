@@ -243,6 +243,32 @@ pub(crate) fn positions_read() -> bool {
     })
 }
 
+static REPLACEMENTS_READ_POSITIONS: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn replacements_read_positions() -> bool {
+    let folder = FOLDER.get();
+    if folder.is_none() {
+        return true;
+    }
+    *REPLACEMENTS_READ_POSITIONS.get_or_init(|| {
+        let read = read_positions_in(folder);
+        tracing::info!(read, "shader replacements: a variant of one binds the triangles' positions pool");
+        read
+    })
+}
+
+fn read_positions_in(folder: Option<&Result<HashMap<(ReplacementHash, &'static str), File>, String>>) -> bool {
+    match folder {
+        Some(Ok(files)) => files.values().any(reads_positions_in_any_variant),
+        _ => true,
+    }
+}
+
+fn reads_positions_in_any_variant(file: &File) -> bool {
+    reads_positions(file)
+        || [&file.wide, &file.od, &file.at_6_10].into_iter().flatten().any(|variant| reads_positions_in_any_variant(variant))
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -1272,7 +1298,7 @@ fn parse_env_default_on(raw: Option<&str>) -> bool {
 }
 
 /// Whether `signatures_compatible` guards graphics shader replacements against
-/// 16-bit vs 32-bit `ISG1`/`OSG1`/`PSG1` component-width mismatches with the
+/// `ISG1`/`OSG1`/`PSG1` component type or mask mismatches with the
 /// active translator (`LARP_REPLACE_SIG_GUARD`, default ON).
 fn sig_guard_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1280,7 +1306,7 @@ fn sig_guard_enabled() -> bool {
         let on = parse_env_default_on(std::env::var("LARP_REPLACE_SIG_GUARD").ok().as_deref());
         tracing::info!(
             enabled = on,
-            "shader replacements: OSG1/ISG1/PSG1 signature width guard (LARP_REPLACE_SIG_GUARD)"
+            "shader replacements: OSG1/ISG1/PSG1 signature type and mask guard (LARP_REPLACE_SIG_GUARD)"
         );
         on
     })
@@ -1293,11 +1319,11 @@ struct SigRow {
     sys_val: u32,
     reg: u32,
     mask: u8,
-    half: bool,
+    comp: u32,
 }
 
-/// Parses `(semantic, register, mask, is_16bit)` rows from an `ISG1`/`OSG1`/`PSG1` part.
-fn parse_sig_widths(dxil: &[u8], fourcc: FourCC) -> Option<Vec<SigRow>> {
+/// Parses `(semantic, register, mask, component_type)` rows from an `ISG1`/`OSG1`/`PSG1` part.
+fn parse_sig_rows(dxil: &[u8], fourcc: FourCC) -> Option<Vec<SigRow>> {
     let c = Container::parse(dxil).ok()?;
     let Some(part) = c.part(fourcc) else {
         return Some(Vec::new());
@@ -1337,7 +1363,7 @@ fn parse_sig_widths(dxil: &[u8], fourcc: FourCC) -> Option<Vec<SigRow>> {
                 sys_val,
                 reg,
                 mask,
-                half: (4..=6).contains(&comp),
+                comp,
             });
         }
     }
@@ -1354,8 +1380,8 @@ fn sig_rows_match_semantic(a: &SigRow, b: &SigRow) -> bool {
     false
 }
 
-/// Whether a graphics `replacement` uses the same 16-bit vs 32-bit signature
-/// widths per matched inter-stage element as `translated` (`OSG1`/`PSG1` for
+/// Whether a graphics `replacement` uses the same component types and
+/// masks per matched inter-stage element as `translated` (`OSG1`/`PSG1` for
 /// vertex/mesh, `ISG1`/`PSG1` for pixel).
 pub(crate) fn signatures_compatible(stage: &str, translated: &[u8], replacement: &[u8]) -> bool {
     let chunks: &[FourCC] = match stage {
@@ -1367,11 +1393,11 @@ pub(crate) fn signatures_compatible(stage: &str, translated: &[u8], replacement:
         return true;
     }
     for &fourcc in chunks {
-        let Some(a) = parse_sig_widths(translated, fourcc) else {
+        let Some(a) = parse_sig_rows(translated, fourcc) else {
             tracing::warn!(stage, "shader replace sig guard: translated DXIL signature unreadable; skipping check");
             continue;
         };
-        let Some(b) = parse_sig_widths(replacement, fourcc) else {
+        let Some(b) = parse_sig_rows(replacement, fourcc) else {
             return false;
         };
         for ea in &a {
@@ -1379,14 +1405,14 @@ pub(crate) fn signatures_compatible(stage: &str, translated: &[u8], replacement:
             for eb in &b {
                 if sig_rows_match_semantic(ea, eb) {
                     matched_sem = true;
-                    if ea.half != eb.half {
+                    if ea.comp != eb.comp || ea.mask != eb.mask {
                         return false;
                     }
                 }
             }
             if !matched_sem {
                 for eb in &b {
-                    if ea.reg == eb.reg && (ea.mask & eb.mask) != 0 && ea.half != eb.half {
+                    if ea.reg == eb.reg && (ea.mask & eb.mask) != 0 && ea.comp != eb.comp {
                         return false;
                     }
                 }
@@ -1397,13 +1423,13 @@ pub(crate) fn signatures_compatible(stage: &str, translated: &[u8], replacement:
 }
 
 /// Whether a producer stage (`OSG1`/`PSG1`, e.g. MS/VS) and consumer stage
-/// (`ISG1`, e.g. PS) agree on 16-bit vs 32-bit component widths before D3D12
+/// (`ISG1`, e.g. PS) agree on component type and mask coverage before D3D12
 /// `CreatePipelineState`.
 pub(crate) fn stages_link_compatible(producer_dxil: &[u8], consumer_dxil: &[u8]) -> bool {
     let (Some(osg), Some(psg), Some(isg)) = (
-        parse_sig_widths(producer_dxil, FourCC::OSG1),
-        parse_sig_widths(producer_dxil, FourCC::PSG1),
-        parse_sig_widths(consumer_dxil, FourCC::ISG1),
+        parse_sig_rows(producer_dxil, FourCC::OSG1),
+        parse_sig_rows(producer_dxil, FourCC::PSG1),
+        parse_sig_rows(consumer_dxil, FourCC::ISG1),
     ) else {
         return false;
     };
@@ -1418,14 +1444,14 @@ pub(crate) fn stages_link_compatible(producer_dxil: &[u8], consumer_dxil: &[u8])
         for &eo in &outs {
             if sig_rows_match_semantic(ei, eo) {
                 matched_sem = true;
-                if ei.half != eo.half {
+                if ei.comp != eo.comp || ei.mask & !eo.mask != 0 {
                     return false;
                 }
             }
         }
         if !prod_is_mesh && !matched_sem {
             for &eo in &outs {
-                if ei.reg == eo.reg && (ei.mask & eo.mask) != 0 && ei.half != eo.half {
+                if ei.reg == eo.reg && (ei.mask & eo.mask) != 0 && ei.comp != eo.comp {
                     return false;
                 }
             }
@@ -1597,6 +1623,7 @@ fn settle_tables(file: &File, host: &mut HostShader) {
     // or title-place sampler numbering its)
     host.lds_meetings = [0; 2];
     host.promo_cbvs.clear();
+    host.static_views.clear();
     host.global_sampler_regs = false;
 }
 
@@ -1732,7 +1759,7 @@ fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File
             hash,
             stage,
             file = %code.path.display(),
-            "shader replacement refused: signature component width differs from active translator (OSG1/ISG1/PSG1); the translation is used"
+            "shader replacement refused: signature component type or mask differs from active translator (OSG1/ISG1/PSG1); the translation is used"
         );
         return None;
     }
@@ -1840,6 +1867,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -2246,6 +2274,7 @@ strides
             constant_reads: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         };
 
         let mut v1_host = make_host();
@@ -2326,6 +2355,25 @@ strides
             out.extend_from_slice(d);
         }
         out
+    }
+
+    #[test]
+    fn packed_uint_rows_reject_float_and_missing_channels() {
+        let uint = minimal_sig_container(Some(*b"OSG1"), 1);
+        let float = minimal_sig_container(Some(*b"OSG1"), 3);
+        let mut input = minimal_sig_container(Some(*b"ISG1"), 1);
+        assert!(!signatures_compatible("mesh", &uint, &float));
+        assert!(!stages_link_compatible(&float, &input));
+        assert!(stages_link_compatible(&uint, &input));
+
+        let mut narrow = uint.clone();
+        let row_mask = 36 + 8 + 8 + 24;
+        narrow[row_mask] = 3;
+        assert!(!signatures_compatible("vertex", &uint, &narrow));
+        assert!(!stages_link_compatible(&narrow, &input));
+        input[row_mask] = 3;
+        assert!(stages_link_compatible(&uint, &input));
+        assert!(stages_link_compatible(&narrow, &input));
     }
 
     #[test]
@@ -2691,6 +2739,7 @@ mod sparse_layout_tests {
             slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         }
     }
 
@@ -2720,6 +2769,41 @@ mod flat_table_space_tests {
 
     fn binding(kind: u32, space: u32, lower: u32, upper: u32) -> Binding {
         Binding { kind, space, lower, upper, structure: false }
+    }
+
+    #[test]
+    fn any_variant_binding_the_positions_pool_reads_positions() {
+        let pool = || binding(7, ROOT_CBV_SPACE, 250, 255);
+        let other = || binding(7, ROOT_CBV_SPACE, 0, 3);
+        assert!(!reads_positions_in_any_variant(&replacement_file(vec![other()], false)));
+        assert!(reads_positions_in_any_variant(&replacement_file(vec![pool()], false)));
+        for variant in 0..3 {
+            let mut file = replacement_file(vec![other()], false);
+            let reader = Some(Box::new(replacement_file(vec![pool()], false)));
+            match variant {
+                0 => file.wide = reader,
+                1 => file.od = reader,
+                _ => file.at_6_10 = reader,
+            }
+            assert!(reads_positions_in_any_variant(&file), "variant {variant}");
+        }
+    }
+
+    #[test]
+    fn the_positions_pool_is_unread_only_by_a_read_folder_without_a_reader() {
+        assert!(read_positions_in(None));
+        assert!(read_positions_in(Some(&Err("unreadable".to_owned()))));
+        assert!(!read_positions_in(Some(&Ok(HashMap::new()))));
+        let folder = |reader: bool| {
+            let mut files = HashMap::new();
+            files.insert((ReplacementHash(1), "compute"), replacement_file(vec![binding(7, ROOT_CBV_SPACE, 0, 3)], false));
+            let mut tail = replacement_file(Vec::new(), false);
+            tail.at_6_10 = reader.then(|| Box::new(replacement_file(vec![binding(7, ROOT_CBV_SPACE, 254, 254)], false)));
+            files.insert((ReplacementHash(2), "pixel"), tail);
+            Ok(files)
+        };
+        assert!(!read_positions_in(Some(&folder(false))));
+        assert!(read_positions_in(Some(&folder(true))));
     }
 
     fn replacement_file(bindings: Vec<Binding>, v1_table_abi: bool) -> File {
@@ -2764,6 +2848,7 @@ mod flat_table_space_tests {
             slot_views: vec![(0, 4)],
             flat_tables,
             promo_cbvs: vec![PromoCbv { reg: 0, table_slot: 0, entry_idx: 2, max_bytes: 256 }],
+            static_views: Vec::new(),
         }
     }
 
@@ -2864,6 +2949,7 @@ mod flat_table_space_tests {
             slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         };
         let file = replacement_file(
             vec![binding(2, USER_DATA_SPACE, 0, 0), binding(2, FLAT_TABLE_SPACE, 0, 0)],
@@ -2883,7 +2969,7 @@ mod flat_table_space_tests {
         )
         .expect("narrow sparse replaced PS with retained flat_tables fits MeshS23");
         assert_eq!(mapped.kind, GfxCanonKind::MeshS23);
-        assert_eq!(mapped.kind.dwords(), 28);
+        assert_eq!(mapped.kind.dwords(), crate::pipeline::gfx_canon::MS_S23_DWORDS);
         assert_eq!(mapped.stages[1].user_data, Some((PARAM_PS_USER_DATA, 4)));
         assert_eq!(mapped.stages[1].flat_tables, vec![(0, GfxCanonKind::MeshS23.ps_flat_base())]);
 

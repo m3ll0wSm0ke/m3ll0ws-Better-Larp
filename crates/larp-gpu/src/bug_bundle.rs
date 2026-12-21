@@ -374,8 +374,6 @@ fn current_fg_tag() -> (String, u32) {
         ("xefg".to_owned(), crate::xefg::shown_each().saturating_sub(1))
     } else if let Some(g) = crate::dlssfg::running() {
         (g.name().to_owned(), crate::dlssfg::generated_each())
-    } else if crate::skodar::ready() {
-        ("skodar".to_owned(), crate::skodar::generating())
     } else {
         ("none".to_owned(), 0)
     }
@@ -1218,12 +1216,6 @@ fn detect_summary_anomalies(
         || vars.iter().any(|(k, v)| k.eq_ignore_ascii_case("LARP_TREE_TESS") && v.trim() == "1")
     {
         out.push("STALE_TREE_TESS: tree_tessellation override active".to_owned());
-    }
-
-    if (crate::skodar::ready() || crate::dlssfg::skodar_asked())
-        && (host_meta.mfg_loaded || crate::slfg::live())
-    {
-        out.push("CONFLICT: skodar + mfg_unlocker/streamline active simultaneously".to_owned());
     }
 
     let sr = crate::shader_replace::snapshot();

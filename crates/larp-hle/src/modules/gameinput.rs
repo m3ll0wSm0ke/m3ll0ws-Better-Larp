@@ -24,7 +24,10 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod band;
 mod feedback;
+mod feel;
+pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
 mod overlay;
 mod haptics;
@@ -103,6 +106,14 @@ pub fn install_dualsense_triggers() {
         haptics::install();
         install_console_ctrl_handler();
     }
+}
+
+pub use haptics::DUALSENSE_MOD;
+
+/// Leaves the haptics, the pad speaker and the PS5 feel to that mod; call
+/// before [`install_dualsense_triggers`] when it will load.
+pub fn defer_dualsense_haptics_to_mod() {
+    haptics::defer_to_mod();
 }
 
 #[cfg(windows)]
@@ -710,97 +721,16 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-#[inline(never)]
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool) -> bool {
-    use crate::settings as menu;
-    let held = menu_held(pads, keys, overlay, menu::legacy_open());
-    let pad_pressed = pads.iter().flatten().any(PadState::pressed);
-    if pad_pressed || !keys.is_empty() {
-        menu::from_pad(pad_pressed && keys.is_empty());
-    }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let anything = !keys.is_empty() || pad_pressed;
-    menu::input_with_keys(held, anything, &raw_vks)
-}
-
 #[inline(never)]
 fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
-    let (overlay, handed_reads) = overlay::frame(pads, keys);
-    let reads = (pads as &_, keys.as_slice());
-    let host = handed_reads.as_ref().map_or(reads, |(pads, keys)| (pads, keys.as_slice()));
-    let (menu_pads, menu_keys) = menu_reads(handed_reads.is_some(), host, reads);
-    menu_input(menu_pads, menu_keys, overlay) || larp_gpu::overlay::ingame::is_open()
+    overlay::frame(pads, keys);
+    crate::settings::first_person_key(first_person_held(keys));
+    larp_gpu::overlay::ingame::is_open()
 }
 
-fn menu_held(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool, legacy_open: bool) -> u32 {
-    use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
-        (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
-        (0x26, menu::UP),
-        (0x28, menu::DOWN),
-        (0x25, menu::LEFT),
-        (0x27, menu::RIGHT),
-        (0x0D, menu::CONFIRM),
-        (0x1B, menu::BACK),
-        (0x09, menu::NEXT_PAGE),
-        (0x21, menu::PREV_PAGE),
-        (0x22, menu::NEXT_PAGE),
-        (0x51, menu::PREV_PAGE),
-        (0x45, menu::NEXT_PAGE),
-        (0x20, menu::RESET),
-        (0x46, menu::RESET_ALL),
-    ];
-    const BUTTONS: [(u32, u32); 10] = [
-        (UP, menu::UP),
-        (DOWN, menu::DOWN),
-        (LEFT, menu::LEFT),
-        (RIGHT, menu::RIGHT),
-        (A, menu::CONFIRM),
-        (B, menu::BACK),
-        (LEFT_SHOULDER, menu::PREV_PAGE),
-        (RIGHT_SHOULDER, menu::NEXT_PAGE),
-        (X, menu::RESET),
-        (Y, menu::RESET_ALL),
-    ];
-    let mut held = KEYS
-        .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .fold(0, |all, (_, action)| all | action);
-    for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
-            held |= menu::TOGGLE;
-        }
-        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-        // The left stick as a d-pad.
-        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
-            if on {
-                held |= action;
-            }
-        }
-    }
-    if (overlay || larp_gpu::overlay::ingame::bench()) && !legacy_open {
-        held &= !menu::TOGGLE;
-    }
-    held
-}
-
-type Reads<'a> = (&'a [Option<PadState>; PADS], &'a [KeyState]);
-
-fn menu_reads<'a>(handed: bool, host: Reads<'a>, left: Reads<'a>) -> Reads<'a> {
-    if handed { host } else { left }
+fn first_person_held(keys: &[KeyState]) -> bool {
+    const F7: u8 = 0x76;
+    keys.iter().any(|k| k.virtual_key == F7)
 }
 
 #[repr(C)]
@@ -1177,11 +1107,26 @@ impl Hub {
                 touchpad::poll(None);
             }
         }
+        if !blocked
+            && !script::host_input_isolated()
+            && mouse::game_window_focused()
+            && crate::mapmouse::is_map_active()
+            && connections.iter().zip(raw_pads.iter()).any(|(conn, pad)| {
+                conn.is_some()
+                    && pad.as_ref().is_some_and(|p| {
+                        [p.left_x, p.left_y, p.right_x, p.right_y]
+                            .iter()
+                            .any(|v| v.abs() > 0.25)
+                    })
+            })
+        {
+            crate::mapmouse::on_pad_stick();
+        }
         if camera_bind != pad_camera::Bind::Off {
             let in_play = !blocked && !script::host_input_isolated() && mouse::game_window_focused()
                 && crate::mousehook::pause_state() == larp_ingame_ui::GamePauseState::Playing;
-            if pad_camera::poll(camera_bind, connections, raw_pads, grips, in_play) {
-                crate::settings::toggle_first_person();
+            if pad_camera::poll(camera_bind, connections, raw_pads, &mut pads, grips, in_play) {
+                crate::settings::toggle_first_person_session();
             }
         }
         #[cfg(windows)]

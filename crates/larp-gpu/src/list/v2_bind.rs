@@ -155,6 +155,12 @@ impl SentPoint {
         self.slot_set = 0;
     }
 
+    pub(crate) fn forget_mask(&mut self, mask: u64) {
+        let clear = mask & self.slot_set;
+        self.param_valid &= !clear;
+        self.slot_set &= !clear;
+    }
+
     pub(crate) fn forget_cbvs_in(&mut self, from: u64, len: u64, cbv_kind: u8) {
         let end = from.saturating_add(len);
         let mut set = self.slot_set;
@@ -262,6 +268,37 @@ impl SentPoint {
         self.const_valid |= range_mask(base, len);
         Some((0, len))
     }
+
+    #[cold]
+    pub(crate) fn patch_constant_dword(
+        &mut self,
+        param: u32,
+        const_kind: u8,
+        index: u32,
+        value: u32,
+    ) -> bool {
+        let p = param as usize;
+        let idx = index as usize;
+        if p < MAX_ROOT_PARAMS {
+            let bit = 1u64 << p;
+            if self.param_valid & bit != 0
+                && self.const_alloc & bit != 0
+                && self.slot_kinds[p] == const_kind
+                && idx < self.const_len[p] as usize
+            {
+                let at = self.const_base[p] as usize + idx;
+                let vbit = 1u64 << at;
+                if self.const_valid & vbit != 0 && self.const_values[at] == value {
+                    return false;
+                }
+                self.const_values[at] = value;
+                self.const_valid |= vbit;
+                return true;
+            }
+            self.param_valid &= !bit;
+        }
+        true
+    }
 }
 
 /// Content key for one bound render target view. Keyed by resolved host resource,
@@ -324,6 +361,10 @@ pub(crate) struct FastSent {
     om: HostOmState,
     topology: Option<i32>,
     gpu_write_epoch: (u64, u64),
+    /// Per-bind-point `(list_id, texture_writes, rt_write_epoch)`.
+    epochs: [(u64, u64, u64); 2],
+    static_dirty: [u64; 2],
+    rt_dirty: [u64; 2],
     #[cfg(test)]
     pub(crate) elisions: Elisions,
 }
@@ -344,28 +385,77 @@ impl FastSent {
             om: HostOmState::default(),
             topology: None,
             gpu_write_epoch: (0, 0),
+            epochs: [(0, 0, 0); 2],
+            static_dirty: [0; 2],
+            rt_dirty: [0; 2],
             #[cfg(test)]
             elisions: Elisions::default(),
         }
     }
 
     pub(crate) fn begin(&mut self, compute: bool) {
-        if compute {
-            self.invalidate_compute();
+        let bp = usize::from(compute);
+        self.points[bp].clear();
+        self.epochs[bp] = (0, 0, 0);
+        self.static_dirty[bp] = 0;
+        self.rt_dirty[bp] = 0;
+    }
+
+    pub(crate) fn begin_at(&mut self, compute: bool, epochs: (u64, u64, u64)) {
+        let bp = usize::from(compute);
+        self.points[bp].clear();
+        self.epochs[bp] = epochs;
+        self.static_dirty[bp] = 0;
+        self.rt_dirty[bp] = 0;
+    }
+
+    pub(crate) fn sync_epochs(
+        &mut self,
+        compute: bool,
+        epochs: (u64, u64, u64),
+        static_data_params: u64,
+        rtas_params: u64,
+    ) {
+        let bp = usize::from(compute);
+        let prev = self.epochs[bp];
+        if prev.0 != epochs.0 {
+            if prev.0 == 0 {
+                self.epochs[bp] = epochs;
+            } else {
+                self.begin_at(compute, epochs);
+                return;
+            }
         } else {
-            self.points[0].clear();
+            if prev.1 != epochs.1 {
+                self.static_dirty[bp] = u64::MAX;
+            }
+            if prev.2 != epochs.2 {
+                self.rt_dirty[bp] = u64::MAX;
+            }
+            self.epochs[bp] = epochs;
+        }
+        let stale_static = self.static_dirty[bp] & static_data_params;
+        if stale_static != 0 {
+            self.points[bp].forget_mask(stale_static);
+            self.static_dirty[bp] &= !stale_static;
+        }
+        let stale_rt = self.rt_dirty[bp] & rtas_params;
+        if stale_rt != 0 {
+            self.points[bp].forget_mask(stale_rt);
+            self.rt_dirty[bp] &= !stale_rt;
         }
     }
 
     pub(crate) fn invalidate_all(&mut self) {
-        self.points[0].clear();
-        self.invalidate_compute();
+        self.begin(false);
+        self.begin(true);
         self.om.clear();
         self.topology = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn invalidate_compute(&mut self) {
-        self.points[1].clear();
+        self.begin(true);
     }
 
     pub(crate) fn invalidate_root_views(&mut self) {
@@ -462,6 +552,23 @@ impl FastSent {
         }
         span
     }
+
+    #[cold]
+    pub(crate) fn patch_constant_dword(
+        &mut self,
+        compute: bool,
+        param: u32,
+        const_kind: u8,
+        index: u32,
+        value: u32,
+    ) -> bool {
+        let emit = self.points[usize::from(compute)].patch_constant_dword(param, const_kind, index, value);
+        #[cfg(test)]
+        if !emit {
+            self.elisions.constants += 1;
+        }
+        emit
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +656,38 @@ mod tests {
         assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), None);
         assert_eq!(sent.check_and_update_constants(false, 63, constants, &[9; 65]), Some((0, 65)));
         assert_eq!(sent.check_and_update_constants(false, 63, constants, &full), Some((0, 64)));
+    }
+
+    #[test]
+    fn fast_sent_rt_write_epoch_invalidates_only_rtas_params_even_across_non_rt_pipelines() {
+        let mut sent = FastSent::new();
+        let (srv, cbv, table) = (1, 2, 4);
+        sent.begin_at(true, (10, 0, 0));
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x1000));
+        assert!(sent.check_and_update_slot(true, 2, table, 0x2000));
+        assert!(sent.check_and_update_slot(true, 4, srv, 0x4000));
+
+        // RT write bumps rt_write_epoch 0 -> 1. Intervening non-RT pipeline (rtas=0)
+        // keeps non-RT params cached while leaving param 4 dirty for the next RT pipeline.
+        sent.sync_epochs(true, (10, 0, 1), 1 << 2, 0);
+        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x1000));
+        assert!(!sent.check_and_update_slot(true, 2, table, 0x2000));
+
+        // Next RT pipeline re-emits param 4 while keeping params 1 & 2 cached.
+        sent.sync_epochs(true, (10, 0, 1), 1 << 2, 1 << 4);
+        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x1000));
+        assert!(!sent.check_and_update_slot(true, 2, table, 0x2000));
+        assert!(sent.check_and_update_slot(true, 4, srv, 0x4000));
+
+        // Texture write bumps texture_writes 0 -> 1 -> invalidates only static_data_params (bit 2).
+        sent.sync_epochs(true, (10, 1, 1), 1 << 2, 1 << 4);
+        assert!(!sent.check_and_update_slot(true, 1, cbv, 0x1000));
+        assert!(sent.check_and_update_slot(true, 2, table, 0x2000));
+        assert!(!sent.check_and_update_slot(true, 4, srv, 0x4000));
+
+        // New list id clears the bind point.
+        sent.sync_epochs(true, (11, 0, 0), 1 << 2, 1 << 4);
+        assert!(sent.check_and_update_slot(true, 1, cbv, 0x1000));
     }
 
     const LOG: u64 = 1;
@@ -664,5 +803,22 @@ mod tests {
         assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
         sent.invalidate_root_views();
         assert!(sent.check_and_update_slot(false, 0, srv, 0x1000));
+    }
+
+    #[test]
+    fn fast_sent_patch_constant_dword_updates_and_dedups() {
+        let mut sent = FastSent::new();
+        let const_kind = 5u8;
+        assert_eq!(sent.check_and_update_constants(false, 0, const_kind, &[10, 20, 30, 40]), Some((0, 4)));
+        // Same value is deduped.
+        assert!(!sent.patch_constant_dword(false, 0, const_kind, 2, 30));
+        // New value emits and updates cached dword.
+        assert!(sent.patch_constant_dword(false, 0, const_kind, 2, 99));
+        // Repeating the patched value is deduped.
+        assert!(!sent.patch_constant_dword(false, 0, const_kind, 2, 99));
+        // Whole-slice check sees the patched value without re-emitting.
+        assert_eq!(sent.check_and_update_constants(false, 0, const_kind, &[10, 20, 99, 40]), None);
+        // Uncached param emits and stays safe.
+        assert!(sent.patch_constant_dword(false, 7, const_kind, 0, 123));
     }
 }

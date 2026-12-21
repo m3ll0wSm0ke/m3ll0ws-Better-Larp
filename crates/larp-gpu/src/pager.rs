@@ -350,9 +350,9 @@ fn fg_output_size(
 fn fg_highres_active() -> bool {
     let fg_on = fg_or_framewarp_requested(
         crate::dlssfg::asked_count(),
-        crate::dlssfg::skodar_asked(),
+        false,
         crate::xefg::on(),
-        crate::slfg::live() || crate::skodar::ready() || crate::xefg::presents(),
+        crate::slfg::live() || crate::xefg::presents(),
         crate::framewarp::wanted(),
     );
     if !fg_on {
@@ -502,6 +502,43 @@ fn resolve_unlocked_stream_budget(
     (target > own).then_some(target)
 }
 
+const SERIES_X_POOL: u64 = 6236 << 20;
+const FREE_RAM_RESERVE: u64 = 12 << 30;
+const FREE_COMMIT_RESERVE: u64 = 14 << 30;
+const GROWTH_STEP: u64 = 256 << 20;
+
+fn available_system_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some((mem.ullAvailPhys, mem.ullAvailPageFile))
+}
+
+fn limit_growth_to_free_memory(asked: u64, own: u64, target: u64, ram_free: u64, commit_free: u64) -> u64 {
+    if asked != 0 || own != SERIES_X_POOL {
+        return target;
+    }
+    let room = ram_free
+        .saturating_sub(FREE_RAM_RESERVE)
+        .min(commit_free.saturating_sub(FREE_COMMIT_RESERVE));
+    let limit = own.saturating_add(room / 2);
+    if limit >= target {
+        return target;
+    }
+    (limit & !(GROWTH_STEP - 1)).max(own)
+}
+
+fn scale_category(value: u64, own: u64, chosen: u64) -> u64 {
+    if own == 0 || chosen == own {
+        return value;
+    }
+    if chosen > own && (value > own || value % PAGE as u64 != 0) {
+        return value;
+    }
+    let scaled = u128::from(value) * u128::from(chosen) / u128::from(own);
+    (scaled as u64) & !(PAGE as u64 - 1)
+}
+
 const KEEP_CATEGORY_AT_OR_UNDER: u64 = 16 << 20;
 
 fn scaled_category_budget(category: u64, asked: u64, own: u64) -> u64 {
@@ -540,7 +577,11 @@ fn lower_budget() {
                 return;
             }
             let reserved = RESERVED.load(Relaxed);
-            match resolve_unlocked_stream_budget(asked, own, reserved, physical, stream_pool_16g_cap_enabled()) {
+            let (ram_free, commit_free) = available_system_memory().unwrap_or((u64::MAX, u64::MAX));
+            let unlocked = resolve_unlocked_stream_budget(asked, own, reserved, physical, stream_pool_16g_cap_enabled())
+                .map(|target| limit_growth_to_free_memory(asked, own, target, ram_free, commit_free))
+                .filter(|&target| target > own);
+            match unlocked {
                 Some(target) => {
                     STREAM_POOL_UNLOCK_APPLIED.store(true, std::sync::atomic::Ordering::Release);
                     let mut categories = [[0u64; 2]; CATEGORIES];
@@ -549,7 +590,7 @@ fn lower_budget() {
                         // SAFETY: the title's ten category budgets in its mapped image during pager init.
                         unsafe {
                             c[0] = at.read_volatile();
-                            c[1] = ((u128::from(c[0]) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF;
+                            c[1] = scale_category(c[0], own, target);
                             at.write_volatile(c[1]);
                         }
                     }
@@ -1596,6 +1637,22 @@ impl RefusalKind {
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
 /// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusalStep {
+    Spin,
+    Yield,
+    Wait,
+}
+
+fn refusal_step(streak: u32, park: bool) -> RefusalStep {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalStep::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD if !park => RefusalStep::Yield,
+        _ => RefusalStep::Wait,
+    }
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1631,11 +1688,11 @@ fn reset_refusal_spin() {
     REFUSAL_SPIN.set(0);
 }
 
-fn note_refusal_streak() -> bool {
+fn note_refusal_streak() -> u32 {
     REFUSAL_SPIN.with(|spin| {
         let streak = spin.get().saturating_add(1);
         spin.set(streak);
-        streak > REFUSAL_SPIN_THRESHOLD
+        streak
     })
 }
 
@@ -1652,18 +1709,22 @@ fn refusal_park() -> bool {
 
 /// Called after releasing the title lock and arena state. The epoch is
 /// captured with the refusal so a concurrent free before the wait is seen.
+#[cfg(test)]
 fn backoff_refusal(kind: RefusalKind, epoch: u64, timeout: Duration, on_wait: impl FnOnce()) -> Option<WaitEnd> {
-    note_refusal_streak().then(|| kind.wait_timeout_with_hook(epoch, timeout, on_wait))
+    (note_refusal_streak() > REFUSAL_SPIN_THRESHOLD).then(|| kind.wait_timeout_with_hook(epoch, timeout, on_wait))
 }
 
-/// Default refusal backoff: past the burst threshold, yield the core via
-/// `std::thread::yield_now()` instead of parking (which rounds up to the OS
-/// timer tick on Windows), unless `LARP_REFUSAL_PARK=1` opts into Condvar parking.
 fn backoff_refusal_in_game(kind: RefusalKind, epoch: u64) {
-    if refusal_park() {
-        let _ = backoff_refusal(kind, epoch, REFUSAL_BACKOFF, || {});
-    } else if note_refusal_streak() {
-        std::thread::yield_now();
+    refuse_with(refusal_step(note_refusal_streak(), refusal_park()), kind, epoch, REFUSAL_BACKOFF);
+}
+
+fn refuse_with(step: RefusalStep, kind: RefusalKind, epoch: u64, timeout: Duration) {
+    match step {
+        RefusalStep::Spin => {}
+        RefusalStep::Yield => std::thread::yield_now(),
+        RefusalStep::Wait => {
+            let _ = kind.wait_timeout_with_hook(epoch, timeout, || {});
+        }
     }
 }
 
@@ -2284,6 +2345,63 @@ mod tests {
     }
 
     #[test]
+    fn category_growth_is_proportional_and_keeps_sentinel_entries() {
+        let old = SERIES_X_POOL;
+        let new = 12 << 30;
+        let page = PAGE as u64;
+        assert_eq!(scale_category(old / 4, old, new), (u128::from(old / 4) * u128::from(new) / u128::from(old)) as u64 & !(page - 1));
+        assert_eq!(scale_category(3 * page, old, new), 5 * page);
+        for entry in [0, 3 * page + 1, old + page, u32::MAX as u64, u64::MAX] {
+            assert_eq!(scale_category(entry, old, new), entry);
+        }
+        assert_eq!(scale_category(3 * page + 1, old, old / 2), page);
+        assert_eq!(scale_category(3 * page, old, old), 3 * page);
+        assert_eq!(scale_category(3 * page, 0, new), 3 * page);
+    }
+
+    #[test]
+    fn category_shrink_still_floors_to_pages_for_every_entry() {
+        let old = SERIES_X_POOL;
+        for value in [0, 1, 3 * PAGE as u64 + 7, old / 3, old, old + 5, u64::MAX] {
+            let scaled = scale_category(value, old, old / 2);
+            assert_eq!(scaled, ((u128::from(value) * u128::from(old / 2) / u128::from(old)) as u64) & !0xFFFF);
+        }
+    }
+
+    #[test]
+    fn free_memory_only_ever_reduces_the_automatic_unlock() {
+        const GIB: u64 = 1 << 30;
+        let own = SERIES_X_POOL;
+        let target = 12 * GIB;
+        assert_eq!(limit_growth_to_free_memory(0, own, target, 64 * GIB, 80 * GIB), target);
+        assert_eq!(limit_growth_to_free_memory(0, own, target, u64::MAX, u64::MAX), target);
+        for odd in [target + 1, target - 1, target + (1 << 20), 8 * GIB + 12345] {
+            assert_eq!(limit_growth_to_free_memory(0, own, odd, 64 * GIB, 80 * GIB), odd);
+            assert_eq!(limit_growth_to_free_memory(0, own, odd, u64::MAX, u64::MAX), odd);
+        }
+        assert_eq!(limit_growth_to_free_memory(0, own, target, 20 * GIB, 80 * GIB), (own + 4 * GIB) & !(GROWTH_STEP - 1));
+        assert_eq!(limit_growth_to_free_memory(0, own, target, 64 * GIB, 22 * GIB), (own + 4 * GIB) & !(GROWTH_STEP - 1));
+        for (ram, commit) in [(0, 0), (12 * GIB, 80 * GIB), (64 * GIB, 14 * GIB), (11 * GIB, 13 * GIB)] {
+            assert_eq!(limit_growth_to_free_memory(0, own, target, ram, commit), own);
+        }
+        let mut last = 0;
+        for ram in (0..=40).map(|g| g * GIB) {
+            let got = limit_growth_to_free_memory(0, own, target, ram, 80 * GIB);
+            assert!(got >= own && got <= target && got >= last, "{ram}");
+            assert_eq!(got % GROWTH_STEP == 0 || got == own, true);
+            last = got;
+        }
+    }
+
+    #[test]
+    fn free_memory_never_overrides_an_explicit_ask_or_another_title_layout() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(limit_growth_to_free_memory(10 * GIB, SERIES_X_POOL, 10 * GIB, 0, 0), 10 * GIB);
+        assert_eq!(limit_growth_to_free_memory(0, 4 * GIB, 12 * GIB, 0, 0), 12 * GIB);
+        assert_eq!(limit_growth_to_free_memory(0, SERIES_X_POOL + 1, 12 * GIB, 0, 0), 12 * GIB);
+    }
+
+    #[test]
     fn stream_pool_12g_requires_at_least_24_gib_host_ram() {
         assert!(!stream_pool_12g_ram_allowed(16 << 30));
         assert!(!stream_pool_12g_ram_allowed((24 << 30) - 1));
@@ -2459,13 +2577,50 @@ mod tests {
             assert_eq!(t.used(), 0);
         }
 
-        // Default yield path returns immediately past the spin threshold without parking.
         reset_refusal_spin();
-        for i in 0..=REFUSAL_SPIN_THRESHOLD + 2 {
-            let past = note_refusal_streak();
-            assert_eq!(past, i >= REFUSAL_SPIN_THRESHOLD);
+        for i in 1..=REFUSAL_SPIN_THRESHOLD + 2 {
+            assert_eq!(note_refusal_streak(), i);
         }
         reset_refusal_spin();
+    }
+
+    #[test]
+    fn sustained_refusal_spins_then_yields_then_waits_a_bounded_millisecond() {
+        assert_eq!(refusal_step(1, false), RefusalStep::Spin);
+        assert_eq!(refusal_step(16, false), RefusalStep::Spin);
+        assert_eq!(refusal_step(17, false), RefusalStep::Yield);
+        assert_eq!(refusal_step(64, false), RefusalStep::Yield);
+        for streak in [65, 100_000, u32::MAX] {
+            assert_eq!(refusal_step(streak, false), RefusalStep::Wait);
+        }
+        assert_eq!(refusal_step(16, true), RefusalStep::Spin);
+        assert_eq!(refusal_step(17, true), RefusalStep::Wait);
+        assert_eq!(REFUSAL_BACKOFF, Duration::from_millis(1));
+
+        let _serial = title_of_statics(2 * MIB, 0);
+        let kind = RefusalKind::Budget;
+        let started = Instant::now();
+        for _ in 0..64 {
+            refuse_with(refusal_step(17, false), kind, kind.epoch(), Duration::from_secs(5));
+        }
+        assert!(started.elapsed() < Duration::from_secs(1), "yields never park");
+
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let epoch = kind.epoch();
+            let end = kind.wait_timeout_with_hook(epoch, Duration::from_secs(5), || entered.send(()).unwrap());
+            (end, started.elapsed())
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).expect("sustained refusal entered the wait");
+        notify_freed(true, FreedSlots::default());
+        let (end, waited) = waiter.join().unwrap();
+        assert_eq!(end, WaitEnd::Freed);
+        assert!(waited < Duration::from_secs(1), "a free wakes the sustained wait");
+
+        let started = Instant::now();
+        refuse_with(RefusalStep::Wait, kind, kind.epoch(), REFUSAL_BACKOFF);
+        assert!(started.elapsed() < Duration::from_millis(500), "the sustained wait is bounded");
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

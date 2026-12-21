@@ -217,6 +217,84 @@ pub fn set_vignette_off(off: bool) {
     }
 }
 
+/// Constant-buffer slot and byte offset of the 212-byte radial-falloff + screen-edge
+/// gradient block neutralized at draw/dispatch time when Vignette (Dark Edges) is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VignetteCbTarget {
+    pub(crate) table_slot: u8,
+    pub(crate) entry_idx: u32,
+    pub(crate) patch_start: usize,
+}
+
+/// Whether the runtime screen vignette ("Dark Edges") setting is currently off (`<= 0.001`).
+#[inline]
+pub(crate) fn vignette_off_now() -> bool {
+    vignette_strength() <= 0.001
+}
+
+/// Whether `shader_hash` is one of the 12 `PS_Composite*_97148495` variants and
+/// the runtime screen vignette setting is currently off (`<= 0.001`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn composite_vignette_off(shader_hash: &str) -> bool {
+    vignette_off_now() && COMPOSITE_VARIANTS.contains(&shader_hash)
+}
+
+/// Returns the constant-buffer override target for every shader that evaluates the
+/// PostFX screen-edge gradient & radial falloff block (all 12 `PS_Composite*_97148495`
+/// variants, the 4 alternate/late composite variants, and
+/// `CS_ComputeLuminanceBilateralGrid_fd055897` which builds the local-exposure grid).
+///
+/// Neutralizing both the local-exposure bilateral grid and the PostFX composite keeps
+/// grid luminance lookups synchronized so disabling Vignette never produces tile-sized
+/// sky/cloud/water/silhouette blocks (`#260`–`#280`), with zero shader recompilation.
+pub(crate) fn vignette_cb_target(shader_hash: &str) -> Option<VignetteCbTarget> {
+    if COMPOSITE_VARIANTS.contains(&shader_hash) {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x540 / 32,
+            patch_start: 592,
+        })
+    } else if shader_hash == BILATERAL_GRID_SHADER {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x80 / 32,
+            patch_start: 16,
+        })
+    } else if LATE_COMPOSITE_ENTRY9.contains(&shader_hash) {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x120 / 32,
+            patch_start: 592,
+        })
+    } else if LATE_COMPOSITE_ENTRY10.contains(&shader_hash) {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x140 / 32,
+            patch_start: 592,
+        })
+    } else {
+        None
+    }
+}
+
+/// Local-exposure luminance bilateral grid compute shader
+/// (`BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897`), whose CB at Table 1 + 0x80
+/// (entry 4) stores the identical 212-byte radial-falloff + screen-edge gradient block at
+/// `[16..228)` (`0x10..0xE4`, offset `-576` from `PS_Composite` CB4 `[592..804)`).
+pub(crate) const BILATERAL_GRID_SHADER: &str = "fd46520032208bed";
+
+/// Alternate/late PostFX composite variants sharing the exact `CB4[592..804)` layout at
+/// Table 1 + 0x120 (entry 9) and Table 1 + 0x140 (entry 10).
+pub(crate) const LATE_COMPOSITE_ENTRY9: &[&str] = &[
+    "82d44f765c54eb89",
+    "2ec90dde3a54bd61",
+];
+pub(crate) const LATE_COMPOSITE_ENTRY10: &[&str] = &[
+    "1965252b040ab7a1",
+    "6866a329e6c04b06",
+];
+
 /// Composite variants with both vignette masks. The HDR output helpers are separate.
 pub(crate) const COMPOSITE_VARIANTS: &[&str] = &[
     "04162eaed327d750",
@@ -594,5 +672,40 @@ mod vignette_tests {
 
         ask(Field::Vignette as u8, None);
         ask(Field::ToneMapper as u8, Some(f64::from(prev_tm)));
+    }
+
+    #[test]
+    fn vignette_cb_target_covers_composite_bilateral_grid_and_late_composites() {
+        use super::{
+            BILATERAL_GRID_SHADER, COMPOSITE_VARIANTS, LATE_COMPOSITE_ENTRY9, LATE_COMPOSITE_ENTRY10,
+            VignetteCbTarget, vignette_cb_target,
+        };
+        for &h in COMPOSITE_VARIANTS {
+            assert_eq!(
+                vignette_cb_target(h),
+                Some(VignetteCbTarget { table_slot: 1, entry_idx: 42, patch_start: 592 }),
+                "PS_Composite {h}"
+            );
+        }
+        assert_eq!(
+            vignette_cb_target(BILATERAL_GRID_SHADER),
+            Some(VignetteCbTarget { table_slot: 1, entry_idx: 4, patch_start: 16 }),
+        );
+        for &h in LATE_COMPOSITE_ENTRY9 {
+            assert_eq!(
+                vignette_cb_target(h),
+                Some(VignetteCbTarget { table_slot: 1, entry_idx: 9, patch_start: 592 }),
+                "late composite entry 9 {h}"
+            );
+        }
+        for &h in LATE_COMPOSITE_ENTRY10 {
+            assert_eq!(
+                vignette_cb_target(h),
+                Some(VignetteCbTarget { table_slot: 1, entry_idx: 10, patch_start: 592 }),
+                "late composite entry 10 {h}"
+            );
+        }
+        assert_eq!(vignette_cb_target("0000000000000000"), None);
+        assert_eq!(vignette_cb_target("088013d3dd53cab2"), None);
     }
 }

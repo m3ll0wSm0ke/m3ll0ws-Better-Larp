@@ -1380,6 +1380,10 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// Latest host layout recorded for subresource 0 on any open command list
+    /// (`HostList::stated_all`), used by `HostList::guide_layout_of_now` when an earlier
+    /// G-buffer command list has recorded a non-undefined layout but not yet submitted.
+    recorded_layout0: std::sync::atomic::AtomicU32,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// Cached `(MipLevels.max(1), DepthOrArraySize.max(1))` from the host
@@ -1836,10 +1840,24 @@ pub(crate) fn lock_texture_table() -> TextureTable {
     textures()
 }
 
+pub(crate) enum LiveTextureLock {
+    Live(TextureTable),
+    Busy,
+    Missing,
+}
+
 #[inline(never)]
-pub(crate) fn lock_live_texture(resource: usize) -> Option<TextureTable> {
-    let live = textures();
-    live.contains(&resource).then_some(live)
+pub(crate) fn try_lock_live_texture(resource: usize) -> LiveTextureLock {
+    let live = match TEXTURES.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return LiveTextureLock::Busy,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    if live.contains(&resource) {
+        LiveTextureLock::Live(live)
+    } else {
+        LiveTextureLock::Missing
+    }
 }
 
 /// The title textures the host renders to or writes (targets, depth,
@@ -1883,6 +1901,20 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
+}
+
+pub(crate) fn same_backing(a: This, b: This) -> bool {
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let live = textures();
+    if !live.contains(&(a as usize)) || !live.contains(&(b as usize)) {
+        return false;
+    }
+    let (a, b) = (resource(a), resource(b));
+    let memory = |r: &Resource| (!matches!(r.backing, Backing::Handle(_))).then(|| r.data());
+    let shape = |d: &ResourceDesc| (d.dimension, d.width, d.height, d.mip_levels, d.depth_or_array_size);
+    memory(a).is_some_and(|at| memory(b) == Some(at)) && shape(&a.desc) == shape(&b.desc)
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -2443,6 +2475,18 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        Self::new(texture, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new_for_test(texture, layout);
+        copy.pooled = true;
+        copy
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
@@ -2453,6 +2497,7 @@ impl HostTexture {
         let format = desc.Format.0 as u32;
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
             shape: shape_of(&texture, &desc),
             view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             pooled: crate::poolheap::pooled(&texture),
@@ -2840,6 +2885,18 @@ impl HostTexture {
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         apply_stated(&mut layouts, self.shape, sub, layout);
+    }
+
+    /// Records the latest host layout covering subresource 0 written during open-list
+    /// barrier translation (`HostList::stated_all`) so cross-list guide planning can observe
+    /// non-undefined layouts before the producer command list submits.
+    pub(crate) fn note_recorded_layout0(&self, layout: u32) {
+        self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The latest host layout covering subresource 0 recorded on any open command list.
+    pub(crate) fn recorded_layout0(&self) -> u32 {
+        self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The layout of flattened subresource `subresource` after the lists
@@ -3997,6 +4054,25 @@ pub(crate) fn addressed_for_paging_test(address: u64, words: &[u32; 14]) -> This
     );
     assert_eq!(hr, S_OK);
     this
+}
+
+#[cfg(test)]
+pub(crate) fn texture_at_address_for_test(address: u64, format: u32, flags: u32, size: [u32; 2]) -> This {
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: u64::from(size[0]), height: size[1], depth_or_array_size: 1,
+        mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags,
+    };
+    let mut this = std::ptr::null();
+    let hr = create_at_address_impl(
+        std::ptr::null(), address, &ResourceDesc1::from_desc(desc), 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this, false,
+    );
+    assert_eq!(hr, S_OK);
+    this
+}
+
+#[cfg(test)]
+pub(crate) fn placed_view_for_test(address: u64, format: u32, size: [u32; 2]) -> This {
+    texture_at(address, &[3, 0, 0, 0, size[0], 0, size[1], 0x10001, format, 1, 0, 0, 0, 0]).expect("a placed view")
 }
 
 #[cfg(test)]

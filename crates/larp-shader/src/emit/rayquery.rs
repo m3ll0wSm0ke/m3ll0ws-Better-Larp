@@ -96,7 +96,7 @@ impl RayTarget {
 /// The query of a site with a candidate body, from its trace at E to its committed hit at
 /// X' ([`Kind::Trace`]).
 pub(super) struct OpenQuery {
-    rq: V,
+    pub(super) rq: V,
     /// Whether the lane traced (in E's guard, with a valid ray).
     traced: V,
     /// The ray as traced, as dwords: origin, direction, t min, t max.

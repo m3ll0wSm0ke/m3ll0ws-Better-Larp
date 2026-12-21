@@ -418,16 +418,31 @@ fn keep_lasting_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let value = std::env::var("LARP_KEEP_LASTING_PIPELINES").ok();
-        let on = !offline_preload() && keep_lasting_pipelines(value.as_deref(), total_ram_mib);
+        let low_memory = std::env::var("LARP_LOW_MEMORY").ok();
+        let on = !offline_preload()
+            && keep_lasting_pipelines_with_low_memory(value.as_deref(), low_memory.as_deref(), total_ram_mib);
         tracing::info!(on, "pipelines: retain blocking graphics pipelines (LARP_KEEP_LASTING_PIPELINES)");
         on
     })
 }
 
+#[cfg(test)]
 fn keep_lasting_pipelines(value: Option<&str>, ram_mib: impl FnOnce() -> Option<u64>) -> bool {
+    keep_lasting_pipelines_with_low_memory(value, None, ram_mib)
+}
+
+fn keep_lasting_pipelines_with_low_memory(
+    value: Option<&str>,
+    low_memory: Option<&str>,
+    ram_mib: impl FnOnce() -> Option<u64>,
+) -> bool {
     match value {
         Some(value) => parse_keep_drawn_pipelines(Some(value)),
-        None => ram_mib().is_some_and(|ram| ram > 32_768),
+        None => match low_memory.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "yes" | "true") => false,
+            Some("0" | "off" | "no" | "false") => true,
+            _ => ram_mib().is_some_and(|ram| ram > 32_768),
+        },
     }
 }
 
@@ -1228,9 +1243,34 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
+fn panic_summary(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Runs `work` inside `catch_unwind` so a panic during shader translation or
+/// driver PSO creation never kills a compile worker or leaves `p.done`,
+/// `BUSY`, or `WAITING` stuck forever (which would hang the menu hold).
+fn make_caught(p: &Pending, work: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        tracing::error!(
+            key = %p.key,
+            panic = %panic_summary(&*payload),
+            "pipeline: compile worker panicked; marking pipeline failed so waiters and menu hold do not hang"
+        );
+        p.maker.store(0, Ordering::Release);
+        p.finish_with(None);
+    }
+}
+
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    make_caught(p, || super::blobs::in_play(|| p.make()));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1839,7 +1879,7 @@ fn progress() {
                 }
             }
             let loading_screen = !bench && crate::overlay::ingame::on_loading_screen();
-            let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay());
+            let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay() && crate::overlay::perf::shader_toast());
             let native = !bench && crate::overlay::ingame::draws_prewarm();
             let legacy = match look {
                 Some(look) if native => {
@@ -2359,7 +2399,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            make_caught(p, || p.make());
         }
         return;
     }
@@ -2527,7 +2567,7 @@ fn active_workers(pool: usize, steady: usize, play_cap: usize, presented: u64, h
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(super) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -2914,11 +2954,15 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         if speculative {
-                            hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                            make_caught(&p, || {
+                                hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                            });
                         } else {
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            let _blob = BlobBackground::enter(i, &p, requested);
-                            p.make();
+                            make_caught(&p, || {
+                                let _making = Making::new(&p.maker, worker_id(i));
+                                let _blob = BlobBackground::enter(i, &p, requested);
+                                p.make();
+                            });
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         raised = after_made(lock, mark, raised);
@@ -4172,6 +4216,7 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4411,6 +4456,7 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         });
         let pair = |vertex: Arc<Shader>, pixel: Arc<Shader>| Arc::new(Pending::new(vec![vertex, pixel], None));
         let asked = pair(shader("vertex", "asked"), shader("pixel", "asked"));
@@ -4457,6 +4503,7 @@ mod tests {
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
                 rr_strip: OnceLock::new(),
+                rr_raw: OnceLock::new(),
             })
         };
         let drawn_with = |vertex: Arc<Shader>, pixel: Arc<Shader>| {
@@ -4506,6 +4553,7 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         })
     }
 
@@ -4995,6 +5043,9 @@ mod tests {
         assert!(keep_lasting_pipelines(None, || Some(32_769)));
         assert!(keep_lasting_pipelines(Some("1"), || panic!("explicit on skips RAM detection")));
         assert!(!keep_lasting_pipelines(Some("0"), || panic!("explicit off skips RAM detection")));
+        assert!(keep_lasting_pipelines_with_low_memory(None, Some("0"), || Some(16_384)));
+        assert!(!keep_lasting_pipelines_with_low_memory(None, Some("1"), || Some(65_536)));
+        assert!(!keep_lasting_pipelines_with_low_memory(None, None, || Some(16_384)));
     }
 
     #[test]
@@ -5494,5 +5545,24 @@ mod leave_out_tests {
             );
             assert!(super::parse_amd_leave_out(Some(bad), true, false).is_empty());
         }
+    }
+
+    #[test]
+    fn make_caught_marks_panicking_pipeline_done_and_clears_maker() {
+        use super::{Ordering, Pending, make_caught};
+        let ok = Pending::new(Vec::new(), None);
+        ok.maker.store(5, Ordering::Release);
+        let mut ran = false;
+        make_caught(&ok, || ran = true);
+        assert!(ran);
+        assert!(!ok.is_done(), "non-panicking work owns its own completion");
+        assert_eq!(ok.maker.load(Ordering::Acquire), 5);
+
+        let panicked = Pending::new(Vec::new(), None);
+        panicked.maker.store(9, Ordering::Release);
+        make_caught(&panicked, || panic!("simulated compile worker panic"));
+        assert!(panicked.is_done(), "panicking worker must mark pipeline done so waiters wake");
+        assert!(matches!(panicked.made.get(), Some(None)), "failed pipeline must record None");
+        assert_eq!(panicked.maker.load(Ordering::Acquire), 0, "maker id must clear on panic");
     }
 }

@@ -243,7 +243,6 @@ static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 const BACKEND_UNLOADED: u8 = 0;
 const BACKEND_NVAPI: u8 = 1;
-const BACKEND_SKODAR: u8 = 2;
 const BACKEND_STREAMLINE: u8 = 3;
 const EPOCH_MASK: u64 = (1 << 24) - 1;
 const SLEEP_REFUSALS_TO_LATCH: u32 = 3;
@@ -416,14 +415,13 @@ fn backend() -> u8 {
         Some(Ok(api)) => Some(api.streamline),
         _ => None,
     };
-    backend_from(loaded, crate::slfg::reflex_ready(), crate::skodar::reflex_ready(), crate::pacing::active())
+    backend_from(loaded, crate::slfg::reflex_ready(), crate::pacing::active())
 }
 
-fn backend_from(loaded: Option<bool>, sl_ready: bool, skodar_ready: bool, paced: bool) -> u8 {
+fn backend_from(loaded: Option<bool>, sl_ready: bool, paced: bool) -> u8 {
     match loaded {
-        Some(true) if skodar_ready => BACKEND_SKODAR,
         Some(true) => BACKEND_STREAMLINE,
-        Some(false) if paced && (sl_ready || skodar_ready) => BACKEND_UNLOADED,
+        Some(false) if paced && sl_ready => BACKEND_UNLOADED,
         Some(false) => BACKEND_NVAPI,
         None => BACKEND_UNLOADED,
     }
@@ -449,7 +447,6 @@ static BACKEND_MISMATCH: AtomicBool = AtomicBool::new(false);
 fn backend_name(backend: u8) -> &'static str {
     match backend {
         BACKEND_NVAPI => "nvapi",
-        BACKEND_SKODAR => "skodar_sl",
         BACKEND_STREAMLINE => "streamline",
         _ => "unloaded",
     }
@@ -514,7 +511,7 @@ fn wanted_now() -> u8 {
         }
         return Mode::Off as u8;
     }
-    if wanted == Mode::Off as u8 && (crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready())) && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
 fn api() -> Option<&'static Api> {
@@ -765,19 +762,17 @@ fn send_to(api: Option<&Result<Api, String>>, s: Setting) -> i32 {
 }
 
 fn send(api: &Api, s: Setting) -> i32 {
-    route(s, api.streamline, crate::skodar::reflex_mode, crate::slfg::reflex_set, |s| nvapi_set(api.set_sleep_mode, api.device, s))
+    route(s, api.streamline, crate::slfg::reflex_set, |s| nvapi_set(api.set_sleep_mode, api.device, s))
 }
 
 fn route(
     s: Setting,
     streamline: bool,
-    skodar: fn(u32, u32) -> i32,
     sl: fn(u32, u32) -> i32,
     nvapi: impl FnOnce(Setting) -> i32,
 ) -> i32 {
     let mode = streamline_mode(s.on(), s.mode == Mode::Boost as u8);
     match s.backend {
-        BACKEND_SKODAR if streamline => skodar(mode, s.interval_us),
         BACKEND_STREAMLINE if streamline => sl(mode, s.interval_us),
         BACKEND_NVAPI if !streamline => nvapi(s),
         _ if s.on() => -1,
@@ -819,8 +814,6 @@ fn reflex_can_limit(mode: u8) -> bool {
 fn generator_name() -> &'static str {
     if crate::xefg::on() {
         "xefg"
-    } else if crate::dlssfg::skodar_asked() {
-        "skodar"
     } else if crate::slfg::live() {
         "dlss_sl"
     } else if crate::dlssfg::running().is_some() {
@@ -831,7 +824,7 @@ fn generator_name() -> &'static str {
 }
 
 fn generated_counts() -> crate::pacing::FgCounts {
-    if (crate::dlssfg::skodar_asked() && crate::skodar::ready()) || crate::slfg::live() {
+    if crate::slfg::live() {
         let fg = crate::pacing::fg();
         let requested = if crate::dlssfg::asked_count() == 0 { 0 } else { fg.requested };
         crate::pacing::FgCounts { requested, ..fg }
@@ -973,7 +966,7 @@ fn paced_tick() -> Option<&'static Api> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::slfg::reflex_ready() || crate::skodar::reflex_ready() {
+    if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
         }
@@ -1110,12 +1103,9 @@ fn say_mismatch(epoch: u64) {
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     let Some(backend) = call_backend() else { return };
+    let _ = backend;
     if api.streamline {
-        let status = if backend == BACKEND_SKODAR {
-            crate::skodar::reflex_marker(kind as u32, frame)
-        } else {
-            crate::slfg::pcl_marker(frame, kind as u32)
-        };
+        let status = crate::slfg::pcl_marker(frame, kind as u32);
         if status != 0 {
             REFUSED.fetch_add(1, Relaxed);
             note_refused("Streamline Reflex marker", status, &MARKER_STATUS_SAID);
@@ -1403,6 +1393,12 @@ static CPU_BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_TICK_SLEEP_US: AtomicU64 = AtomicU64::new(0);
 static LAST_DRIVER_GPU_ACTIVE_US: AtomicU64 = AtomicU64::new(0);
 static LAST_LATENCY_P50_US: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+static LAST_LATENCY_TOTAL_P50_US: AtomicU32 = AtomicU32::new(0);
+
+/// Latest 1 Hz p50 total driver latency reported by Reflex GetLatency, in milliseconds (0 when unavailable).
+pub(crate) fn last_latency_p50_ms() -> f32 {
+    LAST_LATENCY_TOTAL_P50_US.load(Relaxed) as f32 / 1000.0
+}
 static PRESENT_FRAME_SEQ_LINED: AtomicU64 = AtomicU64::new(0);
 static SLEEP_BYPASSED_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -1582,12 +1578,9 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
     let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
     let epoch = SLEEP_EPOCH.load(Acquire);
     let before = Instant::now();
+    let _ = backend;
     let status = if api.streamline {
-        if backend == BACKEND_SKODAR {
-            crate::skodar::reflex_sleep(frame)
-        } else {
-            crate::slfg::reflex_sleep(frame)
-        }
+        crate::slfg::reflex_sleep(frame)
     } else {
         // SAFETY: the host device.
         Some(unsafe { (api.sleep)(api.device as *mut c_void) })
@@ -1853,6 +1846,7 @@ fn maybe_log_latency_1hz(api: &Api) {
     }
     *LAST_LATENCY_P50_US.lock().unwrap_or_else(PoisonError::into_inner) =
         [summary.sim_us[0], summary.submit_us[0], summary.os_queue_us[0], summary.gpu_render_us[0]];
+    LAST_LATENCY_TOTAL_P50_US.store(summary.total_driver_lat_us[0].min(u64::from(u32::MAX)) as u32, Relaxed);
     tracing::info!(
         target: "larp_gpu::reflex_latency",
         frames = summary.count,
@@ -2352,8 +2346,8 @@ mod tests {
             assert_eq!(s.key(), mode as u64);
             assert_eq!(key_mode(Setting { backend: BACKEND_STREAMLINE, interval_us: 17_242, ..s }.key()), mode as u8);
         }
-        assert_ne!(Setting { mode: Mode::Boost as u8, backend: BACKEND_SKODAR, interval_us: u32::MAX }.key(), NONE);
-        let applied = Applied { setting: on(BACKEND_SKODAR, 8929), epoch: 7 };
+        assert_ne!(Setting { mode: Mode::Boost as u8, backend: BACKEND_STREAMLINE, interval_us: u32::MAX }.key(), NONE);
+        let applied = Applied { setting: on(BACKEND_STREAMLINE, 8929), epoch: 7 };
         assert_eq!(Applied::unpack(applied.pack()), applied);
         let wrapped = Applied { setting: on(BACKEND_NVAPI, u32::MAX), epoch: EPOCH_MASK + 2 };
         assert_eq!(Applied::unpack(wrapped.pack()), Applied { epoch: 1, ..wrapped });
@@ -2367,10 +2361,10 @@ mod tests {
         assert_eq!((three.effective_m, three.reflex_interval_us()), (3, 13514));
         let mut d = Driver::new();
         let mut script = Script::new(&[]);
-        assert!(give(&mut d, on(BACKEND_SKODAR, two.reflex_interval_us()), true, 0, &mut script));
-        assert!(give(&mut d, on(BACKEND_SKODAR, three.reflex_interval_us()), true, 1, &mut script));
-        assert!(!give(&mut d, on(BACKEND_SKODAR, three.reflex_interval_us()), true, 2, &mut script));
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 13514)]);
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, two.reflex_interval_us()), true, 0, &mut script));
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, three.reflex_interval_us()), true, 1, &mut script));
+        assert!(!give(&mut d, on(BACKEND_STREAMLINE, three.reflex_interval_us()), true, 2, &mut script));
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 13514)]);
         assert_eq!((d.held_interval_us(), d.active()), (13514, true));
     }
 
@@ -2405,23 +2399,23 @@ mod tests {
     fn a_failed_clear_keeps_the_held_interval_and_retries_a_bounded_number_of_times() {
         let mut d = Driver::new();
         let mut script = Script::new(&[0, -1]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 0, &mut script);
-        assert!(give(&mut d, on(BACKEND_SKODAR, 0), true, 1, &mut script));
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 0)]);
-        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_SKODAR, 8929)), Some(on(BACKEND_SKODAR, 8929)), 8929));
+        give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, 0), true, 1, &mut script));
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 0)]);
+        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_STREAMLINE, 8929)), Some(on(BACKEND_STREAMLINE, 8929)), 8929));
         script.answers.extend([-1; 8]);
         for tick in 2..1 + CLEAR_RETRY_TICKS {
-            assert!(!give(&mut d, on(BACKEND_SKODAR, 0), true, tick, &mut script));
+            assert!(!give(&mut d, on(BACKEND_STREAMLINE, 0), true, tick, &mut script));
         }
         assert!(script.take().is_empty());
         let mut tick = 1;
         for _ in 0..CLEAR_RETRIES {
             tick += CLEAR_RETRY_TICKS;
-            give(&mut d, on(BACKEND_SKODAR, 0), true, tick, &mut script);
+            give(&mut d, on(BACKEND_STREAMLINE, 0), true, tick, &mut script);
         }
-        assert_eq!(script.take(), vec![on(BACKEND_SKODAR, 0); usize::from(CLEAR_RETRIES)]);
+        assert_eq!(script.take(), vec![on(BACKEND_STREAMLINE, 0); usize::from(CLEAR_RETRIES)]);
         for later in 1..=4 {
-            give(&mut d, on(BACKEND_SKODAR, 0), true, tick + later * CLEAR_RETRY_TICKS, &mut script);
+            give(&mut d, on(BACKEND_STREAMLINE, 0), true, tick + later * CLEAR_RETRY_TICKS, &mut script);
         }
         assert!(script.take().is_empty());
         assert_eq!(d.held_interval_us(), 8929);
@@ -2456,11 +2450,11 @@ mod tests {
     fn a_provider_reset_clears_the_limit_and_gives_the_setting_again() {
         let mut d = Driver::new();
         let mut script = Script::new(&[]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 0, &mut script);
+        give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
         d.reset(1, &mut |s| script.send(s));
         assert_eq!((d.attempted, d.held_interval_us()), (None, 0));
-        assert!(give(&mut d, on(BACKEND_SKODAR, 8929), true, 2, &mut script));
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 0), on(BACKEND_SKODAR, 8929)]);
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 2, &mut script));
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 0), on(BACKEND_STREAMLINE, 8929)]);
     }
 
     #[test]
@@ -2468,25 +2462,25 @@ mod tests {
         let mut d = Driver::new();
         let mut script = Script::new(&[0, 0, 0]);
         give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
-        assert!(!give(&mut d, on(BACKEND_SKODAR, 8929), false, 1, &mut script));
+        assert!(!give(&mut d, on(BACKEND_NVAPI, 8929), false, 1, &mut script));
         assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929)]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 2, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_SKODAR, 8929)]);
-        assert_eq!((d.accepted, d.stuck), (Some(on(BACKEND_SKODAR, 8929)), None));
+        give(&mut d, on(BACKEND_NVAPI, 8929), true, 2, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_NVAPI, 8929)]);
+        assert_eq!((d.accepted, d.stuck), (Some(on(BACKEND_NVAPI, 8929)), None));
 
         let mut d = Driver::new();
         let mut script = Script::new(&[0, -1, 0]);
         give(&mut d, on(BACKEND_STREAMLINE, 13514), true, 0, &mut script);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 1, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 13514), on(BACKEND_STREAMLINE, 0), on(BACKEND_SKODAR, 0)]);
-        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_SKODAR, 0)), Some(on(BACKEND_STREAMLINE, 13514)), 13514));
+        give(&mut d, on(BACKEND_NVAPI, 8929), true, 1, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 13514), on(BACKEND_STREAMLINE, 0), on(BACKEND_NVAPI, 0)]);
+        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_NVAPI, 0)), Some(on(BACKEND_STREAMLINE, 13514)), 13514));
         for tick in 2..1 + CLEAR_RETRY_TICKS {
-            give(&mut d, on(BACKEND_SKODAR, 8929), true, tick, &mut script);
+            give(&mut d, on(BACKEND_NVAPI, 8929), true, tick, &mut script);
         }
         assert!(script.take().is_empty());
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 1 + CLEAR_RETRY_TICKS, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_SKODAR, 8929)]);
-        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_SKODAR, 8929)), None, 8929));
+        give(&mut d, on(BACKEND_NVAPI, 8929), true, 1 + CLEAR_RETRY_TICKS, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_NVAPI, 8929)]);
+        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_NVAPI, 8929)), None, 8929));
     }
 
     #[test]
@@ -2513,19 +2507,12 @@ mod tests {
 
     thread_local! {
         static SL_LIMIT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
-        static SKODAR_LIMIT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
         static NV_LIMIT: std::cell::Cell<Option<(u8, u32)>> = const { std::cell::Cell::new(None) };
     }
 
     unsafe extern "C" fn sl_capture(options: *const crate::slfg::abi::ReflexOptions) -> i32 {
         let options = unsafe { &*options };
         SL_LIMIT.set(Some((options.mode, options.frame_limit_us)));
-        0
-    }
-
-    unsafe extern "C" fn skodar_capture(options: *const crate::slfg::abi::ReflexOptions) -> i32 {
-        let options = unsafe { &*options };
-        SKODAR_LIMIT.set(Some((options.mode, options.frame_limit_us)));
         0
     }
 
@@ -2545,7 +2532,6 @@ mod tests {
 
     fn reach(s: Setting, streamline: bool) -> i32 {
         crate::slfg::testing::REFLEX_SET.set(Some(sl_capture));
-        crate::skodar::testing::REFLEX_SET.set(Some(skodar_capture));
         send(&Api { streamline, device: 0, set_sleep_mode: nv_capture, sleep: no_sleep, marker: no_marker, async_marker: None, get_latency: None, get_sleep_status: None }, s)
     }
 
@@ -2555,14 +2541,12 @@ mod tests {
         let three = crate::pacing::plan(CapRequest::Auto, seen(2), 2, CapPolicy::default());
         assert_eq!((two.owner, two.reflex_interval_us(), three.reflex_interval_us()), (crate::pacing::Owner::Reflex, 8929, 13514));
         let reached = |backend: u8| match backend {
-            BACKEND_SKODAR => SKODAR_LIMIT.get(),
             BACKEND_STREAMLINE => SL_LIMIT.get(),
             _ => NV_LIMIT.get().map(|(mode, interval_us)| (u32::from(mode), interval_us)),
         };
-        let backends = [BACKEND_SKODAR, BACKEND_STREAMLINE, BACKEND_NVAPI];
+        let backends = [BACKEND_STREAMLINE, BACKEND_NVAPI];
         for backend in backends {
             let streamline = backend != BACKEND_NVAPI;
-            SKODAR_LIMIT.set(None);
             SL_LIMIT.set(None);
             NV_LIMIT.set(None);
             let mut d = Driver::new();
@@ -2573,10 +2557,10 @@ mod tests {
                 assert_eq!((reached(backend), d.held_interval_us()), (Some(limit), limit.1), "backend {backend} step {tick}");
             }
             let others: Vec<_> = backends.into_iter().filter(|&b| b != backend).map(reached).collect();
-            assert_eq!(others, [None, None], "backend {backend}");
+            assert_eq!(others, [None], "backend {backend}");
         }
         assert_eq!(reach(on(BACKEND_NVAPI, 8929), true), -1);
-        assert_eq!(reach(on(BACKEND_SKODAR, 8929), false), -1);
+        assert_eq!(reach(on(BACKEND_STREAMLINE, 8929), false), -1);
         assert_eq!(reach(on(BACKEND_UNLOADED, 8929), false), -1);
         assert_eq!(reach(Setting { mode: Mode::Off as u8, backend: BACKEND_UNLOADED, interval_us: 0 }, true), 0);
 
@@ -2638,12 +2622,12 @@ mod tests {
         let two = crate::pacing::plan(CapRequest::Auto, seen(1), 1, CapPolicy::default());
         let mut d = Driver::new();
         let mut script = Script::new(&[0, -1, -1]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 0, &mut script);
+        give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
         assert_eq!(enforce(&two, &d), Pace { sleep: true, clock: None, armed: 0, slept: 1 });
 
-        give(&mut d, on(BACKEND_SKODAR, 13514), true, 1, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 13514), on(BACKEND_SKODAR, 0)]);
-        assert_eq!((d.held_interval_us(), d.stuck, d.limiter_refused), (8929, Some(on(BACKEND_SKODAR, 8929)), true));
+        give(&mut d, on(BACKEND_STREAMLINE, 13514), true, 1, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 13514), on(BACKEND_STREAMLINE, 0)]);
+        assert_eq!((d.held_interval_us(), d.stuck, d.limiter_refused), (8929, Some(on(BACKEND_STREAMLINE, 8929)), true));
         let presents: Vec<u32> = (0..5).map(|_| gate_upshift(1, 2)).collect();
         assert_eq!(presents, [1; 5]);
 
@@ -3087,12 +3071,8 @@ mod tests {
         out
     }
 
-    fn hook_streamline_sleep(backend: u8, parts: Option<crate::slfg::testing::SleepParts>) {
-        if backend == BACKEND_SKODAR {
-            crate::skodar::testing::REFLEX_SLEEP.set(parts);
-        } else {
-            crate::slfg::testing::REFLEX_SLEEP.set(parts);
-        }
+    fn hook_streamline_sleep(_backend: u8, parts: Option<crate::slfg::testing::SleepParts>) {
+        crate::slfg::testing::REFLEX_SLEEP.set(parts);
     }
 
     fn sleeps_given_the_token(backend: u8, token: fn(u64) -> Option<*mut c_void>) -> (u32, u32, u32, bool) {
@@ -3112,8 +3092,8 @@ mod tests {
     #[test]
     fn focus_lost_while_the_streamline_token_is_taken_skips_the_sleep_without_a_refusal() {
         let tokens: [fn(u64) -> Option<*mut c_void>; 2] = [unfocusing_token, focused_token];
-        let seen = [BACKEND_SKODAR, BACKEND_STREAMLINE].map(|backend| tokens.map(|token| sleeps_given_the_token(backend, token)));
-        assert_eq!(seen, [[(0, 0, 0, false), (3, 1, 0, false)]; 2]);
+        let seen = tokens.map(|token| sleeps_given_the_token(BACKEND_STREAMLINE, token));
+        assert_eq!(seen, [(0, 0, 0, false), (3, 1, 0, false)]);
     }
 
     fn proof_after_a_token_tick(backend: u8, token: fn(u64) -> Option<*mut c_void>) -> (u32, u32) {
@@ -3135,8 +3115,8 @@ mod tests {
     #[test]
     fn a_sleep_skipped_at_the_token_drops_the_landed_proof() {
         let tokens: [fn(u64) -> Option<*mut c_void>; 2] = [unfocusing_token, focused_token];
-        let seen = [BACKEND_SKODAR, BACKEND_STREAMLINE].map(|backend| tokens.map(|token| proof_after_a_token_tick(backend, token)));
-        assert_eq!(seen, [[(1, 0), (1, 1)]; 2]);
+        let seen = tokens.map(|token| proof_after_a_token_tick(BACKEND_STREAMLINE, token));
+        assert_eq!(seen, [(1, 0), (1, 1)]);
     }
 
     #[test]
@@ -3165,7 +3145,7 @@ mod tests {
             (nvapi, BACKEND_NVAPI, true),
             (nvapi, BACKEND_NVAPI, false),
             (nvapi, BACKEND_UNLOADED, true),
-            (nvapi, BACKEND_SKODAR, true),
+            (nvapi, BACKEND_STREAMLINE, true),
             (on(BACKEND_UNLOADED, 0), BACKEND_UNLOADED, true),
         ] {
             route_as(published, live);
@@ -3215,16 +3195,15 @@ mod tests {
 
     #[test]
     fn markers_and_the_sleep_follow_the_published_backend_and_wait_out_a_provider_change() {
-        assert_eq!(backend_from(Some(true), true, true, true), BACKEND_SKODAR);
-        assert_eq!(backend_from(Some(true), true, false, true), BACKEND_STREAMLINE);
-        assert_eq!(backend_from(Some(false), false, false, true), BACKEND_NVAPI);
-        assert_eq!(backend_from(Some(false), true, false, true), BACKEND_UNLOADED);
-        assert_eq!(backend_from(Some(false), false, true, true), BACKEND_UNLOADED);
-        assert_eq!(backend_from(Some(false), true, true, false), BACKEND_NVAPI);
-        assert_eq!(backend_from(None, true, true, true), BACKEND_UNLOADED);
+        assert_eq!(backend_from(Some(true), true, true), BACKEND_STREAMLINE);
+        assert_eq!(backend_from(Some(true), false, true), BACKEND_STREAMLINE);
+        assert_eq!(backend_from(Some(false), false, true), BACKEND_NVAPI);
+        assert_eq!(backend_from(Some(false), true, true), BACKEND_UNLOADED);
+        assert_eq!(backend_from(Some(false), true, false), BACKEND_NVAPI);
+        assert_eq!(backend_from(None, true, true), BACKEND_UNLOADED);
         assert_eq!(routed(BACKEND_STREAMLINE, BACKEND_STREAMLINE), Some(BACKEND_STREAMLINE));
-        assert_eq!(routed(BACKEND_SKODAR, BACKEND_SKODAR), Some(BACKEND_SKODAR));
-        assert_eq!(routed(BACKEND_STREAMLINE, BACKEND_SKODAR), None);
+        assert_eq!(routed(BACKEND_NVAPI, BACKEND_NVAPI), Some(BACKEND_NVAPI));
+        assert_eq!(routed(BACKEND_STREAMLINE, BACKEND_NVAPI), None);
         assert_eq!(routed(BACKEND_NVAPI, BACKEND_UNLOADED), None);
         assert_eq!(routed(BACKEND_UNLOADED, BACKEND_UNLOADED), None);
 
@@ -3233,7 +3212,7 @@ mod tests {
         for (tick, want) in [(0, on(BACKEND_NVAPI, 8929)), (1, on(BACKEND_UNLOADED, 8929))] {
             d.give(want, true, tick, &mut |s| {
                 sent.push(s);
-                route(s, false, |_, _| -1, |_, _| -1, |_| 0)
+                route(s, false, |_, _| -1, |_| 0)
             });
         }
         assert_eq!(sent, [on(BACKEND_NVAPI, 8929), on(BACKEND_NVAPI, 0), on(BACKEND_UNLOADED, 8929), on(BACKEND_UNLOADED, 0)]);
@@ -3534,7 +3513,7 @@ mod gb202_silicon {
     }
 
     #[test]
-    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA Blackwell hardware)"]
+    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA hardware)"]
     fn gb202_reflex_sleep_mode_markers_and_async_queues_on_a_swap_chain() {
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("CreateDXGIFactory1");
         let mut device: Option<ID3D12Device> = None;

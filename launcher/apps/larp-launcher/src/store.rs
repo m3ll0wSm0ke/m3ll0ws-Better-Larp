@@ -1,5 +1,6 @@
 use super::*;
 use larp_settings::{lmb_config::LmbConfig, store::Ini};
+use larp_settings_core::toml::{LmbDoc, migrate_in_place};
 use serde::{Deserialize, Serialize};
 const MAX_RECORDS: usize = 3;
 
@@ -55,9 +56,9 @@ fn format_timestamp_utc(unix_secs: i64) -> String {
     let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(unix_secs) else {
         return "Unknown time".into();
     };
-    let Ok(fmt) =
-        time::format_description::parse_borrowed::<2>("[year]-[month]-[day] [hour]:[minute]:[second] UTC")
-    else {
+    let Ok(fmt) = time::format_description::parse_borrowed::<2>(
+        "[year]-[month]-[day] [hour]:[minute]:[second] UTC",
+    ) else {
         return unix_secs.to_string();
     };
     dt.format(&fmt).unwrap_or_else(|_| unix_secs.to_string())
@@ -97,7 +98,7 @@ fn validate_payload(path: &str, bytes: &[u8]) -> Result<()> {
     if path == "lmb.toml" {
         if !bytes.is_empty() {
             let text = std::str::from_utf8(bytes).context("lmb.toml must be valid UTF-8")?;
-            LmbConfig::parse(text)?;
+            parse_lmb(text)?;
         }
     } else {
         Ini::decode(bytes)?;
@@ -105,27 +106,81 @@ fn validate_payload(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Load `lmb.toml` from `root`. Returns `LmbConfig::default()` if absent.
-pub fn load_lmb(root: &Path) -> Result<LmbConfig> {
+fn parse_lmb(text: &str) -> Result<LmbDoc> {
+    let (doc, issues) = LmbDoc::parse_with_issues(text);
+    if let Some(issue) = issues
+        .iter()
+        .find(|issue| issue.message != "Duplicate key (last value used)")
+    {
+        bail!("lmb.toml:{}: {}", issue.line, issue.message);
+    }
+    Ok(doc)
+}
+
+fn read_lmb(root: &Path) -> Result<Option<(Vec<u8>, LmbDoc)>> {
     let path = inside(root, Path::new("lmb.toml"))?;
     if !path.try_exists()? {
-        return Ok(LmbConfig::default());
+        return Ok(None);
     }
     let bytes = read(&path, LIMIT)?;
     let text = std::str::from_utf8(&bytes).context("lmb.toml is not valid UTF-8")?;
-    LmbConfig::parse(text)
+    let doc = parse_lmb(text)?;
+    Ok(Some((bytes, doc)))
+}
+
+/// Read settings while the game may own writes.
+pub fn load_lmb(root: &Path) -> Result<LmbConfig> {
+    Ok(read_lmb(root)?.map_or_else(LmbConfig::default, |(_, doc)| LmbConfig::from_document(doc)))
+}
+
+fn canonical_lmb_locked(root: &Path) -> Result<Option<(LmbDoc, bool)>> {
+    let Some((bytes, original)) = read_lmb(root)? else {
+        return Ok(None);
+    };
+    let mut doc = original.clone();
+    migrate_in_place(&mut doc);
+    let changed = doc != original;
+    if changed {
+        let backup = inside(root, Path::new("lmb.toml.bak"))?;
+        if !backup.try_exists()? {
+            atomic(&backup, &bytes)?;
+        }
+    }
+    Ok(Some((doc, changed)))
+}
+
+/// Reload after the engine releases the settings file. A legacy file written
+/// by an older engine is migrated under the same guard as a normal save.
+pub fn reload_after_game(root: &Path) -> Result<LmbConfig> {
+    let _lock = lock(root, ".launcher-start.lock")?;
+    crate::launch::ensure_idle(root)?;
+    recover_locked(root)?;
+    migrate_lmb_locked(root)
+}
+
+pub(crate) fn migrate_lmb_locked(root: &Path) -> Result<LmbConfig> {
+    let Some((doc, changed)) = canonical_lmb_locked(root)? else {
+        return Ok(LmbConfig::default());
+    };
+    if changed {
+        atomic(
+            &inside(root, Path::new("lmb.toml"))?,
+            doc.to_toml().as_bytes(),
+        )?;
+    }
+    Ok(LmbConfig::from_document(doc))
 }
 
 /// Prepare an atomic journaled edit for `lmb.toml`.
 pub fn preview_lmb(root: &Path, cfg: &LmbConfig) -> Result<Option<Edit>> {
     let path = "lmb.toml";
     let (old, before) = snapshot(&inside(root, Path::new(path))?)?;
-    let serialized = cfg.serialize();
+    let serialized = cfg.document().to_toml();
     // Round-trip sanity check before writing.
-    LmbConfig::parse(&serialized)?;
+    parse_lmb(&serialized)?;
     let after = serialized.into_bytes();
     ensure!(after.len() as u64 <= LIMIT);
-    Ok((before != after).then(|| Edit {
+    Ok((old.is_none() || before != after).then(|| Edit {
         record: Record {
             path: path.into(),
             old,
@@ -139,8 +194,23 @@ pub fn preview_lmb(root: &Path, cfg: &LmbConfig) -> Result<Option<Edit>> {
 
 /// Atomically save `lmb.toml` through the crash-safe journal with a human-readable summary.
 pub fn save_lmb(root: &Path, cfg: &LmbConfig, summary: &str) -> Result<Option<String>> {
+    save_lmb_checked(root, cfg, summary, || Ok(()))
+}
+
+pub fn save_lmb_checked(
+    root: &Path,
+    cfg: &LmbConfig,
+    summary: &str,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<Option<String>> {
+    let _lock = lock(root, ".launcher-start.lock")?;
+    crate::launch::ensure_idle(root)?;
+    recover_locked(root)?;
+    check()?;
+    let previous = canonical_lmb_locked(root)?;
     let summary = if summary.trim().is_empty() {
-        let prev = load_lmb(root).unwrap_or_default();
+        let prev =
+            previous.map_or_else(LmbConfig::default, |(doc, _)| LmbConfig::from_document(doc));
         cfg.diff_summary(&prev)
     } else {
         summary.trim().to_string()
@@ -148,7 +218,7 @@ pub fn save_lmb(root: &Path, cfg: &LmbConfig, summary: &str) -> Result<Option<St
     let Some(edit) = preview_lmb(root, cfg)? else {
         return Ok(None);
     };
-    save_with_summary(root, &[edit], Some(summary))
+    save_locked_with_summary(root, &[edit], Some(summary))
 }
 
 pub fn preview(
@@ -345,14 +415,17 @@ pub fn list_snapshots(root: &Path) -> Result<Vec<SnapshotInfo>> {
         let display_time = ts
             .map(format_timestamp_utc)
             .unwrap_or_else(|| "Earlier snapshot".into());
-        let summary = j.summary.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-            let names: Vec<&str> = j.records.iter().map(|r| r.path.as_str()).collect();
-            if names.is_empty() {
-                "Settings snapshot".into()
-            } else {
-                format!("Updated {}", names.join(", "))
-            }
-        });
+        let summary = j
+            .summary
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let names: Vec<&str> = j.records.iter().map(|r| r.path.as_str()).collect();
+                if names.is_empty() {
+                    "Settings snapshot".into()
+                } else {
+                    format!("Updated {}", names.join(", "))
+                }
+            });
         let pinned = dir.join("pinned").try_exists().unwrap_or(false)
             || dir.join(".pinned").try_exists().unwrap_or(false);
         out.push(SnapshotInfo {
@@ -498,7 +571,10 @@ mod tests {
         cfg.meta.profile = "ps5-pro".into();
         cfg.display.hdr = true;
         let id1 = save_lmb(root, &cfg, "Applied PS5 Pro")?.unwrap();
-        assert_eq!(load_lmb(root)?, cfg);
+        assert_eq!(
+            load_lmb(root)?.document().to_toml(),
+            cfg.document().to_toml()
+        );
 
         cfg.display.resolution = "3840x2160".into();
         let _id2 = save_lmb(root, &cfg, "")?.unwrap();

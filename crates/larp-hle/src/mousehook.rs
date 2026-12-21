@@ -822,6 +822,14 @@ pub fn pause_state() -> larp_ingame_ui::GamePauseState {
     }
 }
 
+pub(crate) fn sync_menu_fg_pause() {
+    use larp_ingame_ui::GamePauseState;
+    let pause = pause_state();
+    larp_gpu::qa_remote::set_pause_state(pause);
+    let in_menu = matches!(pause, GamePauseState::NativePauseMenu | GamePauseState::Frontend);
+    larp_gpu::slfg::set_menu_fg_pause(in_menu);
+}
+
 /// Whether any UI overlay, pause/shop menu, or weapon/item radial wheel is open.
 /// Used by keyboard driving overrides so Spacebar and modifiers yield back to
 /// in-vehicle context actions like radial-wheel healing or refueling menus (#114).
