@@ -117,11 +117,12 @@ fn backend_streamline_from(env: Option<&str>, preferred: bool, inputs: BackendIn
         return false;
     }
     match backend_ask(env) {
-        // FG on at start is not needed: Streamline started with FG off lets FG be turned on live (F10) without a
-        // restart, and with MFG Unlocker the `ngx` path refuses DLSS-G anyway.
-        BackendAsk::Streamline => inputs.fg_asked || inputs.dlss_generator,
+        BackendAsk::Streamline => inputs.fg_asked,
         BackendAsk::Native => false,
-        BackendAsk::Auto => preferred || (inputs.dlss_generator && inputs.nvidia && !inputs.wine && inputs.runtime_found),
+        BackendAsk::Auto => {
+            preferred
+                || (inputs.fg_asked && inputs.dlss_generator && inputs.nvidia && !inputs.wine && inputs.runtime_found)
+        }
     }
 }
 
@@ -134,9 +135,7 @@ pub fn backend_streamline() -> bool {
         let wine = crate::host::on_wine();
         let fg_asked = crate::dlssfg::asked_at_start();
         let dlss_generator = crate::dlssfg::dlss_generator_selected();
-        // Not gated on FG being on at start: Streamline started with FG off lets FG be turned on live (F10), with no
-        // restart; Streamline with FG off is the state a run that started with FG on is in once FG is turned off.
-        let auto_eligible = ask == BackendAsk::Auto && dlss_generator && !wine;
+        let auto_eligible = ask == BackendAsk::Auto && fg_asked && dlss_generator && !wine;
         let inputs = BackendInputs {
             frame_warp: crate::framewarp::wanted(),
             skodar: crate::dlssfg::skodar_asked(),
@@ -145,7 +144,7 @@ pub fn backend_streamline() -> bool {
             dlss_generator,
             nvidia: auto_eligible && crate::nvapi::ensure_initialized().is_ok(),
             wine,
-            runtime_found: ask == BackendAsk::Auto && dlss_generator && find_runtime().is_ok(),
+            runtime_found: ask == BackendAsk::Auto && fg_asked && find_runtime().is_ok(),
         };
         let active = backend_streamline_from(env.as_deref(), preferred, inputs);
         PICKED_BY_DEFAULT.store(active && ask == BackendAsk::Auto && !preferred, Relaxed);
@@ -158,11 +157,21 @@ pub fn backend_streamline() -> bool {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         } else if active {
             tracing::info!("frame generation: Streamline backend picked by default (LARP_FG_BACKEND=ngx keeps the native NGX path)");
+        } else if skipped_while_fg_is_off(ask, inputs) {
+            tracing::info!(?ask, "frame generation: Streamline skipped at startup (FG is off; restart after enabling FG to use Streamline)");
         } else {
             tracing::info!(?ask, fg_asked = inputs.fg_asked, dlss_generator = inputs.dlss_generator, nvidia = inputs.nvidia, wine = inputs.wine, runtime_found = inputs.runtime_found, "frame generation: native NGX backend");
         }
         active
     })
+}
+
+fn skipped_while_fg_is_off(ask: BackendAsk, inputs: BackendInputs) -> bool {
+    !inputs.fg_asked
+        && ask != BackendAsk::Native
+        && inputs.dlss_generator
+        && !(inputs.frame_warp || inputs.skodar || inputs.xefg)
+        && (ask == BackendAsk::Streamline || !inputs.wine)
 }
 
 static PICKED_BY_DEFAULT: AtomicBool = AtomicBool::new(false);
@@ -2653,14 +2662,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enabling_fg_live_needs_no_restart_whether_it_was_on_or_off_at_boot() {
+    fn enabling_fg_live_needs_a_restart_after_a_boot_with_fg_off_and_none_after_a_boot_with_it_on() {
         let fg_off_at_boot = BackendInputs { dlss_generator: true, nvidia: true, runtime_found: true, ..BackendInputs::default() };
         let fg_on_at_boot = BackendInputs { fg_asked: true, ..fg_off_at_boot };
         let needs_restart = |env: Option<&str>, inputs: BackendInputs, handed_over: bool| {
             edit_needs_proxy_restart(backend_ask(env), backend_streamline_from(env, false, inputs) && handed_over)
         };
         for env in [None, Some("auto"), Some("streamline"), Some("sl")] {
-            assert!(!needs_restart(env, fg_off_at_boot, true), "{env:?}: FG off at boot");
+            assert!(needs_restart(env, fg_off_at_boot, true), "{env:?}: FG off at boot");
             assert!(!needs_restart(env, fg_on_at_boot, true), "{env:?}: FG on at boot");
             assert!(needs_restart(env, fg_on_at_boot, false), "{env:?}: hand-over failed");
         }
@@ -2724,22 +2733,21 @@ pub(crate) mod tests {
         let ready = BackendInputs { fg_asked: true, dlss_generator: true, nvidia: true, runtime_found: true, ..BackendInputs::default() };
         assert!(!backend_streamline_from(None, false, BackendInputs { runtime_found: false, ..ready }));
         assert!(!backend_streamline_from(None, false, BackendInputs { dlss_generator: false, ..ready }));
-        assert!(backend_streamline_from(None, false, BackendInputs { fg_asked: false, ..ready }), "FG off at start: started anyway, for FG turned on live");
+        assert!(!backend_streamline_from(None, false, BackendInputs { fg_asked: false, ..ready }));
     }
 
     #[test]
-    fn streamline_is_picked_at_boot_while_frame_generation_is_off_so_it_turns_on_live() {
+    fn streamline_is_never_picked_at_boot_while_frame_generation_is_off() {
         let fg_off = BackendInputs { dlss_generator: true, nvidia: true, runtime_found: true, ..BackendInputs::default() };
-        for env in [None, Some(""), Some("auto"), Some("Default"), Some("streamline"), Some("SL")] {
-            assert!(backend_streamline_from(env, false, fg_off), "{env:?}");
-            assert!(!backend_streamline_from(env, false, BackendInputs { dlss_generator: false, ..fg_off }), "{env:?}: FSR or XeSS FG");
-        }
-        for env in [Some("ngx"), Some("off")] {
+        for env in [None, Some(""), Some("auto"), Some("Default"), Some("streamline"), Some("SL"), Some("ngx"), Some("off")] {
             assert!(!backend_streamline_from(env, false, fg_off), "{env:?}");
+            assert!(!backend_streamline_from(env, false, BackendInputs { wine: true, ..fg_off }), "{env:?} under Wine");
+            assert_eq!(
+                skipped_while_fg_is_off(backend_ask(env), fg_off),
+                backend_ask(env) != BackendAsk::Native,
+                "{env:?}"
+            );
         }
-        assert!(!backend_streamline_from(None, false, BackendInputs { wine: true, ..fg_off }), "auto under Wine");
-        assert!(!backend_streamline_from(None, false, BackendInputs { runtime_found: false, ..fg_off }), "no Streamline files");
-        assert!(!backend_streamline_from(None, false, BackendInputs { frame_warp: true, ..fg_off }), "Frame Warp");
     }
 
     #[test]
@@ -2747,6 +2755,7 @@ pub(crate) mod tests {
         let fg_on = BackendInputs { fg_asked: true, dlss_generator: true, nvidia: true, runtime_found: true, ..BackendInputs::default() };
         for env in [None, Some("auto"), Some("streamline"), Some("sl")] {
             assert!(backend_streamline_from(env, false, fg_on), "{env:?}");
+            assert!(!skipped_while_fg_is_off(backend_ask(env), fg_on), "{env:?}");
         }
         assert!(backend_streamline_from(Some("streamline"), false, BackendInputs { fg_asked: true, ..BackendInputs::default() }));
         for missing in [
@@ -2774,7 +2783,7 @@ pub(crate) mod tests {
     fn the_backend_is_decided_from_the_frame_generation_asked_for_at_startup() {
         const CHILD: &str = "LARP_TEST_FG_AT_STARTUP";
         let Ok(scenario) = std::env::var(CHILD) else {
-            for (asked, backend) in [("0", "streamline"), ("1", "streamline"), ("3", "sl"), ("0", "ngx"), ("2", "ngx")] {
+            for (asked, backend) in [("0", "streamline"), ("0", "auto"), ("1", "streamline"), ("3", "sl")] {
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "slfg::tests::the_backend_is_decided_from_the_frame_generation_asked_for_at_startup"])
                     .env(CHILD, asked)
@@ -2791,11 +2800,9 @@ pub(crate) mod tests {
         };
         let asked: u32 = scenario.parse().unwrap();
         crate::dlssfg::ask(asked);
-        let native = std::env::var("LARP_FG_BACKEND").as_deref() == Ok("ngx");
-        // FG on or off at start: Streamline is started for DLSS FG (the default generator), so FG can be turned on live.
-        assert_eq!(backend_streamline(), !native, "asked {asked}");
+        assert_eq!(backend_streamline(), asked > 0);
         assert!(!live());
-        assert_eq!(dlss_edit_needs_restart(live()), !native);
+        assert!(dlss_edit_needs_restart(live()));
     }
 
     #[test]
