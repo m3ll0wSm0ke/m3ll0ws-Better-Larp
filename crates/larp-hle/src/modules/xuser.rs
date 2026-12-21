@@ -115,8 +115,19 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
 /// Tells our add calls apart from other async calls on the same block.
 static ADD: u8 = 0;
 
+/// Whether the title has asked for its player (`XUserAddAsync`): pressing A
+/// or Y at its start screen leads to it (`gameinput::engage`).
+static ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn added() -> bool {
+    ADDED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Any options add the one user, silently.
 extern "system" fn add_async(_: This, options: u32, block: *mut AsyncBlock) -> HRESULT {
+    if !ADDED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        tracing::info!(options, "XUserAddAsync: the title asked for its player (the offline local user)");
+    }
     tracing::debug!(options, "XUserAddAsync: the offline local user");
     xasync::XAsyncBegin(
         block,
