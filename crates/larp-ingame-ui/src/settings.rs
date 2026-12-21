@@ -355,17 +355,17 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::Reflex,
-        label: "NVIDIA Reflex",
+        label: "Latency mode",
         home: Tab::Upscaling,
         quick: true,
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Off", "On", "On + Boost"],
+        options: &["Off", "Reflex", "Reflex + Boost", "Frame Warp"],
         default: 1,
         blurb: [
-            "Cuts the delay between pressing a button and seeing it happen.",
-            "Boost goes a bit further at the cost of a little more power.",
+            "Reflex cuts the delay between pressing a button and seeing it.",
+            "Boost uses a little more power; Frame Warp (Exp.) needs a restart.",
         ],
     },
     SettingSpec {
