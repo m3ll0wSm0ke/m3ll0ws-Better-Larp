@@ -2312,6 +2312,8 @@ mod tests {
         assert_eq!(split_join_code(&format!("{code}-SECRET-WORD")), (code.as_str(), "SECRET-WORD"));
         assert_eq!(split_join_code(&code), (code.as_str(), ""));
         assert_eq!(split_join_code("MP-short-x"), ("MP-short-x", ""));
+        // A short code holds its password: one line.
+        assert_eq!(split_join_code("K7QX-M2PA-9TRF-W4HN"), ("K7QX-M2PA-9TRF-W4HN", ""));
     }
 
     #[test]
@@ -2329,6 +2331,11 @@ mod tests {
         assert_eq!(r.shell.view().join_code.as_str(), code.as_str());
         let with = r.row_hit(id, Part::Label);
         assert!((with.y - without.y - crate::paint::JOIN_H).abs() < 0.5, "{with:?} {without:?}");
+        let mut one = Rig::new(Rig::quiet_boot());
+        one.shell.set_join_code(crate::host::JoinCode::format(format_args!("K7QX-M2PA-9TRF-W4HN")));
+        one.open_settled();
+        let short = one.row_hit(id, Part::Label);
+        assert!((short.y - without.y - crate::paint::JOIN_H_ONE).abs() < 0.5, "a short code takes one line: {short:?}");
         // A click lands on the row where it is now drawn.
         let before = r.shell.settings().get(id);
         let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));

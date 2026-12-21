@@ -55,6 +55,9 @@ fn the_first_page_shows_the_join_code_strip() {
     let without = menu(None);
     save("menu_quick_join_code_1080p.png", &with);
     save("menu_quick_no_code_1080p.png", &without);
+    let short = menu(Some("K7QX-M2PA-9TRF-W4HN"));
+    save("menu_quick_short_code_1080p.png", &short);
+    assert!(short.rgba != with.rgba && short.rgba != without.rgba);
     let differ = with.rgba.chunks_exact(4).zip(without.rgba.chunks_exact(4)).filter(|(a, b)| a != b).count();
     assert!(differ > 5_000, "the strip and the moved rows change the picture: {differ} pixels");
 }

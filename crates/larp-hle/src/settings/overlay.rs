@@ -954,10 +954,11 @@ fn shown_join_code() -> larp_ingame_ui::host::JoinCode {
 /// A join code as the launcher writes it (`MP-`, letters, digits and dashes), or empty for anything else.
 fn join_code_from(text: &str) -> larp_ingame_ui::host::JoinCode {
     let text = text.trim();
-    let looks = text.len() > 3
-        && text.len() < 128
-        && text[..3].eq_ignore_ascii_case("MP-")
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    // A long code (`MP-`, the host's key, a dash and the password) or a short one (`K7QX-M2PA-9TRF-W4HN`, which holds the
+    // password).
+    let short = text.len() == 19 && text.split('-').all(|g| g.len() == 4);
+    let long = text.len() > 3 && text.len() < 128 && text.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("MP-"));
+    let looks = (short || long) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     if looks { larp_ingame_ui::host::JoinCode::format(format_args!("{text}")) } else { larp_ingame_ui::host::JoinCode::new() }
 }
 

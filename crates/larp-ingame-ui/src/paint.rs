@@ -317,7 +317,7 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
 
         let top = rows_top(v);
         if top > ROWS_TOP {
-            join_code(p, v, Rect::new(x - 12.0, ROWS_TOP, right - x + 24.0, JOIN_H - GAP));
+            join_code(p, v, Rect::new(x - 12.0, ROWS_TOP, right - x + 24.0, top - ROWS_TOP - GAP));
         }
         p.push_clip(Rect::new(
             sheet.x,
@@ -605,14 +605,18 @@ fn octagon(p: &mut Painter, x: f32, cy: f32, size: f32) {
     );
 }
 
-/// Height of the join code strip at the top of the Quick page, with the gap under it.
+/// Height of the join code strip at the top of the Quick page, with the gap under it: a long code and its password
+/// on two lines, a short code (which holds its password) on one.
 pub(crate) const JOIN_H: f32 = 100.0;
+pub(crate) const JOIN_H_ONE: f32 = 74.0;
 
 /// Where the setting rows start: under the join code strip on the first page while there is a code.
 fn rows_top(v: &View) -> f32 {
     // The first tab shown: Quick, or Graphics when the game's own pause menu opened this one (it hides Quick).
     let first = Tab::ALL[usize::from(v.native_pause)];
-    if v.tab == first && !v.join_code.as_str().is_empty() { ROWS_TOP + JOIN_H } else { ROWS_TOP }
+    let code = v.join_code.as_str();
+    let strip = if split_join_code(code).1.is_empty() { JOIN_H_ONE } else { JOIN_H };
+    if v.tab == first && !code.is_empty() { ROWS_TOP + strip } else { ROWS_TOP }
 }
 
 /// The launcher's code is "MP-", 52 letters and digits, then "-" and the password: `(code, password)`.
