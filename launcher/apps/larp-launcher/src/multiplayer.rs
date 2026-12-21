@@ -121,13 +121,60 @@ impl Request {
 const CODE: &str = "MP-";
 const CODE_LEN: usize = 55;
 
+/// Short join codes (vimp-tunnel 0.9.x): 16 of these 32 letters and digits, shown as `K7QX-M2PA-9TRF-W4HN`. The
+/// tunnel turns the code into the host's key; [`code_password`] turns it into the game server's password, so the code
+/// is all a friend needs.
+const SHORT_LETTERS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const SHORT_LEN: usize = 16;
+
+/// A short code as typed or pasted, as it is shown (upper case, four groups of four).
+fn short_code(s: &str) -> Option<String> {
+    let s = s.trim();
+    let groups: Vec<&str> = s.split('-').collect();
+    let dashed = groups.len() == SHORT_LEN / 4 && groups.iter().all(|g| g.len() == 4);
+    let plain = s.len() == SHORT_LEN && !s.contains('-');
+    let letters = s.replace('-', "").to_ascii_uppercase();
+    ((dashed || plain) && letters.bytes().all(|b| SHORT_LETTERS.contains(&b))).then(|| {
+        letters.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("-")
+    })
+}
+
+/// The game server's password that goes with a short code: the host's server asks for it, a friend's launcher makes the
+/// same one from the code.
+pub fn code_password(code: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let letters = code.replace('-', "").to_ascii_uppercase();
+    let h = Sha256::new().chain_update(b"better-larp join password v1\0").chain_update(letters).finalize();
+    h.iter().take(10).map(|b| SHORT_LETTERS[usize::from(b % 32)] as char).collect()
+}
+
+/// This PC's join code as a host, kept so friends can use the same one next time. Whoever has the file can pose as this
+/// host. (`join.key` beside it is the key of the long codes before 0.9.x; it is left alone.)
+pub fn own_code(root: &Path) -> Result<String> {
+    let file = root.join("multiplayer").join("server").join("join.code");
+    if let Some(code) = fs::read_to_string(&file).ok().and_then(|t| short_code(&t)) {
+        return Ok(code);
+    }
+    let mut b = [0u8; SHORT_LEN];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("No random numbers: {e}"))?;
+    let letters: String = b.iter().map(|b| SHORT_LETTERS[usize::from(b % 32)] as char).collect();
+    fs::create_dir_all(file.parent().context("no folder")?)?;
+    crate::atomic(&file, letters.as_bytes())?;
+    short_code(&letters).context("a new code")
+}
+
 fn is_code(s: &str) -> bool {
-    s.get(..CODE.len()).is_some_and(|p| p.eq_ignore_ascii_case(CODE))
+    s.get(..CODE.len()).is_some_and(|p| p.eq_ignore_ascii_case(CODE)) || short_code(s).is_some()
 }
 
 /// The join code in what a friend sent, also with words around it: the host's part and the password.
 pub fn invite(text: &str) -> Option<(String, String)> {
-    let word = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').find(|w| is_code(w) && w.len() >= CODE_LEN)?;
+    let words = || text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    if let Some(code) = words().find_map(short_code) {
+        let password = code_password(&code);
+        return Some((code, password));
+    }
+    let word = words().find(|w| is_code(w) && w.len() >= CODE_LEN)?;
     let (host, rest) = word.split_at(CODE_LEN);
     let password = match rest.strip_prefix('-') {
         Some(p) => p,
@@ -341,15 +388,6 @@ impl Prefs {
     }
 }
 
-/// A password to read out to a friend: 10 of 32 letters and digits that are not mixed up (no 0/O, 1/I).
-pub fn new_password() -> Result<String> {
-    let mut b = [0u8; 10];
-    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("No random numbers: {e}"))?;
-    Ok(b.iter()
-        .map(|b| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[(b % 32) as usize] as char)
-        .collect())
-}
-
 /// This PC's addresses a friend may use: over Tailscale, and in the same network. Asks Windows which of its own
 /// addresses it would use; nothing is sent.
 pub fn addresses() -> Vec<(&'static str, std::net::Ipv4Addr)> {
@@ -429,9 +467,10 @@ pub enum Code {
 /// this PC hosts with a code or plays through one, removed when that ends.
 pub const SHOWN_CODE: &str = "multiplayer/join-code.txt";
 
-/// What a friend pastes: the code, a dash and the password (the code alone without one), as [`invite`] reads it.
+/// What a friend pastes, as [`invite`] reads it: a short code alone (it holds the password); a long code, a dash and
+/// the password (the code alone without one).
 fn invite_text(code: &str, password: &str) -> String {
-    if password.is_empty() { code.into() } else { format!("{code}-{password}") }
+    if password.is_empty() || short_code(code).is_some() { code.into() } else { format!("{code}-{password}") }
 }
 
 fn show_code(path: &Path, invite: Option<&str>) {
@@ -495,7 +534,9 @@ impl Tunnel {
     }
 
     fn host(root: &Path, port: u16, password: &str) -> Result<(Self, Arc<Mutex<Code>>)> {
-        let key = root.join("multiplayer").join("server").join("join.key");
+        // The tunnel reads the short code from the file [`own_code`] keeps.
+        let key = root.join("multiplayer").join("server").join("join.code");
+        own_code(root)?;
         let port = port.to_string();
         let args = ["host".as_ref(), "--port".as_ref(), port.as_ref(), "--key".as_ref(), key.as_os_str()];
         let (mut tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &args)?;
@@ -714,7 +755,7 @@ impl Host {
     /// What to send to friends.
     pub fn invite(&self) -> Option<String> {
         match self.code() {
-            Code::Ready(code) => Some(format!("{code}-{}", self.password)),
+            Code::Ready(code) => Some(invite_text(&code, &self.password)),
             _ => None,
         }
     }
@@ -967,9 +1008,27 @@ mod tests {
     }
 
     #[test]
-    fn passwords_are_random_and_readable() -> Result<()> {
-        let (a, b) = (new_password()?, new_password()?);
-        assert!(a != b && a.len() == 10 && a.bytes().all(|c| c.is_ascii_alphanumeric()));
+    fn a_short_code_is_all_a_friend_needs() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("lmb-own-code-{}", std::process::id()));
+        let code = own_code(&root)?;
+        assert!(code.len() == 19 && code.matches('-').count() == 3 && !code.starts_with("MP"), "{code}");
+        assert_eq!(own_code(&root)?, code, "a host keeps its code");
+        let password = code_password(&code);
+        assert!(password.len() == 10 && password.bytes().all(|b| SHORT_LETTERS.contains(&b)), "{password}");
+        assert_ne!(password, code_password("K7QX-M2PA-9TRF-W4HN"));
+        // The host shows the code alone; a friend's launcher gets the same password from it, however it is pasted.
+        assert_eq!(invite_text(&code, &password), code);
+        for pasted in [code.clone(), code.to_lowercase(), format!("join me: {code} !"), code.replace('-', "")] {
+            assert_eq!(invite(&pasted), Some((code.clone(), password.clone())), "{pasted}");
+        }
+        assert!(is_code(&code) && Request::new(&code, "Friend", &password).is_ok());
+        for bad in ["K7QX-M2PA-9TRF-W4H", "K7QX-M2PA-9TRF-W4H0", "K7QX-M2PA-9TRF-W4HN-X", "192.168.1.20:7788"] {
+            assert!(short_code(bad).is_none(), "{bad}");
+        }
+        // A damaged file gets a new code.
+        fs::write(root.join("multiplayer").join("server").join("join.code"), "nonsense")?;
+        assert_ne!(own_code(&root)?, code);
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
