@@ -868,6 +868,11 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 &HSTRING::from("windowsdefender://coreisolation"),
                 "Could not open Windows Core Isolation settings",
             )?,
+            Action::PagefileSettings => shell_open(
+                hwnd,
+                &HSTRING::from("SystemPropertiesPerformance.exe"),
+                "Could not open the Windows performance options",
+            )?,
             Action::PowerSettings => shell_open(
                 hwnd,
                 &HSTRING::from("ms-settings:powersleep"),

@@ -361,10 +361,10 @@ pub fn run_health_checks(
         if pf < MIN_PAGEFILE_MIB {
             checks.push(HealthCheck {
                 id: "system.pagefile".into(),
-                title: format!("Low virtual memory commit limit ({:.1} GB)", pf as f64 / 1024.0),
+                title: format!("Low commit limit ({:.1} GB)", pf as f64 / 1024.0),
                 severity: HealthSeverity::Warning,
                 detail: format!(
-                    "Total commit limit is {} MiB (< 24 GB). Increase Windows pagefile size to prevent out-of-memory crashes during shader compilation.",
+                    "Windows can hand out only RAM plus pagefile ({} MiB here). Compiling the game's shaders needs about 24 GB of it, or the game can crash with out-of-memory. Open, then Advanced, Virtual memory: set a 16 to 32 GB pagefile and reboot once.",
                     pf
                 ),
                 action: Some("Increase Windows pagefile to >= 24 GB".into()),

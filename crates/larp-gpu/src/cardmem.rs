@@ -167,6 +167,16 @@ impl Figures {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 
+    /// Whether the use is within the reserve under the target.
+    pub(crate) fn near_target(&self) -> bool {
+        self.used.saturating_add(self.reserve()) >= self.target()
+    }
+
+    /// Small DXGI budgets keep the reserve as recovery hysteresis.
+    fn pressure_near_target(self) -> bool {
+        self.system < PRESSURE_HYSTERESIS_BUDGET && self.near_target()
+    }
+
     /// Whether DXGI-reported usage currently exceeds the active budget.
     pub(crate) fn over_budget(&self) -> bool {
         self.budget != 0 && self.used > self.budget
@@ -296,6 +306,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
     let prev_state = LookState::of(prev_figures);
     let next_state = LookState::of(l.figures);
     LOOK_STATE.store(next_state as u8, Relaxed);
+    LOOK_PRESSURE_NEAR_TARGET.store(l.figures.is_some_and(Figures::pressure_near_target), Relaxed);
     let budget_moved = match (prev_figures, l.figures) {
         (Some(prev), Some(curr)) => {
             curr.budget < prev.budget
@@ -800,6 +811,8 @@ pub(crate) struct Sample {
     pub(crate) card_over_target: bool,
     /// The card's use is past the budget, where the system starts paging.
     pub(crate) card_over_budget: bool,
+    /// The card is within the target reserve and has a small DXGI budget.
+    pub(crate) card_near_target: bool,
 }
 
 const MOST_PRESSURE: u32 = 4;
@@ -808,9 +821,12 @@ const MOST_PRESSURE: u32 = 4;
 /// budget, where the system pages, thins the nearest band.
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
+const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
+/// Under this DXGI budget the pressure holds its level while the use is within the reserve.
+const PRESSURE_HYSTERESIS_BUDGET: u64 = 12 << 30;
+static LOOK_PRESSURE_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -841,6 +857,10 @@ impl Pressure {
         }
         self.hot = 0;
         if pressed && self.level <= cap {
+            self.calm = 0;
+            return None;
+        }
+        if s.card_near_target && self.level > 0 && self.level <= CARD_OVER_MOST {
             self.calm = 0;
             return None;
         }
@@ -927,7 +947,12 @@ fn pressure_tick_with(
     let card_over_budget = state == LookState::PastBudget;
     let card_over_target = card_over_budget || state == LookState::PastTarget;
     let prev_level = p.level;
-    if let Some(level) = p.step(Sample { refused, card_over_target, card_over_budget }) {
+    if let Some(level) = p.step(Sample {
+        refused,
+        card_over_target,
+        card_over_budget,
+        card_near_target: LOOK_PRESSURE_NEAR_TARGET.load(Relaxed),
+    }) {
         level_out.store(level, Relaxed);
         if level > prev_level {
             on_pressure_rise();
@@ -2382,10 +2407,10 @@ mod pressure_tests {
     };
 
     const GIB: u64 = 1 << 30;
-    const PRESSED: Sample = Sample { refused: 1000, card_over_target: false, card_over_budget: false };
-    const CALM: Sample = Sample { refused: 0, card_over_target: false, card_over_budget: false };
-    const OVER_TARGET: Sample = Sample { refused: 0, card_over_target: true, card_over_budget: false };
-    const OVER_BUDGET: Sample = Sample { refused: 0, card_over_target: true, card_over_budget: true };
+    const PRESSED: Sample = Sample { refused: 1000, card_over_target: false, card_over_budget: false, card_near_target: false };
+    const CALM: Sample = Sample { refused: 0, card_over_target: false, card_over_budget: false, card_near_target: false };
+    const OVER_TARGET: Sample = Sample { refused: 0, card_over_target: true, card_over_budget: false, card_near_target: false };
+    const OVER_BUDGET: Sample = Sample { refused: 0, card_over_target: true, card_over_budget: true, card_near_target: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -2432,6 +2457,36 @@ mod pressure_tests {
         }
         for off in ["0", "off", "false", "no"] {
             assert!(!parse_pressure(Some(OsStr::new(off))), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn an_8_gib_card_within_the_reserve_holds_the_level() {
+        let f = card(8 * GIB, 7 * GIB);
+        assert!(f.near_target() && f.used < f.target());
+        let near = Sample { card_near_target: f.pressure_near_target(), ..CALM };
+        let mut p = Pressure::default();
+        assert!(run(&mut p, near, 100_000).is_empty());
+        assert_eq!(p.level, 0);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 2), [1, 2]);
+        assert!(run(&mut p, near, 100_000).is_empty());
+        assert_eq!(p.level, CARD_OVER_MOST);
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(run(&mut p, near, 1).is_empty());
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+    }
+
+    #[test]
+    fn a_budget_of_at_least_12_gib_recovers_within_the_reserve() {
+        for budget in [12 * GIB - 1, 12 * GIB, 16 * GIB] {
+            let f = card(budget, 0);
+            let f = card(budget, f.target() - f.reserve());
+            assert!(f.near_target() && f.used < f.target());
+            let near = Sample { card_near_target: f.pressure_near_target(), ..CALM };
+            let mut p = Pressure::default();
+            assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1, 2]);
+            assert!(run(&mut p, near, LOWER_FRAMES - 1).is_empty());
+            assert_eq!(p.step(near), (budget >= 12 * GIB).then_some(1));
         }
     }
 
@@ -2534,7 +2589,8 @@ mod pressure_tests {
         let mut p = Pressure::default();
         run(&mut p, PRESSED, RAISE_FRAMES * 2);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
-        assert!(run(&mut p, CALM, BOUNCE_FRAMES).is_empty());
+        let near = Sample { card_near_target: true, ..CALM };
+        assert!(run(&mut p, near, BOUNCE_FRAMES).is_empty());
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
         assert_eq!(p.bounces, 0);
     }

@@ -82,11 +82,29 @@ pub const DEAD_OPTION_KEYS: &[&str] = &[
     "pipeline_hold",
 ];
 
+/// Turns on the add-ons a comma-separated list of store ids names.
+fn grant_addons(cfg: &mut LmbConfig, ids: &str) {
+    for part in ids.split(',') {
+        let id = part.trim().to_ascii_uppercase();
+        if id.is_empty() || id == "NONE" {
+            continue;
+        }
+        if id == ADDON_ULTIMATE_EDITION {
+            cfg.addons.ultimate_edition = true;
+        } else if id == ADDON_VICE_CITY_PACK {
+            cfg.addons.vice_city_pack = true;
+        } else if !cfg.addons.extra_ids.contains(&id) {
+            cfg.addons.extra_ids.push(id);
+        }
+    }
+}
+
 pub fn is_dead_option_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     DEAD_OPTION_KEYS.contains(&lower.as_str())
         || lower == "_console"
-        || lower.starts_with("dlc_")
+        || (lower.starts_with("dlc_")
+            && !matches!(lower.as_str(), "dlc_ultimate_edition" | "dlc_vice_city_pack"))
         || (lower.starts_with("launcher_")
             && !matches!(
                 lower.as_str(),
@@ -703,20 +721,19 @@ fn migrate_from_legacy_locked(
                     }
                 }
                 "owned_addons" => {
-                    for part in v.split(',') {
-                        let id = part.trim().to_ascii_uppercase();
-                        if id.is_empty() || id == "NONE" {
-                            continue;
-                        }
-                        if id == ADDON_ULTIMATE_EDITION {
-                            cfg.addons.ultimate_edition = true;
-                        } else if id == ADDON_VICE_CITY_PACK {
-                            cfg.addons.vice_city_pack = true;
-                        } else if !cfg.addons.extra_ids.contains(&id) {
-                            cfg.addons.extra_ids.push(id);
-                        }
-                    }
+                    grant_addons(&mut cfg, v);
                     report.migrated_keys.push("addons".into());
+                }
+                "dlc_ultimate_edition" | "dlc_vice_city_pack" => {
+                    if parse_bool_str(v) == Some(true) {
+                        let addon = if k == "dlc_ultimate_edition" {
+                            ADDON_ULTIMATE_EDITION
+                        } else {
+                            ADDON_VICE_CITY_PACK
+                        };
+                        grant_addons(&mut cfg, addon);
+                        report.migrated_keys.push("addons".into());
+                    }
                 }
                 "frame_rate" => {
                     if let Ok(n) = v.parse::<u32>() {
@@ -746,6 +763,9 @@ fn migrate_from_legacy_locked(
             if k == "LARP_CACHE_DIR" && !v.is_empty() {
                 cfg.meta.cache_dir = v;
                 report.migrated_keys.push("meta.cache_dir".into());
+            } else if k.eq_ignore_ascii_case("LARP_OWNED") {
+                grant_addons(&mut cfg, &v);
+                report.migrated_keys.push("addons".into());
             } else {
                 cfg.overrides.insert(k.clone(), v);
                 report.migrated_keys.push(format!("overrides.{k}"));
@@ -1187,6 +1207,87 @@ pub fn restore_quarantined_shader_replace(root: &Path, quarantined_dir: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_dlc_switches_and_env_owned_ids_migrate_into_addons() -> Result<()> {
+        for live in ["dlc_ultimate_edition", "DLC_Vice_City_Pack"] {
+            assert!(!is_dead_option_key(live), "{live}");
+        }
+        for dead in ["dlc_old", "dlc_", "dlc_vice_city_pack_2"] {
+            assert!(is_dead_option_key(dead), "{dead}");
+        }
+        for (options, env, ultimate, vice_city, extras) in [
+            (
+                "owned_addons = none\ndlc_vice_city_pack = on\n",
+                "LARP_CUSTOM_FLAG = hello\n",
+                false,
+                true,
+                vec![],
+            ),
+            (
+                "owned_addons = none\ndlc_ultimate_edition = on\ndlc_vice_city_pack = off\n",
+                "",
+                true,
+                false,
+                vec![],
+            ),
+            (
+                "dlc_vice_city_pack = on\n",
+                "LARP_OWNED = 9pn4llbr8rch, custom77\nLARP_CUSTOM_FLAG = hello\n",
+                true,
+                true,
+                vec!["CUSTOM77"],
+            ),
+            (
+                "owned_addons = 9PLVSSH8849X\n",
+                "LARP_OWNED =\n",
+                false,
+                true,
+                vec![],
+            ),
+            (
+                "dlc_ultimate_edition = off\ndlc_vice_city_pack = 0\n",
+                "larp_owned = \"9PLVSSH8849X\"\n",
+                false,
+                true,
+                vec![],
+            ),
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            fs::write(root.join("options.ini"), options)?;
+            if !env.is_empty() {
+                fs::write(root.join("env.ini"), env)?;
+            }
+            let (cfg, report) = migrate_from_legacy(root, false)?;
+            let case = format!("options={options:?} env={env:?}");
+            assert_eq!(cfg.addons.ultimate_edition, ultimate, "{case}");
+            assert_eq!(cfg.addons.vice_city_pack, vice_city, "{case}");
+            assert_eq!(cfg.addons.extra_ids, extras, "{case}");
+            assert!(
+                !cfg.overrides
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("LARP_OWNED")),
+                "{case}"
+            );
+            assert_eq!(
+                cfg.overrides.get("LARP_CUSTOM_FLAG").map(String::as_str),
+                env.contains("LARP_CUSTOM_FLAG").then_some("hello"),
+                "{case}"
+            );
+            assert!(report.migrated_keys.iter().any(|k| k == "addons"), "{case}");
+            let mut owned = Vec::new();
+            if ultimate {
+                owned.push(ADDON_ULTIMATE_EDITION.to_owned());
+            }
+            if vice_city {
+                owned.push(ADDON_VICE_CITY_PACK.to_owned());
+            }
+            owned.extend(extras.iter().map(|id| id.to_string()));
+            assert_eq!(cfg.owned_addon_ids(), owned, "{case}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn migrates_legacy_v06_strips_dead_keys_and_preserves_saves() -> Result<()> {

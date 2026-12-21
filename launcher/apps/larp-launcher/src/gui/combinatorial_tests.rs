@@ -1087,7 +1087,7 @@ fn fluxer_dirty_v053_v060_folder_migration_preserves_saves_and_quarantines_shade
         ("_console", "x"),
         ("launcher_pacing", "manual"),
         ("dynamic_depth_bias", "on"),
-        ("dlc_ultimate_edition", "on"),
+        ("dlc_old", "on"),
         ("launcher_language", "en"),
         ("nv_vsync", "1"),
         ("vibrance", "0.5"),

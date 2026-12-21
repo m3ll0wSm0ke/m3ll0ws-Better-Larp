@@ -906,6 +906,7 @@ impl AppState {
                 ("windows.developer_mode", _) => Some((DEVELOPER, "Open")),
                 ("windows.vbs_hvci", _) => Some((CORE_ISOLATION, "Open")),
                 ("windows.power_plan", _) => Some((POWER_SETTINGS, "Open")),
+                ("system.pagefile", _) => Some((PAGEFILE_SETTINGS, "Open")),
                 _ => None,
             };
             let room = r.w - if fix.is_some() { 142. } else { 58. };
