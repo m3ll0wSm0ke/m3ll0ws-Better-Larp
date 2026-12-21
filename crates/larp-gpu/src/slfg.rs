@@ -1797,12 +1797,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     if decision.held_by_grace {
         GRACE_HELD.fetch_add(1, Relaxed);
     }
-    if tagged {
-        state.force_reset = false;
-    } else {
-        state.previous_sizes = None;
-        state.force_reset = true;
-    }
+    // Even successful tags need enabled options before their geometry can be
+    // the next frame's history (upstream 0.8.1).
+    state.force_reset = true;
     state.untagged_streak = decision.next_streak;
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let ui_tex = ui_capture.map(|(tex, _, _)| tex);
@@ -1825,8 +1822,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     }
     pend(state, asked_now, tagged || decision.held_by_grace);
     switch(functions, state, decision.target_on, wanted, size);
-    if tagged && state.on {
+    if tagged && state.on && decision.target_on && state.failed_options.is_none() {
         state.previous_sizes = sizes;
+        state.force_reset = false;
     }
     let is_on = state.on;
     let streak = state.untagged_streak;

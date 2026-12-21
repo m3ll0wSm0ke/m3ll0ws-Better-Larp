@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn an_explicit_offset_and_the_secondary_override_outrank_either_curve() {
         for env in [None, Some("auto"), Some("nvidia"), Some("nyquist"), Some("soft")] {
-            assert_eq!(sampler_bias(env, Some("raw"), QUALITY), console_second(QUALITY), "{env:?}");
+            assert_bias(sampler_bias(env, Some("raw"), QUALITY), console_second(QUALITY), "raw");
             assert_eq!(sampler_bias(env, Some("NATIVE"), PERFORMANCE), -2.0, "{env:?}");
             assert_eq!(sampler_bias(env, Some("-0.5"), PERFORMANCE), -2.5, "{env:?}");
         }
@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(parse_fixed_offset(Some("nan")), None);
         assert_eq!(parse_fixed_offset(Some("inf")), None);
         assert_eq!(sampler_bias(Some("0"), None, PERFORMANCE), -2.0);
-        assert_eq!(sampler_bias(Some("0"), None, QUALITY), console_second(QUALITY));
+        assert_bias(sampler_bias(Some("0"), None, QUALITY), console_second(QUALITY), "fixed offset");
         assert_bias(sampler_bias(Some("0.5"), None, QUALITY), -1.085, "0.5 at Quality");
         assert_eq!(sampler_bias(Some("1"), None, PERFORMANCE), -1.0);
         assert_eq!(sampler_bias(Some("2"), None, PERFORMANCE), 0.0);

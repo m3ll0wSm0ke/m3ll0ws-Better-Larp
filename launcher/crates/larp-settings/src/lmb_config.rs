@@ -706,7 +706,6 @@ impl LmbConfig {
         }
         self.graphics.tree_tessellation_enabled = false;
         self.graphics.stream_budget = 0;
-        self.graphics.card_budget = 0;
         self.graphics.rt_ultra = "off".into();
         self.graphics.rt_gi_ultra = false;
         self.graphics.rr_mode = "default".into();
@@ -1921,11 +1920,11 @@ my_list = [\"a\", \"b\"]\n";
                 want.graphics
                     .game
                     .insert("motion_blur".into(), "off".into());
+                want.graphics.card_budget = 512; // the player's own: a preset keeps it
                 let mut cfg = want.clone();
                 want.apply_profile(to).unwrap();
                 cfg.apply_profile(from).unwrap();
                 cfg.graphics.stream_budget = 4096;
-                cfg.graphics.card_budget = 512;
                 cfg.graphics.low_memory = "on".into();
                 cfg.graphics.ui_half = "half".into();
                 cfg.graphics.rr_mode = "quality".into();

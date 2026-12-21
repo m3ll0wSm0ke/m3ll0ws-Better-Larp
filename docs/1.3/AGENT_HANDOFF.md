@@ -71,3 +71,9 @@ m3ll0w asked for am-not-a-dog's changes to go into the build, and for anything t
 - MangoMenu itself is not in the release: the ViceHook choice in `docs/mangomenu-bundle.md` is m3ll0w's and still open.
 - Still not measured: the card memory reservation (`LARP_VRAM_RESERVE`) and the lighter preset change. Nothing of 1.3 was
   tested in the game by Agent B.
+
+### Agent B, 2026-12-21: fixes of Larp More Better 0.8.1 ported
+
+Xbox rumble (`feel.rs`, `haptics.rs`), texture repair (`mips.rs`), 12 GiB+ texture recovery (`cardmem.rs`), D16 depth bias
+(`pipeline/host.rs`), RTX 40 capability gate (`mfg.rs`), Streamline history (`slfg.rs`), GTX 16, add-ons from old settings,
+card budget kept by presets, a button to the Windows page for the pagefile. Unit tests only, not yet run in the game.

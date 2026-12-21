@@ -1,6 +1,5 @@
 low-end|display|frame_rate|n:30
 low-end|graphics|aniso_16|b:true
-low-end|graphics|card_budget|n:0
 low-end|graphics|dlss_preset|s:default
 low-end|graphics|frame_generation|s:off
 low-end|graphics|frame_generator|s:dlss
@@ -58,7 +57,6 @@ low-end|meta|console|s:series-s
 low-end|meta|profile|s:low-end
 series-s|display|frame_rate|n:0
 series-s|graphics|aniso_16|b:true
-series-s|graphics|card_budget|n:0
 series-s|graphics|dlss_preset|s:default
 series-s|graphics|frame_generation|s:off
 series-s|graphics|frame_generator|s:dlss
@@ -117,7 +115,6 @@ series-s|meta|console|s:series-s
 series-s|meta|profile|s:series-s
 series-x|display|frame_rate|n:0
 series-x|graphics|aniso_16|b:true
-series-x|graphics|card_budget|n:0
 series-x|graphics|dlss_preset|s:default
 series-x|graphics|frame_generation|s:off
 series-x|graphics|frame_generator|s:dlss
@@ -175,7 +172,6 @@ series-x|graphics.game|weapon_max_texture_quality|<removed>
 series-x|meta|profile|s:series-x
 ps5-pro|display|frame_rate|n:0
 ps5-pro|graphics|aniso_16|b:true
-ps5-pro|graphics|card_budget|n:0
 ps5-pro|graphics|dlss_preset|s:default
 ps5-pro|graphics|frame_generation|s:off
 ps5-pro|graphics|frame_generator|s:dlss
@@ -247,7 +243,6 @@ ps5-pro|graphics.game|weapon_max_texture_quality|s:medium
 ps5-pro|meta|profile|s:ps5-pro
 high-end|display|frame_rate|n:0
 high-end|graphics|aniso_16|b:true
-high-end|graphics|card_budget|n:0
 high-end|graphics|dlss_preset|s:default
 high-end|graphics|frame_generation|s:off
 high-end|graphics|frame_generator|s:dlss

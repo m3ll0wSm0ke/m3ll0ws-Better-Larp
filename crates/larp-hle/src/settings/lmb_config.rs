@@ -1833,7 +1833,10 @@ pub(super) fn apply_graphics_preset(doc: &mut LmbDocument, profile: &str) -> boo
     doc.set("graphics", "low_memory", text("auto"));
     doc.set("graphics", "ui_half", text(preset.ui_half));
     doc.set("graphics", "stream_budget", LmbValue::Int(0));
-    doc.set("graphics", "card_budget", LmbValue::Int(0));
+    // The player's own card budget outlives a preset.
+    if doc.get("graphics", "card_budget").is_none() {
+        doc.set("graphics", "card_budget", LmbValue::Int(0));
+    }
     doc.set("graphics", "tree_tessellation_enabled", LmbValue::Bool(false));
     doc.set("graphics", "rt_ultra", text("off"));
     doc.set("graphics", "rt_gi_ultra", LmbValue::Bool(false));
@@ -2982,7 +2985,7 @@ vignette = true
                 .flat_map(|profile| preset_changes(seed, profile))
                 .collect();
             let theirs: Vec<&str> = launcher.lines().collect();
-            assert_eq!(theirs.len(), if seed.contains("console = \"series-s\"") { 328 } else { 325 });
+            assert_eq!(theirs.len(), if seed.contains("console = \"series-s\"") { 323 } else { 320 });
             assert_eq!(ours, theirs);
         }
     }
