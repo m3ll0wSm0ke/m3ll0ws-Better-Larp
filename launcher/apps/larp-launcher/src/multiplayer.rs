@@ -425,15 +425,40 @@ pub enum Code {
     Failed(String),
 }
 
+/// The join code the game shows at the top of its F10 menu (larp-hle `settings::overlay` reads it): written while
+/// this PC hosts with a code or plays through one, removed when that ends.
+pub const SHOWN_CODE: &str = "multiplayer/join-code.txt";
+
+/// What a friend pastes: the code, a dash and the password (the code alone without one), as [`invite`] reads it.
+fn invite_text(code: &str, password: &str) -> String {
+    if password.is_empty() { code.into() } else { format!("{code}-{password}") }
+}
+
+fn show_code(path: &Path, invite: Option<&str>) {
+    match invite {
+        Some(text) => {
+            let _ = fs::write(path, text);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Ends with this process, also when it crashes.
 pub struct Tunnel {
     child: std::process::Child,
+    /// The join code file this tunnel's code is shown in ([`SHOWN_CODE`]), removed with it.
+    shown: Option<PathBuf>,
     #[cfg(windows)]
     _job: std::os::windows::io::OwnedHandle,
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
+        if let Some(path) = &self.shown {
+            show_code(path, None);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -462,17 +487,21 @@ impl Tunnel {
         };
         let tunnel = Self {
             child,
+            shown: None,
             #[cfg(windows)]
             _job,
         };
         Ok((tunnel, out))
     }
 
-    fn host(root: &Path, port: u16) -> Result<(Self, Arc<Mutex<Code>>)> {
+    fn host(root: &Path, port: u16, password: &str) -> Result<(Self, Arc<Mutex<Code>>)> {
         let key = root.join("multiplayer").join("server").join("join.key");
         let port = port.to_string();
         let args = ["host".as_ref(), "--port".as_ref(), port.as_ref(), "--key".as_ref(), key.as_os_str()];
-        let (tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &args)?;
+        let (mut tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &args)?;
+        let shown = root.join(SHOWN_CODE);
+        tunnel.shown = Some(shown.clone());
+        let password = password.to_owned();
         let code = Arc::new(Mutex::new(Code::Waiting));
         let shared = code.clone();
         std::thread::spawn(move || {
@@ -487,8 +516,14 @@ impl Tunnel {
                     ("error", why) => now = Code::Failed(why.into()),
                     _ => {}
                 }
+                let ready = match &now {
+                    Code::Ready(code) => Some(invite_text(code, &password)),
+                    _ => None,
+                };
+                show_code(&shown, ready.as_deref());
                 *shared.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
             }
+            show_code(&shown, None);
             if !matches!(now, Code::Failed(_)) {
                 *shared.lock().unwrap_or_else(|e| e.into_inner()) = Code::Failed("it stopped".into());
             }
@@ -497,9 +532,9 @@ impl Tunnel {
     }
 
     /// Finds the host of a join code. The address the game can use, for as long as the returned tunnel lives.
-    fn join(root: &Path, code: &str) -> Result<(Self, String)> {
+    fn join(root: &Path, code: &str, password: &str) -> Result<(Self, String)> {
         use std::io::BufRead;
-        let (tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &["join".as_ref(), code.as_ref()])?;
+        let (mut tunnel, out) = Self::start(root, "logs/multiplayer-join.log", &["join".as_ref(), code.as_ref()])?;
         // It answers within a minute, or ends; either way there is a line or the end of the output.
         let mut lines = std::io::BufReader::new(out);
         let mut line = String::new();
@@ -508,6 +543,9 @@ impl Tunnel {
             Some(("ready", address)) if valid_server(address) => {
                 // It says little more, but must never wait for a reader.
                 std::thread::spawn(move || std::io::copy(&mut lines, &mut std::io::sink()));
+                let shown = root.join(SHOWN_CODE);
+                show_code(&shown, Some(&invite_text(code, password)));
+                tunnel.shown = Some(shown);
                 Ok((tunnel, address.into()))
             }
             Some(("error", why)) if why.contains("no game found") => {
@@ -524,7 +562,7 @@ pub fn reach(root: &Path, req: &Request) -> Result<(Request, Option<Tunnel>)> {
     if !is_code(&req.server) {
         return Ok((req.clone(), None));
     }
-    let (tunnel, server) = Tunnel::join(root, &req.server)?;
+    let (tunnel, server) = Tunnel::join(root, &req.server, &req.password)?;
     Ok((Request { server, ..req.clone() }, Some(tunnel)))
 }
 
@@ -558,6 +596,8 @@ impl Host {
     /// would ask about the firewall for each test folder).
     /// Friends get this player's mods, but not `off`.
     pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str, off: &[String]) -> Result<Self> {
+        // A code a launcher that crashed left behind is no one's now.
+        show_code(&root.join(SHOWN_CODE), None);
         let exe = server_program(root);
         ensure!(
             exe.is_file(),
@@ -657,7 +697,7 @@ impl Host {
 
     /// Gets a join code for this server. Without one, friends in the same network can still join.
     pub fn share(&mut self) {
-        match Tunnel::host(&self.root, self.port) {
+        match Tunnel::host(&self.root, self.port, &self.password) {
             Ok((tunnel, code)) => (self.tunnel, self.code) = (Some(tunnel), code),
             Err(e) => self.set_code(Code::Failed(format!("{e:#}"))),
         }
@@ -807,6 +847,24 @@ pub fn prepare(root: &Path, title: &Path, vars: &Map<String, String>, req: &Requ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shown_code_is_what_a_friend_pastes_and_goes_with_its_tunnel() {
+        let host = format!("MP-{}", "a".repeat(52));
+        for password in ["SECRETWORD", ""] {
+            let text = invite_text(&host, password);
+            assert_eq!(invite(&text), Some((host.clone(), password.to_owned())), "{text}");
+        }
+        let dir = std::env::temp_dir().join(format!("lmb-shown-code-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("join-code.txt");
+        show_code(&path, Some("MP-x-y"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "MP-x-y");
+        show_code(&path, None);
+        assert!(!path.exists());
+        show_code(&path, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn requests() {

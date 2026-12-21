@@ -130,6 +130,7 @@ pub struct View {
     pub lock_reasons: [Option<crate::host::LockReason>; crate::settings::SETTING_COUNT],
     pub clamped: u64,
     pub display: DisplayInfo,
+    pub join_code: crate::host::JoinCode,
     pub sheet: f32,
     pub sheet_open: bool,
     pub native_pause: bool,
@@ -314,14 +315,18 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
             stack_top = blurb_y;
         }
 
+        let top = rows_top(v);
+        if top > ROWS_TOP {
+            join_code(p, v, Rect::new(x - 12.0, ROWS_TOP, right - x + 24.0, JOIN_H - GAP));
+        }
         p.push_clip(Rect::new(
             sheet.x,
-            ROWS_TOP - 4.0,
+            top - 4.0,
             sw,
-            stack_top - ROWS_TOP - 4.0,
+            stack_top - top - 4.0,
         ));
-        let scroll = row_scroll(v.focus_y, v.rows.len(), stack_top - 8.0 - ROWS_TOP);
-        rows(p, v, x, right, scroll);
+        let scroll = row_scroll(v.focus_y, v.rows.len(), stack_top - 8.0 - top);
+        rows(p, v, x, right, scroll, top);
         p.pop_clip();
 
         if let Some(id) = explained {
@@ -600,6 +605,49 @@ fn octagon(p: &mut Painter, x: f32, cy: f32, size: f32) {
     );
 }
 
+/// Height of the join code strip at the top of the Quick page, with the gap under it.
+pub(crate) const JOIN_H: f32 = 100.0;
+
+/// Where the setting rows start: under the join code strip on the first page while there is a code.
+fn rows_top(v: &View) -> f32 {
+    // The first tab shown: Quick, or Graphics when the game's own pause menu opened this one (it hides Quick).
+    let first = Tab::ALL[usize::from(v.native_pause)];
+    if v.tab == first && !v.join_code.as_str().is_empty() { ROWS_TOP + JOIN_H } else { ROWS_TOP }
+}
+
+/// The launcher's code is "MP-", 52 letters and digits, then "-" and the password: `(code, password)`.
+pub(crate) fn split_join_code(text: &str) -> (&str, &str) {
+    const CODE_LEN: usize = 55;
+    match text.as_bytes().get(CODE_LEN) {
+        Some(b'-') => (&text[..CODE_LEN], &text[CODE_LEN + 1..]),
+        _ => (text, ""),
+    }
+}
+
+/// The multiplayer join code, whole (a cut code is no use to a friend): the code on one line, the password on the
+/// next, as the launcher's Join code and Password fields take them. In the smaller type where a line does not fit.
+fn join_code(p: &mut Painter, v: &View, r: Rect) {
+    p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
+    p.border(r, faded(vd::ACCENT_MAGENTA, 0.55), 1.0, vd::RADIUS_M, None);
+    let x = r.x + 14.0;
+    p.text("MULTIPLAYER JOIN CODE", x, r.y + 22.0, ty::OVERLINE, vd::ACCENT_MAGENTA, false);
+    p.text_right("Friends paste it in the launcher", r.right() - 14.0, r.y + 22.0, ty::CAPTION, vd::TEXT_TERTIARY, false);
+    let (code, password) = split_join_code(v.join_code.as_str());
+    let room = r.w - 28.0;
+    // A 1080p sheet is too narrow for the whole code even in caption type: then the overline size, not bold.
+    const SMALL: TypeToken = TypeToken { size: ty::OVERLINE.size, line: ty::OVERLINE.line, semibold: false };
+    let token = [ty::LABEL, ty::CAPTION]
+        .into_iter()
+        .find(|&t| p.measure(code, t, true) <= room)
+        .unwrap_or(SMALL);
+    p.text(code, x, r.y + 50.0, token, vd::TEXT_PRIMARY, true);
+    if !password.is_empty() {
+        let w = p.measure("Password  ", ty::CAPTION, false);
+        p.text("Password", x, r.y + 76.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        p.text(password, x + w, r.y + 76.0, token, vd::TEXT_PRIMARY, true);
+    }
+}
+
 fn focus_frame(p: &mut Painter, r: Rect) {
     p.rect(r, vd::FOCUS_FILL, vd::RADIUS_M);
     p.border(
@@ -611,17 +659,17 @@ fn focus_frame(p: &mut Painter, r: Rect) {
     );
 }
 
-fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
+fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32, top: f32) {
     let inner = right - x;
     let n = v.rows.len();
     let ring = v.sheet_open && v.focus_visible && v.focus < n;
     if ring {
-        let fy = ROWS_TOP + v.focus_y.clamp(0.0, (n - 1) as f32 * ROW_H) - scroll;
+        let fy = top + v.focus_y.clamp(0.0, (n - 1) as f32 * ROW_H) - scroll;
         focus_frame(p, Rect::new(x - 16.0, fy, inner + 32.0, ROW_H - 6.0));
     }
     for (i, &id) in v.rows.as_slice().iter().enumerate() {
-        let y = ROWS_TOP + i as f32 * ROW_H - scroll;
-        if y + ROW_H < ROWS_TOP - 4.0 {
+        let y = top + i as f32 * ROW_H - scroll;
+        if y + ROW_H < top - 4.0 {
             continue;
         }
         let row = Rect::new(x - 16.0, y, inner + 32.0, ROW_H - 6.0);
