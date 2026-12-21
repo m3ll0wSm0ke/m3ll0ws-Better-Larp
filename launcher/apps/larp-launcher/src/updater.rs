@@ -777,7 +777,7 @@ fn preflight_target(dst: &Path, running_image: bool) -> Result<()> {
             }
             let handle = options
                 .open(dst)
-                .with_context(|| format!("File in use: {}", dst.display()))?;
+                .with_context(|| format!("File in use: {}{}", dst.display(), in_use_hint(dst)))?;
             handle
                 .try_lock()
                 .with_context(|| format!("File locked: {}", dst.display()))?;
@@ -791,6 +791,21 @@ fn preflight_target(dst: &Path, running_image: bool) -> Result<()> {
     tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("Cannot write {}", parent.display()))?;
     Ok(())
+}
+
+/// What to close so a busy file can be replaced, for the message the player sees.
+fn in_use_hint(dst: &Path) -> &'static str {
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    match name.as_str() {
+        "vimp-server.exe" | "vimp-tunnel.exe" => {
+            " · the multiplayer server is still running: stop hosting on the Multiplayer page, then update again"
+        }
+        "larp.exe" | "vimp.asi" | "vimp_stream.dll" | "vicehook.dll" => " · close the game, then update again",
+        "larp-launcher.exe" | "better-larp-launcher.exe" => {
+            " · another launcher window from this folder is open: close it, then update again"
+        }
+        _ => " · close the program using it, then update again",
+    }
 }
 
 fn retain_failed(root: &Path, pending: &Path) -> Result<()> {
@@ -940,7 +955,54 @@ pub fn finish_after_exit(root: &Path, parent: u32) -> Result<()> {
     }
     let _lock = lock(root, ".launcher-start.lock")?;
     crate::launch::ensure_idle(root)?;
+    // Another copy of the launcher from this folder (both names are the same program) or a program it started may
+    // still be closing: wait for the files instead of giving the update up on the first busy one. Nothing has been
+    // replaced yet, so waiting is safe.
+    wait_until_free(root, FREE_TRIES, std::time::Duration::from_secs(1));
     finish_pending(root)
+}
+
+/// How many seconds the update helper waits for the files of a pending update to be free.
+const FREE_TRIES: u32 = 30;
+
+/// The first file of the pending update that cannot be replaced now (in use, locked), or None when all can.
+fn busy_target(root: &Path) -> Option<String> {
+    let pending = inside(root, Path::new(PENDING)).ok()?;
+    let raw = read(&pending.join("plan.json"), 4 << 20).ok()?;
+    let plan = serde_json::from_slice::<Plan>(&raw)
+        .or_else(|_| serde_json::from_slice(&raw).map(|files| Plan { files, remove: vec![] }))
+        .ok()?;
+    plan.files.iter().chain(&plan.remove).find_map(|rel| {
+        let dst = inside(root, rel).ok()?;
+        preflight_target(&dst, false).err().map(|e| format!("{e:#}"))
+    })
+}
+
+/// Waits, `tries` times `pause` at most, until every file of the pending update is free. Returns the last problem
+/// when one is left (finish_pending then stops with it and keeps the installation as it was).
+fn wait_until_free(root: &Path, tries: u32, pause: std::time::Duration) -> Option<String> {
+    let mut last = None;
+    for attempt in 0..tries {
+        last = busy_target(root);
+        if last.is_none() {
+            return None;
+        }
+        if attempt + 1 < tries {
+            std::thread::sleep(pause);
+        }
+    }
+    last
+}
+
+/// Left in the install folder by a folder rename that will reopen the launcher itself (rename.rs). The update helper
+/// then does not open the launcher: a launcher running inside the folder would stop the rename, and the rename
+/// script would open a second one when it gives up.
+pub const RENAME_MARK: &str = ".launcher-rename-pending";
+
+/// Whether the update helper should open the launcher again when it is done: not while an unfinished switch still
+/// needs recovering, and not when a folder rename will open it.
+pub fn helper_reopens(root: &Path) -> bool {
+    !root.join(PENDING).exists() && !root.join(RENAME_MARK).exists()
 }
 
 /// Complete or recover an interrupted batch before opening any release files.
@@ -1185,5 +1247,70 @@ mod tests {
         for shipped in ["multiplayer/vimp.exe", "multiplayer/vimp-server.exe", "multiplayer/client.sha256", "bin/larp.exe"] {
             assert!(!is_protected_user_path(Path::new(shipped)), "{shipped}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod helper_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// A pending update whose plan replaces `rel`, with the file there in the install.
+    fn pending_with(root: &Path, rel: &str) -> Result<()> {
+        let pending = root.join(PENDING);
+        fs::create_dir_all(pending.join("files"))?;
+        fs::create_dir_all(pending.join("before"))?;
+        fs::write(pending.join("files").join(rel), b"new")?;
+        fs::write(root.join(rel), b"old")?;
+        fs::write(pending.join("plan.json"), serde_json::to_vec(&Plan { files: vec![rel.into()], remove: vec![] })?)?;
+        Ok(())
+    }
+
+    /// Opened with no sharing, as a running program holds its own executable.
+    fn hold(path: &Path) -> Result<fs::File> {
+        Ok(fs::OpenOptions::new().read(true).share_mode(0).open(path)?)
+    }
+
+    #[test]
+    fn the_helper_waits_for_a_busy_file_instead_of_giving_up() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        pending_with(dir.path(), "larp-launcher.exe")?;
+        let held = hold(&dir.path().join("larp-launcher.exe"))?;
+        let busy = busy_target(dir.path()).expect("held: busy");
+        assert!(busy.contains("File in use") && busy.contains("another launcher window"), "{busy}");
+        // Still held after every try: the last problem comes back, and nothing was replaced.
+        let left = wait_until_free(dir.path(), 2, std::time::Duration::from_millis(50));
+        assert!(left.is_some_and(|l| l.contains("larp-launcher.exe")));
+        assert_eq!(fs::read(dir.path().join(PENDING).join("files/larp-launcher.exe"))?, b"new");
+        // Let go while the helper waits: it goes on.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(wait_until_free(dir.path(), 20, std::time::Duration::from_millis(100)), None);
+        release.join().unwrap();
+        finish_pending(dir.path())?;
+        assert_eq!(fs::read(dir.path().join("larp-launcher.exe"))?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn the_helper_reopens_the_launcher_only_when_no_rename_will() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(helper_reopens(dir.path()));
+        fs::write(dir.path().join(RENAME_MARK), b"1")?;
+        assert!(!helper_reopens(dir.path()), "the rename script opens it");
+        fs::remove_file(dir.path().join(RENAME_MARK))?;
+        fs::create_dir(dir.path().join(PENDING))?;
+        assert!(!helper_reopens(dir.path()), "an unfinished switch needs recovering first");
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_file_says_what_to_close() {
+        assert!(in_use_hint(Path::new(r"C:\x\multiplayer\vimp-server.exe")).contains("stop hosting"));
+        assert!(in_use_hint(Path::new(r"C:\x\bin\larp.exe")).contains("close the game"));
+        assert!(in_use_hint(Path::new(r"C:\x\Better-Larp-Launcher.exe")).contains("another launcher window"));
+        assert!(in_use_hint(Path::new(r"C:\x\README.txt")).contains("close the program"));
     }
 }
