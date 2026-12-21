@@ -192,3 +192,66 @@ cards under 10 GB (`heaps::low_end`), so on 8 GB cards, the ones under pressure,
 Test (next): `LARP_RESIDENCY_PRIORITY = "1"` in `[overrides]`, the same steps (Quality, DLAA, back to Quality) three
 times each with it off and on; does fps come back once memory is under budget; normal play fps the same?
 Also to look at: whether the engine can move what was evicted back (`EnqueueMakeResident`) once memory is free.
+
+## Session S5: PC A, 2026-12-21 08:15-08:34 UTC (recorder on): F5 test with `LARP_RESIDENCY_PRIORITY = "1"`
+
+Test copy `lmb.toml` `[overrides]`: `LARP_RESIDENCY_PRIORITY = "1"`, `LARP_CARD_CLOCK = "1"`, `LARP_CARD_TIMES = "1"`
+(log: `residency: ... on=true mode=On`, `card_times=true`). DLSS Quality, frame generation off. Sources:
+`logs/play.log.err` (as of 08:34), `perf-captures/2026-12-21_03-15-00`. 3.5 min free play, then 26 upscaler changes
+(DLAA, Quality, Balanced, Performance, DLSS and DLSS Ray Reconstruction), more than the three asked for.
+
+Normal play before the first change, by draws a frame (windows with no reset or over-budget event, fps >= 15),
+next to S3 (priorities off; S3 mixed DLSS 5 on and off):
+
+| draws/frame | S3 fps (n) | S5 fps (n) |
+|---|---|---|
+| 3-7k | 29.7 (151) | 29.5 (41) |
+| 7-9k | 28.1 (87) | 26.5 (37) |
+| 9k+ | 25.8 (12) | 25.8 (20) |
+
+No clear cost in normal play; 7-9k is 1.6 fps lower on a much smaller sample, and the routes differ.
+
+Recovery after going over budget. Each time the upscaler went back to a smaller scale and the game made its targets
+again (`targets-replaced`), fps came back:
+
+| over budget from | back to normal play | wait after targets replaced |
+|---|---|---|
+| 08:19:12 | 08:19:45 | ~5 s |
+| 08:21:07 | 08:21:28 | none |
+| 08:21:51 | 08:22:58 | ~10 s |
+| 08:25:16 | 08:25:54 | ~10 s |
+| 08:26:01 | 08:26:23 | ~6 s |
+| 08:27:00 | 08:28:55 | ~10 s (after several targets-replaced in a row) |
+| 08:29:22 | 08:29:46 | ~6 s |
+| 08:30:22 (DLAA + Ray Reconstruction) | **not by the end** | 08:32:49-08:33:00 targets replaced, memory 6160/6832 MB (90 %), still 6.4-7.3 fps for 85 s until 08:34:28, then another change and the game was closed at 08:34:35 |
+
+So 7 of 8 came back within about 10 s of the targets being made again, and 1 stayed stuck like S4. In S4 (priorities
+off) the one case stayed stuck 100 s; in S1 (off) it came back after the targets were made again. **The priorities
+look like they help, but this is too few cases on one PC to call it a fix**, and they did not stop the stuck case.
+
+What the card does while stuck (new with `LARP_CARD_TIMES`, the zone report every ~5 s):
+
+| | normal (08:18:1x) | stuck (08:22:0x) | stuck (08:33:0x) |
+|---|---|---|---|
+| card time a frame | 24 ms | 382 ms | 186 ms |
+| "list start, before a draw or dispatch" | small | 68.7 ms | 34.3 ms |
+| depth textures and their twins | small | 24.5 ms | 12.3 ms |
+| single compute shaders | < 1 ms each | 10-35 ms each | 4-13 ms each |
+| nvidia-smi | 82-91 %, 133 W, memory 22 % | 98-99 %, 65 W, memory 6-8 % | 99 %, 63 W, memory 6 % |
+
+Everything is 10-30 times slower at once, at low power and a nearly idle memory controller: consistent with the
+resources it reads every frame sitting in system memory (read over PCIe), not with any one heavy pass. Still a
+hypothesis: there is no direct view of where each resource sits.
+
+What pushes it over budget: changing the scale makes the game build a new set of targets while the old ones are
+still alive, plus a new DLSS feature (`dlss-rebuild` events), so the peak is old + new: up to 8686 MB of 6832 at
+08:32:38 when two changes came close together. DLAA (scale 1.0), and DLAA with Ray Reconstruction most of all, does
+not fit an 8 GB card here even on its own.
+
+Next:
+1. Make the stuck case come back: when memory is back under budget after a reset, ask Windows to bring the title's
+   heaps and targets back to the card (`MakeResident`/`EnqueueMakeResident` on what `residency.rs` already tracks),
+   then measure the same steps with and without.
+2. Decide with m3ll0w whether priorities on by default for 8 GB cards are wanted (S5 suggests yes, no cost seen).
+3. Lower the peak: an upscaler change could let the old targets go before the new ones are made, or the launcher
+   and F10 could warn that DLAA does not fit 8 GB cards. Ask m3ll0w first (F1: why the reset exists).
