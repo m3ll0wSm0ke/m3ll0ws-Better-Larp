@@ -292,13 +292,10 @@ impl AppState {
             "Open Mods Folder",
             false,
         );
-        let hint = fit(
-            p,
-            "Drop ZIP, scripts, plugins, or DLLs anywhere",
-            390.,
-            16.5,
-        );
-        label(p, &hint, x + LIST_X + 374., top + 25., 16.5, SUB);
+        // m3ll0w's Better Larp: updates for every mod with a GitHub link.
+        self.paint_check_all(p, x, top);
+        let hint = fit(p, "Drop mods anywhere", 196., 16.5);
+        label(p, &hint, x + LIST_X + 560., top + 25., 16.5, SUB);
     }
 
     fn paint_mods_filters(&mut self, p: &mut Painter, x: f32, y: f32) {
@@ -528,9 +525,9 @@ impl AppState {
         let active_n = self.mod_inv.active_count();
         let conf_n = self.mod_inv.conflicts.len();
         let caption = if clean_on {
-            "Bypassing VISE, mods\\, and bin\\ proxies on launch."
+            "Starts without VISE, mods or proxies."
         } else {
-            "Turn on to launch completely clean for troubleshooting."
+            "Turn on to start with no mods at all."
         };
         let cap_fit = fit(p, caption, SIDE_W - 36., 16.5);
         label(p, &cap_fit, top_card.x + 18., top_card.y + 106., 16.5, SUB);
@@ -614,7 +611,15 @@ impl AppState {
                 let loc = format!("Folder: {}  ({})", sel.display_dir, sel.loader);
                 let loc_fit = fit(p, &loc, SIDE_W - 36., 16.5);
                 label(p, &loc_fit, ir.x + 18., ir.y + 84., 16.5, SUB);
-                if rem_h >= 168. {
+                // m3ll0w's Better Larp: an ASI or DLL gets its updates block at the bottom; the text above stays short.
+                let updatable = rem_h >= 236.
+                    && !sel.is_dir
+                    && sel.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi") || e.eq_ignore_ascii_case("dll"));
+                if updatable {
+                    let d = fit(p, &sel.description, SIDE_W - 36., 16.5);
+                    label(p, &d, ir.x + 18., ir.y + 110., 16.5, WHITE);
+                    self.paint_mod_updates(p, ir);
+                } else if rem_h >= 168. {
                     p.wrap(
                         &sel.description,
                         ir.x + 18.,
@@ -625,6 +630,7 @@ impl AppState {
                     );
                 }
                 if rem_h >= 240.
+                    && !updatable
                     && let Some(sha) = &sel.sha256_prefix
                 {
                     label(

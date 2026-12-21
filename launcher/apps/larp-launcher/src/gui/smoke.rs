@@ -226,6 +226,11 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, MOD_ITEM_BASE + 1)?;
     ensure!(root.join("bin/scripts/disabled/sprint.luau").is_file());
     draw(&mut a, "")?;
+    // m3ll0w's Better Larp: a mod with a known GitHub home shows its updates block.
+    fs::write(root.join("bin/mods/ViceHook.dll"), b"MZ")?;
+    a.refresh_mods();
+    a.mod_selected = a.mod_inv.mods.iter().position(|m| m.name.contains("ViceHook")).context("ViceHook.dll is not listed")?;
+    draw(&mut a, "07b_mod_updates")?;
     click(&mut a, NAV + 8)?;
     ensure!(a.page == Page::Tools);
     a.until = 0.;
@@ -471,7 +476,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
         "Missing achievements.png"
     );
     // Screens, smoke.txt and cut.txt.
-    ensure!(fs::read_dir(&out)?.count() == 16);
+    ensure!(fs::read_dir(&out)?.count() == 17);
     Ok(())
 }
 #[test]

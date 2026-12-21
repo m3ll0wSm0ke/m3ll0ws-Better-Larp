@@ -590,18 +590,36 @@ fn bin_plugin_host_files(bin_dir: &Path, host_dll: &str) -> Option<Vec<PathBuf>>
 }
 
 fn load_mod(path: &Path) -> bool {
+    load_mod_or_wait(path, false).is_ok()
+}
+
+/// Windows' "a DLL it needs was not found": the error of an ASI that imports a DLL loaded later in the same pass.
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+/// m3ll0w's Better Larp: with `may_wait`, an ASI that fails only because a DLL it imports is not loaded yet (ViceHook.dll,
+/// which sorts after MangoMenu.asi) says nothing; it is tried again after the others.
+fn load_mod_or_wait(path: &Path, may_wait: bool) -> Result<(), u32> {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     match load_library(path) {
         Ok(()) => {
             tracing::info!(mod_name = %name, path = %path.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", path.display());
-            true
+            Ok(())
         }
+        Err(ERROR_MOD_NOT_FOUND) if may_wait => Err(ERROR_MOD_NOT_FOUND),
         Err(code) => {
             tracing::warn!(mod_name = %name, path = %path.display(), error = code, "mod failed to load");
             eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
-            false
+            Err(code)
         }
+    }
+}
+
+/// Loads the mods in order; one missing a DLL that a later one brings is tried once more after all the others.
+fn load_in_order<'a>(paths: impl IntoIterator<Item = &'a PathBuf>, mut load: impl FnMut(&Path, bool) -> Result<(), u32>) {
+    let waiting: Vec<&PathBuf> = paths.into_iter().filter(|p| load(p, true).is_err()).collect();
+    for path in waiting {
+        let _ = load(path, false);
     }
 }
 
@@ -739,9 +757,7 @@ pub(crate) fn load_early(host: crate::host_name::Guard) -> DeferredMods {
     for path in &plan.skipped {
         tracing::info!(path = %path.display(), "skipping the plugin-host XInput forwarder; the native plugin loader starts it");
     }
-    for path in &plan.early {
-        load_mod(path);
-    }
+    load_in_order(&plan.early, load_mod_or_wait);
     drop(host);
     plan.late
 }
@@ -841,6 +857,25 @@ mod mod_phase_tests {
 
     fn folder(dir: &str, files: &[&str]) -> Vec<PathBuf> {
         files.iter().map(|name| Path::new(dir).join(name)).collect()
+    }
+
+    #[test]
+    fn a_mod_missing_a_dll_that_a_later_mod_brings_is_tried_again_after_it() {
+        let paths: Vec<PathBuf> = ["MangoMenu.asi", "Other.asi", "ViceHook.dll"].iter().map(PathBuf::from).collect();
+        let mut loaded: Vec<String> = Vec::new();
+        let mut tries: Vec<(String, bool)> = Vec::new();
+        load_in_order(&paths, |p, may_wait| {
+            let n = p.to_string_lossy().into_owned();
+            tries.push((n.clone(), may_wait));
+            if n == "MangoMenu.asi" && !loaded.iter().any(|l| l == "ViceHook.dll") {
+                return Err(ERROR_MOD_NOT_FOUND);
+            }
+            loaded.push(n);
+            Ok(())
+        });
+        assert_eq!(loaded, ["Other.asi", "ViceHook.dll", "MangoMenu.asi"]);
+        assert_eq!(tries.last(), Some(&("MangoMenu.asi".to_string(), false)), "the second try warns if it fails");
+        assert_eq!(tries.len(), 4, "each mod once, the waiting one twice");
     }
 
     #[test]

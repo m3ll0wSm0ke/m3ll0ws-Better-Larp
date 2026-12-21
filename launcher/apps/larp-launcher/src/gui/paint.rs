@@ -1492,7 +1492,9 @@ impl AppState {
         p.wrap(&guard.detail, r.x + 14., r.y + 43., r.w - 28., ty(14.), SUB);
         if self.writable() {
             for (j, fix) in guard.fixes.iter().enumerate() {
-                let rect = Rect::new(r.x + 14. + j as f32 * 310., r.bottom() - 30., 300., 26.);
+                // One fix gets the card's width, so its whole label shows.
+                let w = if guard.fixes.len() == 1 { r.w - 28. } else { 300. };
+                let rect = Rect::new(r.x + 14. + j as f32 * 310., r.bottom() - 30., w, 26.);
                 let title = fit(p, &fix.label, rect.w - 18., 14.);
                 self.button(p, GUARD + i as u32 * 4 + j as u32, rect, &title, false);
             }

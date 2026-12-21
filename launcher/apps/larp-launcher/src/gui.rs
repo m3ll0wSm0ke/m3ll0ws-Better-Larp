@@ -40,6 +40,7 @@ mod desktop;
 mod launching;
 mod legacy_cache;
 mod multiplayer;
+mod mod_updates;
 mod mods_view;
 mod paint;
 mod rows;
@@ -317,6 +318,9 @@ enum Job {
     ViseInstalled(mods::ViseInstallResult),
     ViseChecked(mods::ViseReleaseInfo),
     ViseRolledBack(String),
+    ModUpdatesChecked(Vec<(String, Result<mods::updates::Latest, String>)>),
+    ModUpdated(mods::updates::Book, String, mods::updates::Done),
+    ModRolledBack(mods::updates::Book, String, Option<String>),
     ModsImported(mods::ImportSummary),
     MfgDownloaded(mfg_unlocker::DownloadedUnlocker),
     AchievementsImported(achievements::ImportResult),
@@ -454,6 +458,7 @@ pub struct AppState {
     mod_selected: usize,
     mod_delete_arm: Option<(String, Instant)>,
     vise_latest: Option<mods::ViseReleaseInfo>,
+    mod_upd: mod_updates::ModUpdates,
     achievements: achievements::AchievementsSnapshot,
     ach_filter: AchievementFilter,
     ach_selected: usize,
@@ -694,6 +699,7 @@ impl AppState {
             mod_selected: 0,
             mod_delete_arm: None,
             vise_latest: None,
+            mod_upd: Default::default(),
             achievements: achievements::AchievementsSnapshot::default(),
             ach_filter: AchievementFilter::All,
             ach_selected: 0,
@@ -2239,6 +2245,9 @@ impl AppState {
                 self.vise_latest = Some(info);
                 self.toast(msg, None);
             }
+            Job::ModUpdatesChecked(results) => self.mod_updates_checked(results),
+            Job::ModUpdated(book, k, done) => self.mod_updated(book, k, done),
+            Job::ModRolledBack(book, k, was) => self.mod_rolled_back(book, k, was),
             Job::ViseRolledBack(ver) => {
                 self.refresh_mods();
                 self.recheck();
@@ -2685,6 +2694,7 @@ impl AppState {
     }
     pub(crate) fn refresh_mods(&mut self) {
         self.mod_inv = mods::inventory::scan(&self.root, &self.cfg, self.local_app_data.as_deref());
+        self.mod_upd.book = mods::updates::load(&self.root);
         if self.mod_selected >= self.mod_inv.mods.len() {
             self.mod_selected = self.mod_inv.mods.len().saturating_sub(1);
         }
@@ -3323,6 +3333,7 @@ impl AppState {
                 Shader | Saves | Snapshots | Versions | Overlay => Tools,
                 _ => Home,
             }),
+            mod_updates::LINK..=mod_updates::CHECK_ALL => return self.mod_update_action(id),
             multiplayer::FIELD..=multiplayer::DECLINE | multiplayer::MOD..=multiplayer::MOD_LAST => {
                 return self.session_action(id);
             }
@@ -4047,6 +4058,9 @@ impl AppState {
                 if open.is_some() && pressed.map(|h| h.node) != open {
                     self.commit_session_field();
                 }
+                if self.mod_upd.typing.is_some() && pressed.map(|h| h.node) != Some(mod_updates::LINK) {
+                    self.commit_mod_link();
+                }
                 if typing_id.is_some() && pressed.is_none_or(|h| Some(h.node) != typing_id) {
                     self.commit_edits(false)?;
                 }
@@ -4098,6 +4112,9 @@ impl AppState {
                 return Ok(Action::None);
             }
             Input::Char(c) => {
+                if self.mod_link_char(c) {
+                    return Ok(Action::None);
+                }
                 if self.multi.typing.is_some() {
                     self.multi.push(c);
                     return Ok(Action::None);
@@ -4176,7 +4193,7 @@ impl AppState {
             },
             Input::Key(k) => k,
         };
-        if self.session_key(key) {
+        if self.mod_link_key(key) || self.session_key(key) {
             return Ok(Action::None);
         }
         if let Some((_, s)) = &mut self.typing {
