@@ -566,18 +566,45 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT, store: bool, sample: bool)
                 && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0))
 }
 
-fn fits_budget(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2]) -> bool {
-    // Lower bound for the two proxy-sized textures and full-size resolve.
-    // NGX can still refuse creation if its own allocations do not fit.
-    let Some(crate::cardmem::Figures { budget, used, .. }) = memory else {
+/// What the NGX feature itself takes on the card, before one was measured in
+/// this run: 151 MB were measured on an RTX 4060 Ti at 1920x1080 (model
+/// 960x540), so a little more is assumed.
+const FEATURE_GUESS: u64 = 192 << 20;
+
+/// The card memory the last feature made in this run took (the system's
+/// count right after less right before), 0 until one was made.
+static FEATURE_COST: AtomicU64 = AtomicU64::new(0);
+
+fn feature_cost() -> u64 {
+    match FEATURE_COST.load(Relaxed) {
+        0 => FEATURE_GUESS,
+        n => n,
+    }
+}
+
+/// Whether the feature and its textures fit under the layer's target (the
+/// budget less its margin, `cardmem::Figures::target`). The textures alone
+/// were counted before (about 12 MB at 1080p) against the whole budget: on an
+/// 8 GB card the feature was made with 170 MB free, took 151 MB, left 30 MB,
+/// and the card paged to the PC's memory at 5 fps until the run ended.
+fn fits_budget(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2], feature: u64) -> bool {
+    let Some(f) = memory else {
         return false;
     };
     let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
-    budget > used
-        && budget - used
-            >= pixels(size)
-                .saturating_mul(4)
-                .saturating_add(pixels(work).saturating_mul(8))
+    let need = pixels(size)
+        .saturating_mul(4)
+        .saturating_add(pixels(work).saturating_mul(8))
+        .saturating_add(feature);
+    f.used.saturating_add(need) <= f.target()
+}
+
+/// Whether the use is so near the budget that a running feature is let go:
+/// within a thirty-second of it (half the target's margin, so a feature
+/// admitted under the target is not let go at once, and one let go is not
+/// made again until the use is back under the target with room for it).
+fn near_budget(f: &crate::cardmem::Figures) -> bool {
+    f.used.saturating_add(f.budget / 32) > f.budget
 }
 
 fn fresh_dispatch(serial: u64, last: u64) -> bool {
@@ -964,7 +991,7 @@ impl Recovery {
 }
 
 fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
-    level >= 3 || memory.is_some_and(|f| f.over_budget())
+    level >= 3 || memory.is_some_and(|f| f.over_budget() || near_budget(&f))
 }
 
 struct Presenter {
@@ -993,7 +1020,7 @@ impl Presenter {
         let Some(recovery) = &mut self.recovery else {
             return false;
         };
-        let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
+        let good = !bad && self.state.is_none() && fits_budget(memory, size, work, feature_cost());
         if recovery.observe(frame, good) {
             self.recovery = None;
             return false;
@@ -1522,7 +1549,7 @@ fn evaluate(
         // are made again.
         s.retire_made();
         s.reap();
-        if !fits_budget(crate::cardmem::fresh_figures(), size, work) {
+        if !fits_budget(crate::cardmem::fresh_figures(), size, work, feature_cost()) {
             return pause(MEMORY);
         }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1568,9 +1595,19 @@ fn evaluate(
             Err(why) => return give_up(why.into()),
         };
         host.log_video_memory("right before the DLSS neural rendering feature is made");
+        let before = crate::cardmem::fresh_figures().map(|f| f.used);
         let mut result = 0;
         let ran = s.run(host, |list| result = inner.create(list));
         host.log_video_memory("right after the DLSS neural rendering feature is made");
+        if let (Some(before), Some(after)) = (before, crate::cardmem::fresh_figures().map(|f| f.used)) {
+            // What the next admission counts it as (fits_budget). Other work in the frame moves the count too, so
+            // only a plausible size is kept.
+            let took = after.saturating_sub(before);
+            if (16 << 20..=2048 << 20).contains(&took) {
+                FEATURE_COST.store(took, Relaxed);
+                tracing::info!(mb = took >> 20, "DLSS neural rendering: the feature took this much card memory");
+            }
+        }
         // (Dropped behind the list that may name it: the map and, if one
         // was made, the feature.)
         let feature = Feature {
@@ -1804,6 +1841,46 @@ fn frame_region(frame: &Frame, vectors: bool) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    fn card(budget_mb: u64, used_mb: u64) -> Option<crate::cardmem::Figures> {
+        Some(crate::cardmem::Figures { budget: budget_mb * MB, system: budget_mb * MB, used: used_mb * MB, non_local: [0; 2] })
+    }
+
+    #[test]
+    fn the_feature_is_not_made_on_a_card_that_it_would_fill() {
+        let (size, work) = ([1920, 1080], [960, 540]);
+        // The run that fell to 5 fps: 6770 of 6942 MB in use when it was made, 151 MB for the feature.
+        assert!(!fits_budget(card(6942, 6770), size, work, 151 * MB));
+        assert!(!fits_budget(card(6942, 6770), size, work, FEATURE_GUESS), "not before one was measured either");
+        // With room under the target (6942 less 434 MB of margin), it is made.
+        assert!(fits_budget(card(6942, 6000), size, work, 151 * MB));
+        assert!(!fits_budget(None, size, work, 151 * MB), "no figures: not made");
+        // A 12 GB card in the same scene has room.
+        assert!(fits_budget(card(11800, 6770), size, work, 151 * MB));
+    }
+
+    #[test]
+    fn a_running_feature_is_let_go_before_the_card_is_full_and_not_made_again_at_once() {
+        // 6921 of 6951 MB with the feature running: it was not "over budget", so it ran on at 5 fps.
+        assert!(pressured(0, card(6951, 6921)));
+        assert!(pressured(0, card(6951, 7000)), "over the budget");
+        // Admitted under the target, it is not let go at once: the stop line is half the target's margin.
+        let (size, work) = ([1920, 1080], [960, 540]);
+        let admitted = card(6942, 6942 - 434 - 151 - 13);
+        assert!(fits_budget(admitted, size, work, 151 * MB));
+        let running = card(6942, 6942 - 434 - 13);
+        assert!(!pressured(0, running), "running right after it was admitted");
+        // Let go at 6921, the 151 MB it freed do not make room to make it again.
+        assert!(!fits_budget(card(6951, 6921 - 151), size, work, 151 * MB));
+    }
+
+    #[test]
+    fn the_feature_cost_is_the_measured_one_once_there_is_one() {
+        assert_eq!(FEATURE_COST.load(Relaxed), 0);
+        assert_eq!(feature_cost(), FEATURE_GUESS);
+    }
 
     #[test]
     fn the_working_size_goes_by_the_card_unless_it_is_set() {
