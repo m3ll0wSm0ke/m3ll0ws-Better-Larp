@@ -72,6 +72,9 @@ impl LockReason {
     }
 }
 
+/// A multiplayer join code as the menu holds it: fixed size, so a frame allocates nothing (`tests/no_alloc.rs`).
+pub type JoinCode = crate::line::Line<128>;
+
 pub trait OverlayHost {
     fn apply_live_setting(
         &mut self,
@@ -107,6 +110,12 @@ pub trait OverlayHost {
     /// Whether `id` is fixed for this run outside the sheet, so the sheet shows it locked.
     fn fixed(&self, _id: SettingId) -> bool {
         false
+    }
+
+    /// What a friend pastes to join this game: the launcher's multiplayer join code while this PC hosts with one or
+    /// plays through one, else empty. Shown at the top of the Quick page.
+    fn join_code(&self) -> JoinCode {
+        JoinCode::new()
     }
 
     fn lock_reason(&self, id: SettingId) -> Option<LockReason> {

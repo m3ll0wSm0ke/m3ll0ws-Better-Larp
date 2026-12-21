@@ -311,6 +311,7 @@ pub struct OverlayShell {
     telemetry: Telemetry,
     status: PerfStatus,
     display: DisplayInfo,
+    join_code: crate::host::JoinCode,
     pause: GamePauseState,
     now: f64,
     sheet_open: bool,
@@ -374,6 +375,7 @@ impl OverlayShell {
             telemetry: Telemetry::new(),
             status: PerfStatus::default(),
             display,
+            join_code: crate::host::JoinCode::new(),
             pause: GamePauseState::Playing,
             now: t,
             sheet_open: false,
@@ -629,6 +631,11 @@ impl OverlayShell {
 
     pub fn display_info(&self) -> DisplayInfo {
         self.display
+    }
+
+    /// The join code shown at the top of the Quick page; empty: none.
+    pub fn set_join_code(&mut self, code: crate::host::JoinCode) {
+        self.join_code = code;
     }
 
     pub fn set_display_info(&mut self, display: DisplayInfo) {
@@ -1546,6 +1553,7 @@ impl OverlayShell {
             lock_reasons: self.lock_reasons,
             clamped: self.clamped,
             display: self.display,
+            join_code: self.join_code,
             sheet: if self.prewarm_only { 0.0 } else { self.sheet.value(t) },
             sheet_open: self.sheet_open && !self.prewarm_only,
             native_pause: self.pause == GamePauseState::NativePauseMenu,
@@ -2295,6 +2303,50 @@ mod tests {
             .map(|w| w.1)
             .collect();
         assert_eq!(writes, [1, 2, 0]);
+    }
+
+    #[test]
+    fn the_join_code_is_shown_as_the_launcher_fields_take_it() {
+        use crate::paint::split_join_code;
+        let code = format!("MP-{}", "a".repeat(52));
+        assert_eq!(split_join_code(&format!("{code}-SECRET-WORD")), (code.as_str(), "SECRET-WORD"));
+        assert_eq!(split_join_code(&code), (code.as_str(), ""));
+        assert_eq!(split_join_code("MP-short-x"), ("MP-short-x", ""));
+    }
+
+    #[test]
+    fn the_join_code_sits_at_the_top_of_the_first_page_and_its_rows_still_click() {
+        let id = SettingId::Sharpening;
+        let mut plain = Rig::new(Rig::quiet_boot());
+        plain.open_settled();
+        let without = plain.row_hit(id, Part::Label);
+
+        let mut r = Rig::new(Rig::quiet_boot());
+        let code = crate::host::JoinCode::format(format_args!("MP-{}-SECRETWORD", "a".repeat(52)));
+        r.shell.set_join_code(code);
+        let shown = r.open_settled();
+        assert_eq!(r.shell.tab(), Tab::Quick);
+        assert_eq!(r.shell.view().join_code.as_str(), code.as_str());
+        let with = r.row_hit(id, Part::Label);
+        assert!((with.y - without.y - crate::paint::JOIN_H).abs() < 0.5, "{with:?} {without:?}");
+        // A click lands on the row where it is now drawn.
+        let before = r.shell.settings().get(id);
+        let at = r.hit_center(node::ROW_BASE + id.index() as u32, Some(Part::StepRight));
+        r.shell.presented(shown, larp_ui::primitives::SLOT_MIDDLE | larp_ui::primitives::SLOT_CORNER);
+        r.click(at, shown);
+        assert_eq!(r.shell.settings().get(id), before + 1);
+
+        // Another tab: no strip, rows where they always are.
+        r.key(Key::Tab);
+        r.advance(1.0);
+        r.build();
+        let other = SettingId::Upscaler;
+        let mut plain = Rig::new(Rig::quiet_boot());
+        plain.open_settled();
+        plain.key(Key::Tab);
+        plain.advance(1.0);
+        plain.build();
+        assert_eq!(r.row_hit(other, Part::Label), plain.row_hit(other, Part::Label));
     }
 
     #[test]
