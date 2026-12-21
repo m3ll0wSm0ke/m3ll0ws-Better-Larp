@@ -606,7 +606,7 @@ fn octagon(p: &mut Painter, x: f32, cy: f32, size: f32) {
 }
 
 /// Height of the join code strip at the top of the Quick page, with the gap under it.
-pub(crate) const JOIN_H: f32 = 74.0;
+pub(crate) const JOIN_H: f32 = 100.0;
 
 /// Where the setting rows start: under the join code strip on the first page while there is a code.
 fn rows_top(v: &View) -> f32 {
@@ -615,17 +615,37 @@ fn rows_top(v: &View) -> f32 {
     if v.tab == first && !v.join_code.as_str().is_empty() { ROWS_TOP + JOIN_H } else { ROWS_TOP }
 }
 
-/// The multiplayer join code, whole: a cut code is no use to a friend. In the smaller type when it does not fit.
+/// The launcher's code is "MP-", 52 letters and digits, then "-" and the password: `(code, password)`.
+pub(crate) fn split_join_code(text: &str) -> (&str, &str) {
+    const CODE_LEN: usize = 55;
+    match text.as_bytes().get(CODE_LEN) {
+        Some(b'-') => (&text[..CODE_LEN], &text[CODE_LEN + 1..]),
+        _ => (text, ""),
+    }
+}
+
+/// The multiplayer join code, whole (a cut code is no use to a friend): the code on one line, the password on the
+/// next, as the launcher's Join code and Password fields take them. In the smaller type where a line does not fit.
 fn join_code(p: &mut Painter, v: &View, r: Rect) {
     p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
     p.border(r, faded(vd::ACCENT_MAGENTA, 0.55), 1.0, vd::RADIUS_M, None);
     let x = r.x + 14.0;
     p.text("MULTIPLAYER JOIN CODE", x, r.y + 22.0, ty::OVERLINE, vd::ACCENT_MAGENTA, false);
     p.text_right("Friends paste it in the launcher", r.right() - 14.0, r.y + 22.0, ty::CAPTION, vd::TEXT_TERTIARY, false);
-    let code = v.join_code.as_str();
+    let (code, password) = split_join_code(v.join_code.as_str());
     let room = r.w - 28.0;
-    let token = if p.measure(code, ty::LABEL, true) <= room { ty::LABEL } else { ty::CAPTION };
+    // A 1080p sheet is too narrow for the whole code even in caption type: then the overline size, not bold.
+    const SMALL: TypeToken = TypeToken { size: ty::OVERLINE.size, line: ty::OVERLINE.line, semibold: false };
+    let token = [ty::LABEL, ty::CAPTION]
+        .into_iter()
+        .find(|&t| p.measure(code, t, true) <= room)
+        .unwrap_or(SMALL);
     p.text(code, x, r.y + 50.0, token, vd::TEXT_PRIMARY, true);
+    if !password.is_empty() {
+        let w = p.measure("Password  ", ty::CAPTION, false);
+        p.text("Password", x, r.y + 76.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+        p.text(password, x + w, r.y + 76.0, token, vd::TEXT_PRIMARY, true);
+    }
 }
 
 fn focus_frame(p: &mut Painter, r: Rect) {
