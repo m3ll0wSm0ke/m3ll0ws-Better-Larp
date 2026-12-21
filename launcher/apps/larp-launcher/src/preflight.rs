@@ -416,10 +416,38 @@ pub fn run_health_checks(
         });
     }
 
+    // 7. Windows Core Isolation (VBS / Memory Integrity). A report only: the launcher never changes it.
+    if hw.hvci_enabled == Some(true) || hw.vbs_enabled == Some(true) {
+        let title = if hw.hvci_enabled == Some(true) {
+            "Memory Integrity (Core Isolation) is on"
+        } else {
+            "Virtualization-Based Security (VBS) is on"
+        };
+        checks.push(HealthCheck {
+            id: "windows.vbs_hvci".into(),
+            title: title.into(),
+            severity: HealthSeverity::Warning,
+            detail: "This Windows security feature can cost some CPU frame rate in heavy DX12 games. It protects your PC, so leaving it on is fine; only change it in Windows Security if you understand the trade-off. The launcher never changes it.".into(),
+            action: Some("Open Windows Core Isolation Settings".into()),
+        });
+    }
+
+    // 8. Windows Power Saver plan
+    if hw.power_saver_active == Some(true) {
+        checks.push(HealthCheck {
+            id: "windows.power_plan".into(),
+            title: "Windows power plan is Power Saver".into(),
+            severity: HealthSeverity::Warning,
+            detail: "Power Saver holds the CPU's boost clocks back and adds stutter. Balanced or High performance plays better.".into(),
+            action: Some("Open Windows Power Settings".into()),
+        });
+    }
+
     // Build logs/system.log
+    let on_off = |value: Option<bool>| value.map_or("unknown", |b| if b { "on" } else { "off" });
     let mut log = String::new();
     log.push_str(&format!(
-        "gpu={}\nvendor={}\narch={}\nvram_mib={}\ndriver={}\nram_mib={}\npagefile_mib={}\nhags={}\ndev_mode={}\nrecommended_profile={}\n",
+        "gpu={}\nvendor={}\narch={}\nvram_mib={}\ndriver={}\nram_mib={}\npagefile_mib={}\nhags={}\ndev_mode={}\nrecommended_profile={}\nvbs={}\nhvci={}\npower_saver={}\n",
         hw.gpu.as_deref().unwrap_or("unknown"),
         vendor,
         hw.arch_name(),
@@ -434,6 +462,9 @@ pub fn run_health_checks(
             .map(|b| if b { "on" } else { "off" })
             .unwrap_or("unknown"),
         recommended_profile_for_vram(hw.dedicated_mib),
+        on_off(hw.vbs_enabled),
+        on_off(hw.hvci_enabled),
+        on_off(hw.power_saver_active),
     ));
     if let Some(ram) = ram_info {
         log.push_str(&format!(

@@ -556,6 +556,12 @@ pub struct Hardware {
     #[serde(default)]
     pub developer_mode: Option<bool>,
     #[serde(default)]
+    pub hvci_enabled: Option<bool>,
+    #[serde(default)]
+    pub vbs_enabled: Option<bool>,
+    #[serde(default)]
+    pub power_saver_active: Option<bool>,
+    #[serde(default)]
     pub dualsense_connected: bool,
 }
 
@@ -825,6 +831,148 @@ fn query_developer_mode() -> Option<bool> {
     ok.then_some(val == 1)
 }
 
+// From LARP More Better v0.8.0 (GPL-3.0-or-later): read-only Windows checks. Nothing here changes a setting.
+#[cfg(any(windows, test))]
+fn hvci_from_code_integrity_options(options: u32) -> bool {
+    const CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED: u32 = 0x0000_0400;
+    options & CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED != 0
+}
+
+#[cfg(windows)]
+fn read_hklm_dword(subkey: windows::core::PCWSTR, name: windows::core::PCWSTR) -> Option<u32> {
+    use windows::Win32::System::Registry::*;
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, subkey, name, RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size))
+    };
+    status.is_ok().then_some(value)
+}
+
+#[cfg(windows)]
+fn query_hvci_enabled() -> Option<bool> {
+    use windows::{
+        Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemCodeIntegrityInformation},
+        core::w,
+    };
+    #[repr(C)]
+    struct SystemCodeIntegrityInfo {
+        length: u32,
+        code_integrity_options: u32,
+    }
+    let mut info = SystemCodeIntegrityInfo { length: std::mem::size_of::<SystemCodeIntegrityInfo>() as u32, code_integrity_options: 0 };
+    let status = unsafe {
+        NtQuerySystemInformation(SystemCodeIntegrityInformation, (&mut info as *mut SystemCodeIntegrityInfo).cast(), info.length, std::ptr::null_mut())
+    };
+    if status.0 >= 0 {
+        return Some(hvci_from_code_integrity_options(info.code_integrity_options));
+    }
+    read_hklm_dword(w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"), w!("Enabled")).map(|v| v == 1)
+}
+
+/// VBS runs only on top of a hypervisor. The registry says what is configured, so a PC with VBS
+/// configured but not running (virtualization off in the BIOS, for one) would read as "on" from the
+/// registry alone: upstream 0.8.0 did that. CPUID leaf 1, ECX bit 31 says whether a hypervisor runs.
+#[cfg(any(windows, test))]
+fn vbs_running(hypervisor: bool, hvci_running: Option<bool>, configured: Option<bool>) -> Option<bool> {
+    if hvci_running == Some(true) {
+        return Some(true);
+    }
+    if !hypervisor {
+        return Some(false);
+    }
+    configured
+}
+
+#[cfg(windows)]
+fn hypervisor_present() -> bool {
+    // SAFETY: CPUID leaf 1 exists on every x86-64 CPU.
+    let r = unsafe { std::arch::x86_64::__cpuid(1) };
+    (r.ecx >> 31) & 1 == 1
+}
+
+#[cfg(windows)]
+fn query_vbs_enabled(hvci_enabled: Option<bool>) -> Option<bool> {
+    use windows::core::w;
+    let configured =
+        read_hklm_dword(w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard"), w!("EnableVirtualizationBasedSecurity")).map(|v| v == 1);
+    vbs_running(hypervisor_present(), hvci_enabled, configured)
+}
+
+#[cfg(any(windows, test))]
+fn is_power_saver_guid(guid: u128) -> bool {
+    const GUID_MAX_POWER_SAVINGS: u128 = 0xa1841308_3541_4fab_bc81_f71556f20b4a;
+    guid == GUID_MAX_POWER_SAVINGS
+}
+
+#[cfg(windows)]
+fn query_power_saver_active() -> Option<bool> {
+    use windows::{
+        Win32::{Foundation::{HLOCAL, LocalFree}, System::Power::PowerGetActiveScheme},
+        core::GUID,
+    };
+    struct ActiveScheme(*mut GUID);
+    impl Drop for ActiveScheme {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.cast())));
+                }
+            }
+        }
+    }
+    let mut scheme = ActiveScheme(std::ptr::null_mut());
+    let status = unsafe { PowerGetActiveScheme(None, &mut scheme.0) };
+    if !status.is_ok() {
+        return None;
+    }
+    unsafe { scheme.0.as_ref() }.map(|guid| is_power_saver_guid(guid.to_u128()))
+}
+
+#[cfg(test)]
+mod windows_check_tests {
+    #[test]
+    fn memory_integrity_reads_only_its_own_bit() {
+        assert!(super::hvci_from_code_integrity_options(0x0000_0400));
+        assert!(super::hvci_from_code_integrity_options(0x0000_0401));
+        assert!(!super::hvci_from_code_integrity_options(0x0000_0001));
+        assert!(!super::hvci_from_code_integrity_options(0));
+    }
+
+    #[test]
+    fn vbs_that_is_configured_but_not_running_is_not_reported_as_on() {
+        // This PC on 2026-12-20: registry says on, no hypervisor runs, Windows reports "not running".
+        assert_eq!(super::vbs_running(false, Some(false), Some(true)), Some(false));
+        assert_eq!(super::vbs_running(true, Some(false), Some(true)), Some(true));
+        assert_eq!(super::vbs_running(true, Some(true), None), Some(true));
+        assert_eq!(super::vbs_running(true, None, None), None);
+        assert_eq!(super::vbs_running(true, Some(false), Some(false)), Some(false));
+    }
+
+    /// Prints what this PC reports; run with `--ignored --nocapture` to check against Windows Security.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn print_this_pcs_windows_checks() {
+        let hvci = super::query_hvci_enabled();
+        println!(
+            "live: hypervisor={} hvci={:?} vbs={:?} power_saver={:?}",
+            super::hypervisor_present(),
+            hvci,
+            super::query_vbs_enabled(hvci),
+            super::query_power_saver_active()
+        );
+    }
+
+    #[test]
+    fn only_the_power_saver_plan_counts_as_power_saver() {
+        assert!(super::is_power_saver_guid(0xa1841308_3541_4fab_bc81_f71556f20b4a));
+        // Balanced and High performance.
+        assert!(!super::is_power_saver_guid(0x381b4222_f694_41f0_9685_ff5bb260df2e));
+        assert!(!super::is_power_saver_guid(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c));
+    }
+}
+
 #[cfg(windows)]
 pub fn hardware() -> Hardware {
     use windows::{
@@ -837,11 +985,15 @@ pub fn hardware() -> Hardware {
     fn name(w: &[u16]) -> String {
         String::from_utf16_lossy(&w[..w.iter().position(|x| *x == 0).unwrap_or(w.len())])
     }
+    let hvci_enabled = query_hvci_enabled();
     let mut hw = Hardware {
         ram_mib: memory_mib(),
         pagefile_mib: pagefile_mib(),
         hags_enabled: query_hags_enabled(),
         developer_mode: query_developer_mode(),
+        hvci_enabled,
+        vbs_enabled: query_vbs_enabled(hvci_enabled),
+        power_saver_active: query_power_saver_active(),
         dualsense_connected: query_dualsense_connected(),
         ..Default::default()
     };

@@ -116,6 +116,8 @@ const MFG_GET: u32 = 86;
 const PRERELEASES: u32 = 87;
 const NEWS_TAB: u32 = 50; // 88-90 are the Multiplayer fields
 const HEALTH_TAB: u32 = 51;
+const CORE_ISOLATION: u32 = 2053;
+const POWER_SETTINGS: u32 = 2054;
 const VERSION: u32 = 1000;
 const ROW: u32 = 100;
 const TITLE: u32 = 300;
@@ -202,6 +204,8 @@ pub enum Action {
     Draft(String),
     Copy(String),
     DeveloperMode,
+    CoreIsolation,
+    PowerSettings,
     Hide,
     Restore,
     Quit,
@@ -1767,6 +1771,8 @@ impl AppState {
             GAME if !self.writable() => bail!("Read only"),
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
+            CORE_ISOLATION => return Ok(Action::CoreIsolation),
+            POWER_SETTINGS => return Ok(Action::PowerSettings),
             NEWS_TAB => self.home_tab = 0,
             HEALTH_TAB => self.home_tab = 1,
             CLEAN | CONFIRM_CLEAN => self.clean_old(id == CONFIRM_CLEAN)?,
