@@ -4,7 +4,7 @@ use larp_settings::lmb_config::LmbConfig;
 fn find_in_dirs(root: &Path, dirs: &[&str], leaf: &str) -> Result<Option<PathBuf>> {
     for dir in dirs {
         let p = inside(root, &Path::new(dir).join(leaf))?;
-        if p.try_exists()? {
+        if p.is_file() {
             return Ok(Some(p));
         }
     }
@@ -18,63 +18,108 @@ fn fg_active(fg: &str) -> bool {
     )
 }
 
-/// Gate NVIDIA Authenticode verification strictly to when NVIDIA DLSS / DLSS-RR / Streamline FG
-/// is actually enabled. Searches BOTH `bin/dlss` and `bin/streamline` for `nvngx_dlss.dll` /
-/// `nvngx_dlssg.dll` (supporting 66.5 MB deduplication), and searches `bin/dlssnr/<build>`,
-/// `bin/dlssnr`, and `bin/dlss` for `nvngx_dlssnr.dll`.
-pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Result<()> {
-    let is_nvidia = hw.vendor_name() == "nvidia" || hw.vendor.is_none();
-    if !is_nvidia {
-        return Ok(());
-    }
-    let up = cfg.graphics.upscaler.to_ascii_lowercase();
-    let gen_name = cfg.graphics.frame_generator.to_ascii_lowercase();
-    let fg_on = fg_active(&cfg.graphics.frame_generation);
-    let warp_on = cfg.graphics.frame_warp.eq_ignore_ascii_case("on");
-    let streamline_enabled = fg_on
-        && !warp_on
-        && gen_name == "dlss"
-        && cfg.graphics.streamline != "off";
+const STREAMLINE_DLLS: &[&str] = &[
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.pcl.dll",
+    "sl.reflex.dll",
+];
 
-    if streamline_enabled {
-        for leaf in [
-            "sl.interposer.dll",
-            "sl.common.dll",
-            "sl.dlss_g.dll",
-            "sl.pcl.dll",
-            "sl.reflex.dll",
-        ] {
-            let path = inside(root, &Path::new("bin/streamline").join(leaf))?;
+const DLSSG_DLL: &str = "nvngx_dlssg.dll";
+const DLSSNR_DLL: &str = "nvngx_dlssnr.dll";
+const DLSSG_DIRS: &[&str] = &["bin/dlss", "bin/streamline", "bin"];
+
+fn override_path(root: &Path, cfg: &LmbConfig, key: &str) -> Option<PathBuf> {
+    cfg.overrides
+        .iter()
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(|value| root.join(value))
+}
+
+pub(crate) fn streamline_dir(root: &Path, cfg: &LmbConfig) -> Option<PathBuf> {
+    override_path(root, cfg, "LARP_STREAMLINE_DIR").or_else(|| {
+        [root.join("bin/streamline"), root.join("bin/dlss")]
+            .into_iter()
+            .chain(override_path(root, cfg, "LARP_DLSS_PATH"))
+            .find(|dir| dir.join("sl.interposer.dll").is_file())
+    })
+}
+
+pub(crate) fn find_dlssg(root: &Path, cfg: &LmbConfig) -> Result<Option<PathBuf>> {
+    if let Some(path) = override_path(root, cfg, "LARP_DLSS_PATH").map(|dir| dir.join(DLSSG_DLL))
+        && path.is_file()
+    {
+        return Ok(Some(path));
+    }
+    find_in_dirs(root, DLSSG_DIRS, DLSSG_DLL)
+}
+
+pub(crate) fn dlss_nr_override(root: &Path, cfg: &LmbConfig) -> Option<PathBuf> {
+    let path = override_path(root, cfg, "LARP_DLSS_NR_PATH")
+        .or_else(|| override_path(root, cfg, "LARP_DLSS_NR_DIR"))?;
+    let dll = if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(DLSSNR_DLL))
+    {
+        path.with_file_name(DLSSNR_DLL)
+    } else {
+        path.join(DLSSNR_DLL)
+    };
+    dll.is_file().then_some(dll)
+}
+
+pub(crate) fn find_dlss_nr(root: &Path, build: &str) -> Result<Option<PathBuf>> {
+    let dirs: &[&str] = match build {
+        "fp8" => &["bin/dlssnr/fp8"],
+        "fp16" => &["bin/dlssnr/fp16", "bin/dlssnr/standard"],
+        _ => return Ok(None),
+    };
+    find_in_dirs(root, dirs, DLSSNR_DLL)
+}
+
+/// Verify the binaries selected by the shared pipeline before the engine loads them.
+pub fn check_v07(root: &Path, cfg: &LmbConfig, hw: &discover::Hardware) -> Result<()> {
+    use larp_settings_core::pipeline::FgBackend;
+    let active = frontier::effective_pipeline(root, cfg, hw);
+    let dirs = ["bin/dlss", "bin/streamline"];
+    if active.fg_backend == FgBackend::DlssStreamline {
+        let dir = streamline_dir(root, cfg).context("Missing sl.interposer.dll")?;
+        for leaf in STREAMLINE_DLLS {
+            let path = dir.join(leaf);
+            let path = match path.strip_prefix(root) {
+                Ok(relative) => inside(root, relative)?,
+                Err(_) => path,
+            };
             verify(&path, false).with_context(|| format!("invalid {leaf}"))?;
         }
-        // nvngx_dlssg.dll may reside in bin/streamline OR deduplicated in bin/dlss
-        let dlssg = find_in_dirs(root, &["bin/streamline", "bin/dlss"], "nvngx_dlssg.dll")?
-            .context("Missing nvngx_dlssg.dll in bin/streamline or bin/dlss")?;
+    }
+    if matches!(
+        active.fg_backend,
+        FgBackend::DlssNgx | FgBackend::DlssStreamline
+    ) {
+        let dlssg = find_dlssg(root, cfg)?.context("Missing nvngx_dlssg.dll")?;
         verify(&dlssg, true).context("invalid nvngx_dlssg.dll")?;
     }
-
-    if up.starts_with("dlss") {
-        let dlss = find_in_dirs(root, &["bin/dlss", "bin/streamline"], "nvngx_dlss.dll")?
-            .context("Missing nvngx_dlss.dll in bin/dlss or bin/streamline")?;
+    if active.upscaler.effective == "dlss" {
+        let dlss =
+            find_in_dirs(root, &dirs, "nvngx_dlss.dll")?.context("Missing nvngx_dlss.dll")?;
         verify(&dlss, true).context("invalid nvngx_dlss.dll")?;
     }
-    if up == "dlss-rr" {
-        let dlssd = find_in_dirs(root, &["bin/dlss", "bin/streamline"], "nvngx_dlssd.dll")?
-            .context("Missing nvngx_dlssd.dll in bin/dlss or bin/streamline")?;
+    if active.ray_reconstruction.effective == "on" {
+        let dlssd =
+            find_in_dirs(root, &dirs, "nvngx_dlssd.dll")?.context("Missing nvngx_dlssd.dll")?;
         verify(&dlssd, true).context("invalid nvngx_dlssd.dll")?;
     }
-    if cfg.graphics.dlss_nr {
-        let build = match cfg.graphics.dlss_nr_build.as_str() {
-            "fp8" => "fp8",
-            "fp16" => "fp16",
-            _ if hw.arch_name() == "blackwell" => "fp8",
-            _ => "fp16",
+    if matches!(active.dlss5_nr.effective.as_str(), "fp8" | "fp16") {
+        let nr = match dlss_nr_override(root, cfg) {
+            Some(path) => path,
+            None => find_dlss_nr(root, &active.dlss5_nr.effective)?
+                .context("Missing nvngx_dlssnr.dll")?,
         };
-        let sub = format!("bin/dlssnr/{build}");
-        if let Some(nr) = find_in_dirs(root, &[&sub, "bin/dlssnr", "bin/dlss"], "nvngx_dlssnr.dll")?
-        {
-            verify(&nr, true).context("invalid nvngx_dlssnr.dll")?;
-        }
+        verify(&nr, true).context("invalid nvngx_dlssnr.dll")?;
     }
     Ok(())
 }
@@ -115,6 +160,10 @@ pub fn check(
             "sl.reflex.dll",
         ] {
             let path = inside(root, &Path::new("bin/streamline").join(leaf))?;
+            ensure!(
+                path.try_exists()?,
+                "Missing bin/streamline/{leaf}. Re-extract the full LMB release archive (or place NVIDIA Streamline SDK DLLs in bin/streamline/), or switch Frame gen backend to Native (NGX) / Frame generator to XeSS or FSR."
+            );
             verify(&path, false).with_context(|| format!("invalid {leaf}"))?;
         }
         let dlssg = find_in_dirs(root, &["bin/streamline", "bin/dlss"], "nvngx_dlssg.dll")?
@@ -265,6 +314,24 @@ mod tests {
             ..Default::default()
         };
         check_v07(d.path(), &cfg, &nv)?;
+
+        // Native (NGX) backend ("off" or "ngx") skips Streamline DLL check even with DLSS FG on.
+        cfg.graphics.frame_generation = "2x".into();
+        cfg.graphics.frame_generator = "dlss".into();
+        for mode in ["off", "ngx"] {
+            cfg.graphics.streamline = mode.into();
+            check_v07(d.path(), &cfg, &nv)?;
+        }
+        // A blocked Skodar request stays in the resolver receipt without loading a DLL.
+        cfg.graphics.frame_generator = "skodar".into();
+        cfg.graphics.streamline = "auto".into();
+        check_v07(d.path(), &cfg, &nv)?;
+        assert!(matches!(
+            frontier::effective_pipeline(d.path(), &cfg, &nv)
+                .frame_gen
+                .status,
+            larp_settings_core::pipeline::FeatureStatus::Blocked { .. }
+        ));
         Ok(())
     }
 

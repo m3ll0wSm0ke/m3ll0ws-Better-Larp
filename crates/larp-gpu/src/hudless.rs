@@ -69,9 +69,9 @@ pub(crate) fn update_wanted() {
         crate::dlssfg::generated_each(),
         crate::dlssfg::native_armed(),
         crate::slfg::live(),
-        crate::dlssfg::skodar_asked() && crate::skodar::ready(),
         crate::dlssfg::asked_count(),
         crate::framewarp::wanted(),
+        crate::mv_flicker::enabled(),
     );
     WANTED.store(needed, Ordering::Relaxed);
 }
@@ -538,7 +538,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         ours.Alignment = 0;
         let count = if crate::framewarp::wanted() {
             6
-        } else if crate::slfg::ready() || crate::dlssfg::skodar_asked() {
+        } else if crate::slfg::ready() {
             5
         } else {
             4
@@ -613,6 +613,20 @@ pub(crate) fn submitted(id: u64) {
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
+/// Non-destructively peeks the first submitted hudless copy for `shown` (used by
+/// `crate::mv_flicker` when Streamline or XeFG will consume the copy later on the same present).
+pub(crate) fn peek_presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
+    if !wanted() {
+        return None;
+    }
+    let shown_addr = shown.as_raw() as usize;
+    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+    }
+    let submitted = lock(&HUD_SUBMITTED);
+    submitted.iter().find(|c| c.target == shown_addr).map(|c| c.texture.clone())
+}
+
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     if !wanted() {
@@ -655,19 +669,24 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     first.map(|c| c.texture)
 }
 
+pub(crate) fn watchdog_peeks(streamline: bool) -> bool {
+    streamline
+}
+
 #[inline]
 fn hudless_needed(
     off: bool,
     generated_each: u32,
     native_armed: bool,
     slfg_live: bool,
-    skodar_active: bool,
     asked_count: u32,
     framewarp_wanted: bool,
+    mv_flicker_enabled: bool,
 ) -> bool {
     !off && (generated_each != 0
-        || ((native_armed || slfg_live || skodar_active) && asked_count != 0)
-        || framewarp_wanted)
+        || ((native_armed || slfg_live) && asked_count != 0)
+        || framewarp_wanted
+        || mv_flicker_enabled)
 }
 
 #[inline]
@@ -681,7 +700,14 @@ mod tests {
     use super::{
         HUD_PENDING, INTERFACE_COMPOSITE, PQ_OUTPUT, capture_before_interface, discarded, flush_before_layout,
         hudless_needed, lock, names_all, names_any, parse_ui_alpha_enabled, replay_pq_output, texel_bytes,
+        watchdog_peeks,
     };
+
+    #[test]
+    fn mv_flicker_takes_the_hudless_copy_unless_streamline_takes_it_later_in_the_present() {
+        assert!(watchdog_peeks(true));
+        assert!(!watchdog_peeks(false));
+    }
 
     #[test]
     fn the_interface_composite_needs_both_its_shaders_and_the_pq_output_either() {
@@ -850,20 +876,22 @@ mod tests {
     }
 
     #[test]
-    fn hudless_needed_enables_capture_for_skodar_first_frame_map_pause_and_respects_off() {
-        // Skodar ready + FG requested enables HUDLess before generated_each becomes non-zero.
-        assert!(hudless_needed(false, 0, false, false, true, 1, false));
-        // Skodar ready with asked_count == 0 keeps HUDLess off.
-        assert!(!hudless_needed(false, 0, false, false, true, 0, false));
+    fn hudless_needed_enables_capture_for_streamline_first_frame_map_pause_and_respects_off() {
+        // Streamline live + FG requested enables HUDLess before generated_each becomes non-zero.
+        assert!(hudless_needed(false, 0, false, true, 1, false, false));
+        // Streamline live with asked_count == 0 keeps HUDLess off.
+        assert!(!hudless_needed(false, 0, false, true, 0, false, false));
         // Native FG paused on Map Screen (generated_each == 0, native_armed == true, asked_count > 0) keeps HUDLess armed!
-        assert!(hudless_needed(false, 0, true, false, false, 3, false));
-        assert!(!hudless_needed(false, 0, true, false, false, 0, false));
+        assert!(hudless_needed(false, 0, true, false, 3, false, false));
+        assert!(!hudless_needed(false, 0, true, false, 0, false, false));
         // Streamline live + asked_count > 0 enables HUDLess.
-        assert!(hudless_needed(false, 0, false, true, false, 2, false));
+        assert!(hudless_needed(false, 0, false, true, 2, false, false));
         // Frame Warp enables HUDLess even with FG off.
-        assert!(hudless_needed(false, 0, false, false, false, 0, true));
+        assert!(hudless_needed(false, 0, false, false, 0, true, false));
+        // MV flicker watchdog enables HUDLess even with FG/FrameWarp off.
+        assert!(hudless_needed(false, 0, false, false, 0, false, true));
         // Explicit LARP_FG_HUDLESS=0 override always disables capture.
-        assert!(!hudless_needed(true, 2, true, true, true, 2, true));
+        assert!(!hudless_needed(true, 2, true, true, 2, true, true));
     }
 
     #[test]

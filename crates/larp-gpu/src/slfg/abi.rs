@@ -288,6 +288,35 @@ impl Resource {
             reserved: 0,
         }
     }
+
+    /// A 2D D3D12 texture in legacy state `state`, with full descriptor metadata
+    /// populated for `ONLY_VALID_NOW` copy tagging.
+    pub fn from_d3d12_texture(
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+    ) -> Self {
+        use windows::core::Interface;
+        // SAFETY: `texture` is a live D3D12 resource.
+        let desc = unsafe { texture.GetDesc() };
+        Resource {
+            base: BaseStructure::new(RESOURCE, 1),
+            kind: RESOURCE_TEX2D,
+            native: texture.as_raw(),
+            memory: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            state,
+            width: desc.Width as u32,
+            height: desc.Height,
+            native_format: desc.Format.0 as u32,
+            mip_levels: u32::from(desc.MipLevels),
+            array_layers: u32::from(desc.DepthOrArraySize),
+            gpu_virtual_address: 0,
+            flags: desc.Flags.0 as u32,
+            usage: 0,
+            internal_flags: 0,
+            reserved: 0,
+        }
+    }
 }
 
 /// `sl::Extent`: the area of a resource that counts (all of it if empty).

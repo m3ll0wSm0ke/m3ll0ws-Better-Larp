@@ -168,6 +168,13 @@ fn find_dll_dir(
             dirs.push(dir.join("dlssnr").join(build));
         }
         dirs.push(dir.join("dlssnr"));
+        dirs.push(dir.join("dlss-nr-compat"));
+        if let Some(root) = dir.parent() {
+            for build in builds {
+                dirs.push(root.join("dlssnr").join(build));
+            }
+            dirs.push(root.join("dlssnr"));
+        }
     }
     if let Some(p) = dlss_path.filter(|p| !p.as_os_str().is_empty()) {
         dirs.push(p.to_path_buf());
@@ -212,10 +219,11 @@ fn feature_candidates(found: u32, explicit: Option<u32>, latewarp_available: boo
     if let Some(f) = explicit {
         return vec![f];
     }
+    // NVSDK_NGX_Feature_Reserved18 (18) is DLSS 5 Neural Rendering; probe it first.
     if latewarp_available {
-        vec![14, 16, 17, 18]
+        vec![18, 14, 16, 17]
     } else {
-        vec![14, 16, 17, 18, LATEWARP_FEATURE_ID]
+        vec![18, 14, 16, 17, LATEWARP_FEATURE_ID]
     }
 }
 
@@ -295,10 +303,13 @@ fn query_capabilities(ngx: &Ngx) -> Capabilities {
     };
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
+        let init_hex = info.init_result.map(|v| result_text(v as u32));
         tracing::info!(
             available = ?info.available,
             needs_newer_driver = ?info.needs_newer_driver,
             init_result = ?info.init_result,
+            init_result_text = ?init_hex,
+            model_dir = ?ngx_dir().map(|p| p.display().to_string()),
             latewarp_available = info.latewarp_available,
             "DLSS 5 neural rendering: NGX capability report"
         );
@@ -313,9 +324,18 @@ fn capability_block_reason(caps: Capabilities, explicit_feature: bool) -> Option
         return Some("NVIDIA driver update required for DLSS 5 neural rendering".to_owned());
     }
     if caps.available == Some(0) {
+        const NGX_FEATURE_NOT_FOUND: i32 = 0xBAD0_0004u32 as i32;
+        let detail = caps.init_result.map_or_else(
+            || "none".to_owned(),
+            |code| format!("{code} / {}", result_text(code as u32)),
+        );
+        let hint = if caps.init_result == Some(NGX_FEATURE_NOT_FOUND) {
+            r" — NGX did not load nvngx_dlssnr.dll (verify a signed NVIDIA Blackwell nvngx_dlssnr.dll is in bin\dlssnr\ or bin\dlssnr\standard\; unsigned community openNR builds are rejected by signed NGX)"
+        } else {
+            ""
+        };
         return Some(format!(
-            "NGX reports DLSS 5 neural rendering unavailable on this GPU/driver (init_result={:?})",
-            caps.init_result
+            "NGX reports DLSS 5 neural rendering unavailable on this GPU/driver (init_result={detail}{hint})"
         ));
     }
     if caps.available.is_none() && !explicit_feature {
@@ -703,8 +723,8 @@ mod tests {
 
     #[test]
     fn feature_probing_avoids_latewarp_collision() {
-        assert_eq!(feature_candidates(0, None, true), vec![14, 16, 17, 18]);
-        assert_eq!(feature_candidates(0, None, false), vec![14, 16, 17, 18, 15]);
+        assert_eq!(feature_candidates(0, None, true), vec![18, 14, 16, 17]);
+        assert_eq!(feature_candidates(0, None, false), vec![18, 14, 16, 17, 15]);
         assert_eq!(feature_candidates(0, Some(16), true), vec![16]);
         assert_eq!(feature_candidates(17, None, true), vec![17]);
     }
@@ -735,6 +755,16 @@ mod tests {
         };
         assert!(capability_block_reason(unavail, false).unwrap().contains("unavailable"));
 
+        let not_found = Capabilities {
+            available: Some(0),
+            needs_newer_driver: Some(0),
+            init_result: Some(-1160773628), // 0xBAD00004 NVSDK_NGX_Result_FAIL_FeatureNotFound
+            latewarp_available: false,
+        };
+        let reason = capability_block_reason(not_found, false).unwrap();
+        assert!(reason.contains("0xbad00004") || reason.contains("0xBAD00004"), "{reason}");
+        assert!(reason.contains("nvngx_dlssnr.dll"), "{reason}");
+
         let unreported = Capabilities::default();
         assert!(capability_block_reason(unreported, false).unwrap().contains("does not report"));
         assert_eq!(capability_block_reason(unreported, true), None);
@@ -761,6 +791,18 @@ mod tests {
         std::fs::write(fp16.join(DLL_NAME), b"stub").unwrap();
         assert_eq!(find_dll_dir(None, None, Some(&root), &["fp16"]), Some(fp16.clone()));
         assert_eq!(find_dll_dir(None, None, Some(&root), &["standard"]), Some(dlss));
+
+        // Root `dlssnr` beside `bin/` and `bin/dlss-nr-compat` fallback are also discovered.
+        let nested_bin = root.join("nested").join("bin");
+        let root_nr = root.join("nested").join("dlssnr");
+        std::fs::create_dir_all(&nested_bin).unwrap();
+        std::fs::create_dir_all(&root_nr).unwrap();
+        std::fs::write(root_nr.join(DLL_NAME), b"stub").unwrap();
+        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(root_nr));
+        let compat = nested_bin.join("dlss-nr-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        std::fs::write(compat.join(DLL_NAME), b"stub").unwrap();
+        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(compat));
         let _ = std::fs::remove_dir_all(&root);
     }
 

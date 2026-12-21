@@ -6,7 +6,7 @@ use std::time::Instant;
 use larp_ingame_ui::settings::value;
 use larp_ingame_ui::input::InputKind;
 use larp_ingame_ui::{
-    DisplayInfo, FgHealth, FrameSample, GamePauseState, InputEvent, OverlayHost, OverlayShell,
+    DisplayInfo, FgHealth, FrameSample, GamePauseState, HudCorner, InputEvent, OverlayHost, OverlayShell,
     PerfStats, PerfStatus, PrewarmLook, PrewarmReport, Replays, Routed, SettingId, Settings, SheetState,
 };
 use larp_ui::primitives::{FramePacket, OutputSpec, Stamp};
@@ -28,10 +28,24 @@ const STATUS_EVERY_S: f64 = 0.5;
 #[cfg(test)]
 static RAM_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
+fn bytes_to_gib(bytes: u64) -> f32 {
+    (bytes as f64 / f64::from(1u32 << 30)) as f32
+}
+
 fn process_ram_gb() -> f32 {
     #[cfg(test)]
     RAM_SAMPLES.fetch_add(1, Relaxed);
-    (crate::host::private_bytes() as f64 / f64::from(1u32 << 30)) as f32
+    bytes_to_gib(crate::host::private_bytes())
+}
+
+fn pack_present_sample(ms: f32, base_ms: f32) -> u64 {
+    u64::from(ms.to_bits()) | (u64::from(base_ms.to_bits()) << 32)
+}
+
+fn unpack_present_sample(raw: u64) -> (f32, f32) {
+    let ms = f32::from_bits(raw as u32);
+    let base_ms = f32::from_bits((raw >> 32) as u32);
+    (ms, base_ms)
 }
 
 const UNKNOWN: u8 = 0;
@@ -44,6 +58,8 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static OPEN: AtomicBool = AtomicBool::new(false);
 // Settings callbacks may already hold STATE through the F10 input path.
 static REQUESTED_HUD: AtomicU8 = AtomicU8::new(u8::MAX);
+static REQUESTED_HUD_HIDDEN: AtomicU8 = AtomicU8::new(u8::MAX);
+static REQUESTED_HUD_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
 static ACHIEVEMENT_PENDING: AtomicBool = AtomicBool::new(false);
 static REQUESTED_OPEN_ACHIEVEMENTS: AtomicBool = AtomicBool::new(false);
 
@@ -68,7 +84,6 @@ pub fn request_open_achievements() {
 static TICK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BENCH: AtomicBool = AtomicBool::new(false);
 static PAD_CHORD: AtomicBool = AtomicBool::new(true);
-static CLASSIC: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static DRAWABLE: AtomicU8 = AtomicU8::new(UNKNOWN);
 static STATE: Mutex<Option<Ingame>> = Mutex::new(None);
@@ -103,34 +118,25 @@ static PRESENT: PresentSamples = PresentSamples {
 /// The environment variables that put the overlay in bench mode: nothing is
 /// drawn, neither menu opens and the pad chord never delays Start.
 pub fn bench_mode(vars: impl IntoIterator<Item = (String, String)>) -> bool {
-    vars.into_iter().any(|(k, _)| k.starts_with("LARP_BENCH_") || k == "LARP_INPUT_SCRIPT")
+    vars.into_iter().any(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "LARP_BENCH_ROUTE"
+                | "LARP_MV_FLICKER"
+                | "LARP_MV_FLICKER_LOG"
+                | "LARP_MV_FLICKER_THRESH"
+                | "LARP_MV_FLICKER_MIN_PX"
+        ) && (k.starts_with("LARP_BENCH_") || k == "LARP_INPUT_SCRIPT")
+    })
 }
 
-/// Whether `LARP_OVERLAY_HINT=0` hides the boot hint for this run.
+/// Whether `LARP_OVERLAY_HINT=0` or `LARP_BOOT_HINT=0` hides the boot hint for this run.
 pub fn hint_disabled(vars: impl IntoIterator<Item = (String, String)>) -> bool {
-    vars.into_iter().any(|(k, v)| k == "LARP_OVERLAY_HINT" && v.trim() == "0")
-}
-
-/// Whether `LARP_OVERLAY_LEGACY=1` keeps the previous F10 menu.
-pub fn legacy_forced() -> bool {
-    static LEGACY: OnceLock<bool> = OnceLock::new();
-    *LEGACY.get_or_init(|| std::env::var("LARP_OVERLAY_LEGACY").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// Whether F10 opens the classic full menu: `LARP_OVERLAY_LEGACY=1` always
-/// wins, otherwise the saved `overlay_style` decides.
-pub fn classic_style(legacy_env: bool, saved_classic: bool) -> bool {
-    legacy_env || saved_classic
-}
-
-/// Records the saved `overlay_style`; the quick panel stays dormant while it is classic.
-pub fn set_style(classic: bool) {
-    CLASSIC.store(classic, Release);
-}
-
-/// Whether F10 belongs to the classic full menu.
-pub fn classic() -> bool {
-    classic_style(legacy_forced(), CLASSIC.load(Acquire))
+    vars.into_iter().any(|(k, v)| {
+        let t = v.trim();
+        (k == "LARP_OVERLAY_HINT" && t == "0")
+            || (k == "LARP_BOOT_HINT" && matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
 }
 
 /// Whether this run is a bench run.
@@ -181,8 +187,16 @@ fn prewarm_pending() -> bool {
     PREWARM_FLAGS.load(Acquire) & PREWARM_ACTIVE != 0 || PREWARM_LIVE.load(Acquire)
 }
 
+pub(crate) fn prewarm_counts() -> (bool, u32, u32) {
+    let active = prewarm_pending();
+    let made = PREWARM_MADE.load(Relaxed).min(u64::from(u32::MAX)) as u32;
+    let of = PREWARM_OF.load(Relaxed).min(u64::from(u32::MAX)) as u32;
+    (active, made, of)
+}
+
 pub fn note_screen(pause: GamePauseState) {
     LOADING_SCREEN.store(matches!(pause, GamePauseState::Loading | GamePauseState::Frontend), Relaxed);
+    crate::qa_remote::set_pause_state(pause);
 }
 
 pub(crate) fn on_loading_screen() -> bool {
@@ -240,16 +254,12 @@ pub fn now() -> f64 {
 /// no GPU object exists until the shell has something to show.
 pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) -> bool {
     BENCH.store(bench, Relaxed);
-    if legacy_forced() {
-        return false;
-    }
     let display = host.current_display_info();
     let t = now();
     let mut shell = OverlayShell::new(boot_settings(saved, bench), display, t);
     shell.adopt_timing(&*host);
     shell.set_pause_state(GamePauseState::Loading, t);
     let text = if bench { None } else { adopt_headings(&mut shell) };
-    shell.set_prewarm_only(classic());
     shell.set_prewarm(reported_prewarm(), t);
     let ingame = Ingame {
         shell,
@@ -270,7 +280,12 @@ pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) 
     PRESENT.last.store(0, Relaxed);
     *state = Some(ingame);
     if let Some(o) = state.as_mut() {
-        o.shell.set_hud_hidden(super::perf::classic_pinned());
+        let hidden = match REQUESTED_HUD_HIDDEN.swap(u8::MAX, Acquire) {
+            u8::MAX => super::perf::classic_owns_corner(),
+            v => v != 0,
+        };
+        o.shell.set_hud_hidden(hidden);
+        drain_requested_hud_style(o);
     }
     INSTALLED.store(true, Release);
     publish(state.as_ref());
@@ -283,37 +298,7 @@ pub fn usable() -> bool {
     INSTALLED.load(Acquire)
         && !FAILED.load(Relaxed)
         && !BENCH.load(Relaxed)
-        && !classic()
         && DRAWABLE.load(Relaxed) == YES
-}
-
-/// Return directly from the full menu once its settings lock is released.
-pub fn open_quick(pause: GamePauseState) -> Result<(), &'static str> {
-    if legacy_forced() {
-        return Err("LARP_OVERLAY_LEGACY forces the classic menu");
-    }
-    if bench() {
-        return Err("overlays are disabled for benchmarks");
-    }
-    if FAILED.load(Acquire) {
-        return Err("the panel renderer failed");
-    }
-    if !INSTALLED.load(Acquire) {
-        return Err("input is not ready");
-    }
-    if !usable() {
-        return Err("no supported display target is ready");
-    }
-    if !pause.allows_sheet() {
-        return Err("the panel is unavailable during a cutscene");
-    }
-    let mut state = lock();
-    let o = state.as_mut().ok_or("input is not ready")?;
-    let t = now();
-    o.set_pause(pause, t);
-    o.shell.open_from_menu(t, &*o.host);
-    publish(state.as_ref());
-    Ok(())
 }
 
 /// Closes the Quick Sheet and hands every held key and button back to the
@@ -345,6 +330,8 @@ pub fn route(ev: InputEvent) -> Option<Routed> {
     let mut state = lock();
     let o = state.as_mut()?;
     let routed = o.shell.handle(ev, &mut *o.host);
+    drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     Some(routed)
 }
@@ -368,6 +355,8 @@ pub fn route_pointer(x: f32, y: f32, client: (f32, f32), down: Option<bool>) -> 
         return None;
     }
     let routed = o.shell.handle(InputEvent { t: now(), kind }, &mut *o.host);
+    drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     Some(routed)
 }
@@ -380,6 +369,8 @@ pub fn route_wheel(notches: i8) -> Option<Routed> {
     let mut state = lock();
     let o = state.as_mut()?;
     let routed = o.shell.handle(InputEvent { t: now(), kind: InputKind::Wheel { notches } }, &mut *o.host);
+    drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     Some(routed)
 }
@@ -402,7 +393,10 @@ pub(crate) fn bundle_view() -> Option<(Settings, DisplayInfo, PerfStats)> {
     let state = lock();
     let o = state.as_ref()?;
     let display = o.host.current_display_info();
-    let running = o.shell.running_settings(&*o.host).with(SettingId::Hdr, u8::from(display.hdr));
+    let running = o
+        .shell
+        .running_settings(&*o.host)
+        .with(SettingId::Hdr, u16::from(display.hdr));
     Some((running, display, o.shell.telemetry().stats()))
 }
 
@@ -411,6 +405,8 @@ pub(crate) fn bundle_view() -> Option<(Settings, DisplayInfo, PerfStats)> {
 pub fn tick() -> Replays {
     if !TICK_ACTIVE.load(Acquire)
         && REQUESTED_HUD.load(Acquire) == u8::MAX
+        && REQUESTED_HUD_HIDDEN.load(Acquire) == u8::MAX
+        && REQUESTED_HUD_STYLE.load(Acquire) == u8::MAX
         && !crate::hdrshot::notice_pending()
         && !ACHIEVEMENT_PENDING.load(Acquire)
         && !REQUESTED_OPEN_ACHIEVEMENTS.load(Acquire)
@@ -424,8 +420,10 @@ pub fn tick() -> Replays {
     let t = now();
     let mode = REQUESTED_HUD.swap(u8::MAX, Acquire);
     if mode != u8::MAX {
-        o.shell.set_hud_mode(mode, t);
+        o.shell.set_hud_mode(u16::from(mode), t);
     }
+    drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     let _ = ACHIEVEMENT_PENDING.swap(false, Acquire);
     if REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Acquire)
         && usable()
@@ -434,6 +432,8 @@ pub fn tick() -> Replays {
         o.shell.open_achievements_tab(t, &*o.host);
     }
     let mut replays = o.shell.tick(t, &mut *o.host);
+    drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     if replays.is_empty() {
         replays = std::mem::take(&mut o.queued);
     }
@@ -448,6 +448,7 @@ pub fn variable_refresh() -> bool {
 
 /// Tells the shell what the game is showing.
 pub fn set_pause(pause: GamePauseState) {
+    crate::qa_remote::set_pause_state(pause);
     let mut state = lock();
     if let Some(o) = state.as_mut() {
         o.set_pause(pause, now());
@@ -457,7 +458,7 @@ pub fn set_pause(pause: GamePauseState) {
 
 #[inline(never)]
 pub(super) fn cycle_hud() -> bool {
-    if !INSTALLED.load(Acquire) || FAILED.load(Relaxed) || classic() || DRAWABLE.load(Relaxed) == NO || bench() {
+    if !INSTALLED.load(Acquire) || FAILED.load(Relaxed) || DRAWABLE.load(Relaxed) == NO || bench() {
         return false;
     }
     let mut state = lock();
@@ -467,16 +468,37 @@ pub(super) fn cycle_hud() -> bool {
         let kind = InputKind::Key { key: larp_ingame_ui::input::Key::F9, down };
         o.shell.handle(InputEvent { t, kind }, &mut *o.host);
     }
+    drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     true
 }
 
-pub(super) fn hide_hud(hidden: bool) {
-    let mut state = lock();
-    if let Some(o) = state.as_mut() {
-        o.shell.set_hud_hidden(hidden);
+fn drain_requested_hud_hidden(o: &mut Ingame) -> bool {
+    let hidden = REQUESTED_HUD_HIDDEN.swap(u8::MAX, Acquire);
+    if hidden != u8::MAX {
+        o.shell.set_hud_hidden(hidden != 0);
+        true
+    } else {
+        false
     }
-    publish(state.as_ref());
+}
+
+pub(super) fn set_hud_style(style: u8) {
+    REQUESTED_HUD_STYLE.store(style, Release);
+}
+
+fn drain_requested_hud_style(o: &mut Ingame) -> bool {
+    let style = REQUESTED_HUD_STYLE.swap(u8::MAX, Acquire);
+    if style == u8::MAX {
+        return false;
+    }
+    o.shell.set_perf_overlay_style(u16::from(style));
+    true
+}
+
+pub(super) fn hide_hud(hidden: bool) {
+    REQUESTED_HUD_HIDDEN.store(u8::from(hidden), Release);
 }
 
 #[inline(never)]
@@ -488,11 +510,7 @@ pub(crate) fn plain_presented(streamline: bool, xefg: bool) {
         crate::xefg::after_present();
         crate::xefg::shown_each()
     } else {
-        crate::skodar::presented();
-        if crate::dlssfg::running() != Some(Generator::Skodar) {
-            return frame_presented();
-        }
-        crate::skodar::shown_each()
+        return frame_presented();
     };
     frame_presented_with(shown);
 }
@@ -522,7 +540,7 @@ fn sample_present(t: u64, shown_frames: u32) {
     let dt_ms = (t - last) as f32 / 1.0e6;
     let ms = dt_ms / shown_frames.max(1) as f32;
     let at = PRESENT.head.load(Relaxed);
-    PRESENT.ring[(at % SAMPLES as u64) as usize].store(u64::from(ms.to_bits()), Relaxed);
+    PRESENT.ring[(at % SAMPLES as u64) as usize].store(pack_present_sample(ms, dt_ms), Relaxed);
     PRESENT.head.store(at + 1, Release);
 }
 
@@ -613,14 +631,18 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
     }
     let prewarm = prewarm_pending();
     let rtv = target_format(back.format);
-    let Some(rtv) = rtv.filter(|_| !classic() || prewarm) else {
+    let Some(rtv) = rtv else {
         if OPEN.load(Acquire) {
             release_input();
         }
         missed_prewarm();
         return None;
     };
-    if !WANTED.load(Acquire) && !prewarm {
+    if !WANTED.load(Acquire)
+        && !prewarm
+        && REQUESTED_HUD_HIDDEN.load(Acquire) == u8::MAX
+        && REQUESTED_HUD_STYLE.load(Acquire) == u8::MAX
+    {
         return None;
     }
     let mut state = lock();
@@ -633,6 +655,11 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
             missed_prewarm();
         }
         return None;
+    }
+    let hidden_changed = drain_requested_hud_hidden(o);
+    let style_changed = drain_requested_hud_style(o);
+    if hidden_changed || style_changed {
+        publish(Some(&*o));
     }
     let target = Target { queue, hdr: back.hdr, back: back.resource, rtv, width: back.width, height: back.height, state: back.state };
     match o.compose(host, list, target) {
@@ -781,8 +808,7 @@ unsafe impl Send for Draw {}
 
 enum Generation {
     Streamline { shown: u32, asked: u32, on: bool },
-    Xe { shown: u32, on: bool },
-    Skodar { shown: u32, asked: u32 },
+    Xe { shown: u32, asked: u32, on: bool },
     Host(Generator, u32),
     Off,
 }
@@ -796,9 +822,7 @@ fn generation_status(source: Generation) -> (FgHealth, u8, &'static str) {
         Streamline { asked, on: true, .. } if asked > 0 => (FgHealth::Fallback, 1, "Streamline"),
         Streamline { asked, .. } if asked > 0 => paused(asked, "Streamline"),
         Xe { shown, .. } if shown > 1 => active(shown, "XeSS"),
-        Xe { on: true, .. } => paused(1, "XeSS"),
-        Skodar { shown, .. } if shown > 1 => active(shown, Generator::Skodar.name()),
-        Skodar { asked, .. } if asked > 0 => paused(asked, Generator::Skodar.name()),
+        Xe { asked, on: true, .. } if asked > 0 => paused(asked, "XeSS"),
         Host(Generator::Dlss, each) if each > 0 => active(each.saturating_add(1), "NGX"),
         Host(g, each) if each > 0 => active(each.saturating_add(1), g.name()),
         _ => (FgHealth::Off, 1, ""),
@@ -824,7 +848,6 @@ impl Ingame {
     fn compose(&mut self, host: &Host, list: &ID3D12GraphicsCommandList, target: Target) -> Result<Option<Pending>, Fault> {
         let t = now();
         self.drain(t);
-        self.shell.set_prewarm_only(classic());
         self.shell.set_prewarm(reported_prewarm(), t);
         if t - self.status_at >= STATUS_EVERY_S {
             self.status_at = t;
@@ -958,11 +981,12 @@ impl Ingame {
         let from = self.drained.max(head.saturating_sub(SAMPLES as u64));
         let busy = crate::overlay::perf::busy_share();
         for at in from..head {
-            let ms = f32::from_bits(PRESENT.ring[(at % SAMPLES as u64) as usize].load(Relaxed) as u32);
+            let (ms, base_ms) = unpack_present_sample(PRESENT.ring[(at % SAMPLES as u64) as usize].load(Relaxed));
             if ms.is_finite() && ms > 0.0 {
+                let gpu_interval_ms = if base_ms.is_finite() && base_ms > 0.0 { base_ms } else { ms };
                 self.shell.push_frame_sample(FrameSample {
                     frame_ms: ms,
-                    gpu_ms: busy.map(|b| ms * b),
+                    gpu_ms: busy.map(|b| gpu_interval_ms * b),
                     cpu_ms: larp_core::flight::last_cpu_ms(),
                 });
             }
@@ -979,13 +1003,13 @@ impl Ingame {
                 on: crate::slfg::is_on(),
             }
         } else if crate::xefg::presents() {
-            Generation::Xe { shown: crate::xefg::shown_each(), on: crate::xefg::on() }
+            Generation::Xe {
+                shown: crate::xefg::shown_each(),
+                asked: crate::xefg::requested_generated(),
+                on: crate::xefg::on(),
+            }
         } else {
             match crate::dlssfg::running() {
-                Some(Generator::Skodar) => Generation::Skodar {
-                    shown: crate::skodar::shown_each(),
-                    asked: crate::dlssfg::asked_count(),
-                },
                 Some(g) => Generation::Host(g, crate::dlssfg::generated_each()),
                 None => Generation::Off,
             }
@@ -1000,7 +1024,7 @@ impl Ingame {
         };
         let (vram_used_gb, vram_total_gb) = host
             .video_memory()
-            .map_or((0.0, 0.0), |[budget, used, ..]| (used as f32 / 1.0e9, budget as f32 / 1.0e9));
+            .map_or((0.0, 0.0), |[budget, used, ..]| (bytes_to_gib(used), bytes_to_gib(budget)));
         let hdr = crate::hdr::hdr_active();
         let specs = if hud_specs_enabled() {
             let (gpu_name, driver) = detected_gpu_specs().unwrap_or_else(|| host.adapter_specs());
@@ -1018,6 +1042,13 @@ impl Ingame {
         } else {
             larp_ingame_ui::line::Line::new()
         };
+        let hud_corner = match crate::overlay::panels::corner() {
+            crate::overlay::panels::Corner::TopLeft => HudCorner::TopLeft,
+            crate::overlay::panels::Corner::TopRight => HudCorner::TopRight,
+            crate::overlay::panels::Corner::TopCenter => HudCorner::TopCenter,
+            crate::overlay::panels::Corner::BottomLeft => HudCorner::BottomLeft,
+            crate::overlay::panels::Corner::BottomRight => HudCorner::BottomRight,
+        };
         self.shell.set_perf_status(PerfStatus {
             fg,
             fg_factor,
@@ -1030,6 +1061,7 @@ impl Ingame {
             vram_total_gb,
             ram_used_gb: process_ram_gb(),
             specs,
+            hud_corner,
         });
         let base = self.host.current_display_info();
         self.shell.set_display_info(DisplayInfo { width: target.width, height: target.height, hdr, ..base });

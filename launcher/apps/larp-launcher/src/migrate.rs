@@ -2,12 +2,14 @@
 
 use super::*;
 use larp_settings::{
-    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, CANONICAL_GAME_KEYS, LmbConfig},
+    lmb_config::{
+        ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, CANONICAL_GAME_KEYS, LmbConfig, TomlValue,
+    },
     store::Ini,
 };
 use serde::{Deserialize, Serialize};
 
-/// All 61 dead placebo keys from legacy `options.ini` that do nothing in v0.7.0,
+/// All 59 dead placebo keys from legacy `options.ini` that do nothing in v0.7.0+,
 /// plus stale internal keys (`_console`, `launcher_*`, `dlc_*`).
 pub const DEAD_OPTION_KEYS: &[&str] = &[
     // 9 dead Frontier-only launcher/driver controls
@@ -20,8 +22,7 @@ pub const DEAD_OPTION_KEYS: &[&str] = &[
     "nv_smooth_motion",
     "nv_vsync",
     "vram_limit",
-    // 52 dead legacy post-FX / video / input / audio / shader-debug options
-    "aim_vignette",
+    // 50 dead legacy post-FX / video / input / audio / shader-debug options
     "antilag2",
     "apu_workers",
     "arena_keep",
@@ -31,7 +32,6 @@ pub const DEAD_OPTION_KEYS: &[&str] = &[
     "copy_in_place",
     "cpu_qos",
     "d3d12_background",
-    "dark_edges",
     "defer_discards",
     "defer_lists",
     "ds_create",
@@ -86,7 +86,11 @@ pub fn is_dead_option_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     DEAD_OPTION_KEYS.contains(&lower.as_str())
         || lower == "_console"
-        || lower.starts_with("dlc_")
+        || (lower.starts_with("dlc_")
+            && !matches!(
+                lower.as_str(),
+                "dlc_ultimate_edition" | "dlc_vice_city_pack"
+            ))
         || (lower.starts_with("launcher_")
             && !matches!(
                 lower.as_str(),
@@ -139,7 +143,11 @@ fn parse_bool_str(v: &str) -> Option<bool> {
 /// matching outer `"..."` or `'...'` quotes on hand-edited values.
 pub fn parse_legacy_env_ini(text: &str) -> Map<String> {
     let mut out = Map::new();
-    for raw in text.strip_prefix('\u{feff}').unwrap_or(text).split(['\r', '\n']) {
+    for raw in text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .split(['\r', '\n'])
+    {
         let cleaned = strip_ini_comment(raw).trim();
         if cleaned.is_empty() || cleaned.starts_with('[') {
             continue;
@@ -208,27 +216,34 @@ fn unique_dir(parent: &Path, base_name: &str) -> PathBuf {
 /// Run the one-time v0.6 -> v0.7 migration if `lmb.toml` does not yet exist.
 /// If `lmb.toml` already exists, loads it cleanly without modifying legacy files.
 pub fn migrate_if_needed(root: &Path) -> Result<(LmbConfig, MigrationReport)> {
-    if inside(root, Path::new("lmb.toml"))?.try_exists()? {
-        return existing_config(root);
-    }
+    migrate_if_needed_with_hardware(root, None)
+}
+
+/// Like [`migrate_if_needed`], using detected display hardware to guard against
+/// legacy `settings.ini` resolutions exceeding the primary monitor.
+pub fn migrate_if_needed_with_hardware(
+    root: &Path,
+    hw: Option<&discover::Hardware>,
+) -> Result<(LmbConfig, MigrationReport)> {
     let guard = lock(root, ".launcher-start.lock")?;
     crate::launch::ensure_idle(root)?;
     store::recover_for_play(root)?;
-    migrate_if_needed_locked(root, &guard)
+    migrate_if_needed_locked_with_hardware(root, &guard, hw)
 }
 
-pub(crate) fn migrate_if_needed_locked(
+pub(crate) fn migrate_if_needed_locked_with_hardware(
     root: &Path,
     guard: &fs::File,
+    hw: Option<&discover::Hardware>,
 ) -> Result<(LmbConfig, MigrationReport)> {
     if inside(root, Path::new("lmb.toml"))?.try_exists()? {
         return existing_config(root);
     }
-    migrate_from_legacy_locked(root, true, guard)
+    migrate_from_legacy_locked(root, true, guard, hw)
 }
 
 fn existing_config(root: &Path) -> Result<(LmbConfig, MigrationReport)> {
-    let cfg = store::load_lmb(root)?;
+    let cfg = store::migrate_lmb_locked(root)?;
     let mut report = MigrationReport::default();
     if cfg.graphics.tree_tessellation_enabled {
         report.tree_tess_carryover = true;
@@ -249,16 +264,38 @@ fn existing_config(root: &Path) -> Result<(LmbConfig, MigrationReport)> {
 /// Explicitly import legacy v0.6 config files into a new `lmb.toml` and optionally archive
 /// the legacy config files under `data/migrated-v06-<ts>/` (NEVER touching `data/<id>/saves/`!).
 pub fn migrate_from_legacy(root: &Path, archive_old: bool) -> Result<(LmbConfig, MigrationReport)> {
+    migrate_from_legacy_with_hardware(root, archive_old, None)
+}
+
+/// Like [`migrate_from_legacy`], using detected display hardware to guard against
+/// legacy `settings.ini` resolutions exceeding the primary monitor.
+pub fn migrate_from_legacy_with_hardware(
+    root: &Path,
+    archive_old: bool,
+    hw: Option<&discover::Hardware>,
+) -> Result<(LmbConfig, MigrationReport)> {
     let guard = lock(root, ".launcher-start.lock")?;
     crate::launch::ensure_idle(root)?;
     store::recover_for_play(root)?;
-    migrate_from_legacy_locked(root, archive_old, &guard)
+    migrate_from_legacy_locked(root, archive_old, &guard, hw)
+}
+
+fn primary_monitor_dims(hw: &discover::Hardware) -> Option<(u32, u32)> {
+    hw.selected_monitor("primary")
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| (m.width, m.height))
+        .or_else(|| {
+            hw.resolution
+                .as_deref()
+                .and_then(frontier::parse_resolution)
+        })
 }
 
 fn migrate_from_legacy_locked(
     root: &Path,
     archive_old: bool,
     _guard: &fs::File,
+    hw: Option<&discover::Hardware>,
 ) -> Result<(LmbConfig, MigrationReport)> {
     let mut cfg = LmbConfig::default();
     let mut report = MigrationReport::default();
@@ -305,6 +342,8 @@ fn migrate_from_legacy_locked(
         to_archive.push((options_path, "options.ini".into()));
         let vals = ini.all_values();
         let mut saw_auto_pacing = false;
+        let mut explicit_vignette: Option<bool> = None;
+        let mut legacy_dark_edges: Option<bool> = None;
         for (raw_k, raw_v) in &vals {
             let k = raw_k.to_ascii_lowercase();
             let v = raw_v.trim();
@@ -399,14 +438,28 @@ fn migrate_from_legacy_locked(
                 }
                 "hdr_tonemap" => {
                     let tm = v.to_ascii_lowercase();
-                    if matches!(tm.as_str(), "renodrt" | "game") {
+                    if matches!(
+                        tm.as_str(),
+                        "renodrt"
+                            | "renodx"
+                            | "psychov"
+                            | "aces"
+                            | "dice"
+                            | "reinhard"
+                            | "off"
+                            | "game"
+                            | "vanilla"
+                    ) {
                         cfg.display.hdr_tonemap = tm;
                         report.migrated_keys.push("display.hdr_tonemap".into());
                     }
                 }
                 "hdr_max_nits" | "hdr_peak_nits" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        cfg.display.hdr_peak_nits = n.clamp(400, 4000);
+                    if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("display") {
+                        cfg.display.hdr_peak_nits = 0;
+                        report.migrated_keys.push("display.hdr_peak_nits".into());
+                    } else if let Ok(n) = v.parse::<u32>() {
+                        cfg.display.hdr_peak_nits = if n == 0 { 0 } else { n.clamp(400, 4000) };
                         report.migrated_keys.push("display.hdr_peak_nits".into());
                     }
                 }
@@ -483,13 +536,17 @@ fn migrate_from_legacy_locked(
                 "dlss_nr_intensity" => {
                     if let Some(fraction) = frontier::legacy_nr_fraction(v) {
                         cfg.graphics.dlss_nr_intensity = (100.0 * fraction).round() as u32;
-                        report.migrated_keys.push("graphics.dlss_nr_intensity".into());
+                        report
+                            .migrated_keys
+                            .push("graphics.dlss_nr_intensity".into());
                     }
                 }
                 "dlss_nr_structure" => {
                     if let Some(fraction) = frontier::legacy_nr_fraction(v) {
                         cfg.graphics.dlss_nr_structure = (100.0 * fraction).round() as u32;
-                        report.migrated_keys.push("graphics.dlss_nr_structure".into());
+                        report
+                            .migrated_keys
+                            .push("graphics.dlss_nr_structure".into());
                     }
                 }
                 "dlss_nr_tone" => {
@@ -525,8 +582,21 @@ fn migrate_from_legacy_locked(
                 }
                 "vignette" => {
                     if let Some(b) = parse_bool_str(v) {
-                        cfg.graphics.vignette = b;
-                        report.migrated_keys.push("graphics.vignette".into());
+                        explicit_vignette = Some(b);
+                    }
+                }
+                "dark_edges" => {
+                    if let Some(b) = parse_bool_str(v) {
+                        legacy_dark_edges = Some(b);
+                    }
+                }
+                "aim_vignette" => {
+                    if let Some(b) = parse_bool_str(v) {
+                        cfg.extra_keys
+                            .entry("graphics".into())
+                            .or_default()
+                            .insert("aim_vignette".into(), TomlValue::Bool(b));
+                        report.migrated_keys.push("graphics.aim_vignette".into());
                     }
                 }
                 "launcher_heatwave" | "heatwave" => {
@@ -558,13 +628,16 @@ fn migrate_from_legacy_locked(
                 "hair_tile_shadows" => {
                     if let Some(b) = parse_bool_str(v) {
                         cfg.graphics.hair_tile_shadows = b;
-                        report.migrated_keys.push("graphics.hair_tile_shadows".into());
+                        report
+                            .migrated_keys
+                            .push("graphics.hair_tile_shadows".into());
                     }
                 }
                 "rr_rt_blend" => {
                     let s = v.to_ascii_lowercase();
-                    if matches!(s.as_str(), "default" | "on" | "off") {
-                        cfg.graphics.rr_rt_blend = s;
+                    if matches!(s.as_str(), "default" | "auto" | "on" | "off") {
+                        cfg.graphics.rr_rt_blend =
+                            larp_settings::lmb_config::RR_RT_BLEND_RETIRED.into();
                         report.migrated_keys.push("graphics.rr_rt_blend".into());
                     }
                 }
@@ -580,10 +653,16 @@ fn migrate_from_legacy_locked(
                         report.migrated_keys.push("graphics.weather_fix".into());
                     }
                 }
+                "rain_fix" => {
+                    if let Some(b) = parse_bool_str(v) {
+                        cfg.graphics.rain_fix = b;
+                        report.migrated_keys.push("graphics.rain_fix".into());
+                    }
+                }
                 "ui_half" => {
                     let s = v.to_ascii_lowercase();
                     if matches!(s.as_str(), "default" | "half" | "off") {
-                        cfg.graphics.ui_half = s;
+                        cfg.graphics.ui_half = larp_settings::lmb_config::normalize_ui_half(&s);
                         report.migrated_keys.push("graphics.ui_half".into());
                     }
                 }
@@ -630,7 +709,9 @@ fn migrate_from_legacy_locked(
                 }
                 "pad_first_person" => {
                     if cfg.controls.set_pad_first_person(v) {
-                        report.migrated_keys.push("controls.pad_first_person".into());
+                        report
+                            .migrated_keys
+                            .push("controls.pad_first_person".into());
                     }
                 }
                 "mixed_input" => {
@@ -641,7 +722,10 @@ fn migrate_from_legacy_locked(
                 }
                 "prompts" => {
                     let s = v.to_ascii_lowercase();
-                    if matches!(s.as_str(), "auto" | "xbox" | "playstation" | "steam" | "keys") {
+                    if matches!(
+                        s.as_str(),
+                        "auto" | "xbox" | "playstation" | "steam" | "keys"
+                    ) {
                         cfg.controls.prompts = s;
                         report.migrated_keys.push("controls.prompts".into());
                     }
@@ -675,7 +759,9 @@ fn migrate_from_legacy_locked(
                 "ds_trigger_rumble" => {
                     if let Some(b) = parse_bool_str(v) {
                         cfg.controls.ds_trigger_rumble = b;
-                        report.migrated_keys.push("controls.ds_trigger_rumble".into());
+                        report
+                            .migrated_keys
+                            .push("controls.ds_trigger_rumble".into());
                     }
                 }
                 "ds_speaker" => {
@@ -703,20 +789,19 @@ fn migrate_from_legacy_locked(
                     }
                 }
                 "owned_addons" => {
-                    for part in v.split(',') {
-                        let id = part.trim().to_ascii_uppercase();
-                        if id.is_empty() || id == "NONE" {
-                            continue;
-                        }
-                        if id == ADDON_ULTIMATE_EDITION {
-                            cfg.addons.ultimate_edition = true;
-                        } else if id == ADDON_VICE_CITY_PACK {
-                            cfg.addons.vice_city_pack = true;
-                        } else if !cfg.addons.extra_ids.contains(&id) {
-                            cfg.addons.extra_ids.push(id);
-                        }
-                    }
+                    frontier::grant_addons(&mut cfg, v);
                     report.migrated_keys.push("addons".into());
+                }
+                "dlc_ultimate_edition" | "dlc_vice_city_pack" => {
+                    if parse_bool_str(v) == Some(true) {
+                        let addon = if k == "dlc_ultimate_edition" {
+                            ADDON_ULTIMATE_EDITION
+                        } else {
+                            ADDON_VICE_CITY_PACK
+                        };
+                        frontier::grant_addons(&mut cfg, addon);
+                        report.migrated_keys.push("addons".into());
+                    }
                 }
                 "frame_rate" => {
                     if let Ok(n) = v.parse::<u32>() {
@@ -729,6 +814,10 @@ fn migrate_from_legacy_locked(
                     report.dropped_dead_keys += 1;
                 }
             }
+        }
+        if let Some(b) = explicit_vignette.or(legacy_dark_edges) {
+            cfg.graphics.vignette = b;
+            report.migrated_keys.push("graphics.vignette".into());
         }
         if saw_auto_pacing {
             cfg.display.vsync = false;
@@ -746,6 +835,9 @@ fn migrate_from_legacy_locked(
             if k == "LARP_CACHE_DIR" && !v.is_empty() {
                 cfg.meta.cache_dir = v;
                 report.migrated_keys.push("meta.cache_dir".into());
+            } else if k == frontier::OWNED_OVERRIDE {
+                frontier::grant_addons(&mut cfg, &v);
+                report.migrated_keys.push("addons".into());
             } else {
                 cfg.overrides.insert(k.clone(), v);
                 report.migrated_keys.push(format!("overrides.{k}"));
@@ -767,8 +859,21 @@ fn migrate_from_legacy_locked(
             match k.as_str() {
                 "resolution" => {
                     if cfg.display.resolution == "match_monitor" {
-                        cfg.set_resolution(v);
-                        report.migrated_keys.push("display.resolution".into());
+                        let mut probe = LmbConfig::default();
+                        probe.set_resolution(v);
+                        let exceeds_primary = hw
+                            .and_then(primary_monitor_dims)
+                            .zip(frontier::parse_resolution(&probe.display.resolution))
+                            .filter(|&((mw, mh), (rw, rh))| rw > mw || rh > mh);
+                        if let Some(((mw, mh), (rw, rh))) = exceeds_primary {
+                            cfg.display.resolution = "match_monitor".into();
+                            report.warnings.push(format!(
+                                "Legacy settings.ini resolution {rw}x{rh} exceeds primary monitor ({mw}x{mh}); reset display.resolution to match_monitor."
+                            ));
+                        } else {
+                            cfg.set_resolution(v);
+                            report.migrated_keys.push("display.resolution".into());
+                        }
                     }
                 }
                 "borderless" => {
@@ -805,12 +910,19 @@ fn migrate_from_legacy_locked(
                     report.migrated_keys.push("graphics.rr_mode".into());
                 }
                 "frame_generator" => {
-                    cfg.graphics.frame_generator = v.to_ascii_lowercase();
+                    let lower = v.to_ascii_lowercase();
+                    cfg.graphics.frame_generator = if lower == "skodar" {
+                        "dlss".into()
+                    } else {
+                        lower
+                    };
                     report.migrated_keys.push("graphics.frame_generator".into());
                 }
                 "frame_generation" => {
                     cfg.graphics.frame_generation = v.to_ascii_lowercase();
-                    report.migrated_keys.push("graphics.frame_generation".into());
+                    report
+                        .migrated_keys
+                        .push("graphics.frame_generation".into());
                 }
                 "reflex" => {
                     cfg.graphics.reflex = v.to_ascii_lowercase();
@@ -848,8 +960,11 @@ fn migrate_from_legacy_locked(
                     }
                 }
                 "hdr_peak_nits" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        cfg.display.hdr_peak_nits = n.clamp(400, 4000);
+                    if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("display") {
+                        cfg.display.hdr_peak_nits = 0;
+                        report.migrated_keys.push("display.hdr_peak_nits".into());
+                    } else if let Ok(n) = v.parse::<u32>() {
+                        cfg.display.hdr_peak_nits = if n == 0 { 0 } else { n.clamp(400, 4000) };
                         report.migrated_keys.push("display.hdr_peak_nits".into());
                     }
                 }
@@ -862,7 +977,9 @@ fn migrate_from_legacy_locked(
                 }
                 "pad_first_person" => {
                     if cfg.controls.set_pad_first_person(v) {
-                        report.migrated_keys.push("controls.pad_first_person".into());
+                        report
+                            .migrated_keys
+                            .push("controls.pad_first_person".into());
                     }
                 }
                 "hdr_vignette" => {
@@ -963,12 +1080,16 @@ fn migrate_from_legacy_locked(
                 "keyboard_driving" => {
                     if let Some(b) = parse_bool_str(v) {
                         cfg.controls.keyboard_driving = b;
-                        report.migrated_keys.push("controls.keyboard_driving".into());
+                        report
+                            .migrated_keys
+                            .push("controls.keyboard_driving".into());
                     }
                 }
                 "pad_first_person" => {
                     if cfg.controls.set_pad_first_person(v) {
-                        report.migrated_keys.push("controls.pad_first_person".into());
+                        report
+                            .migrated_keys
+                            .push("controls.pad_first_person".into());
                     }
                 }
                 "sensitivity" => {
@@ -1094,7 +1215,7 @@ pub fn check_and_quarantine_shader_replace(
     let manifest_path = sr_dir.join("MANIFEST.json");
     let reason: Option<String> = if !manifest_path.is_file() {
         Some(format!(
-            "Found {} .dxil shader override(s) without a v0.7.0 MANIFEST.json (likely left over from an older release).",
+            "Found {} .dxil shader override(s) without a {expected_release} MANIFEST.json (likely left over from an older release).",
             dxil_files.len()
         ))
     } else {
@@ -1102,19 +1223,16 @@ pub fn check_and_quarantine_shader_replace(
             Err(_) => Some("bin/shader-replace/MANIFEST.json is invalid JSON.".into()),
             Ok(v) => {
                 let rel = v.get("release").and_then(|r| r.as_str()).unwrap_or("");
-                let compatible = |tag: &str| {
-                    matches!(
-                        larp_settings::legacy::check_engine_version(tag),
-                        larp_settings::legacy::EngineCompat::V07(_)
-                    )
-                };
+                let series =
+                    |tag: &str| larp_settings::legacy::check_engine_version(tag).native_series();
+                let runtime = series(expected_release);
+                let compatible = |tag: &str| runtime.is_some() && series(tag) == runtime;
                 let version = v.get("version").and_then(|tag| tag.as_str()).unwrap_or(rel);
                 let compat = v
                     .get("compat_version")
                     .and_then(|tag| tag.as_str())
                     .unwrap_or(version);
-                if !compatible(expected_release)
-                    || !compatible(version)
+                if !compatible(version)
                     || !compatible(compat)
                     || (!rel.is_empty() && !compatible(rel))
                 {
@@ -1148,7 +1266,10 @@ pub fn check_and_quarantine_shader_replace(
     };
 
     let bin_dir = inside(root, Path::new("bin"))?;
-    let quarantined_to = unique_dir(&bin_dir, &format!("shader-replace.old-{}", timestamp_slug()));
+    let quarantined_to = unique_dir(
+        &bin_dir,
+        &format!("shader-replace.old-{}", timestamp_slug()),
+    );
     fs::rename(&sr_dir, &quarantined_to)?;
 
     Ok(Some(ShaderQuarantineNotice {
@@ -1177,7 +1298,10 @@ pub fn restore_quarantined_shader_replace(root: &Path, quarantined_dir: &Path) -
     );
     let target = inside(root, Path::new("bin/shader-replace"))?;
     if target.try_exists()? {
-        let displaced = unique_dir(&bin_dir, &format!("shader-replace.displaced-{}", timestamp_slug()));
+        let displaced = unique_dir(
+            &bin_dir,
+            &format!("shader-replace.displaced-{}", timestamp_slug()),
+        );
         fs::rename(&target, &displaced)?;
     }
     fs::rename(quarantined_dir, &target)?;
@@ -1198,7 +1322,10 @@ mod tests {
             game.join("MicrosoftGame.config"),
             "<Game><TitleId>1234ABCD</TitleId></Game>",
         )?;
-        fs::write(root.join("game-dir.txt"), format!("\"{}\"\r\n", game.display()))?;
+        fs::write(
+            root.join("game-dir.txt"),
+            format!("\"{}\"\r\n", game.display()),
+        )?;
         fs::write(
             root.join("options.ini"),
             "\
@@ -1256,11 +1383,22 @@ dlc_old = 1
         assert!(cfg.display.hdr);
         assert_eq!(cfg.display.hdr_tonemap, "game");
         assert_eq!(cfg.graphics.movies, "off");
+        assert!(
+            !cfg.graphics.vignette,
+            "legacy dark_edges = off must migrate to graphics.vignette = false"
+        );
+        assert_eq!(
+            cfg.extra_keys
+                .get("graphics")
+                .and_then(|g| g.get("aim_vignette")),
+            Some(&TomlValue::Bool(false)),
+            "legacy aim_vignette = off must migrate to graphics.aim_vignette = false"
+        );
         assert!(cfg.graphics.tree_tessellation_enabled);
         assert_eq!(cfg.graphics.game["texture_quality"], "ultra");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(cfg.controls.first_person && !cfg.graphics.game.contains_key("first_person"));
-        assert_eq!(cfg.controls.pad_first_person, "stick_clicks");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(!cfg.controls.ds_speaker);
         assert!(!cfg.controls.ds_police_radio);
         assert!(cfg.controls.keyboard_driving);
@@ -1279,16 +1417,319 @@ dlc_old = 1
         // Second call loads existing lmb.toml without re-migrating
         let (cfg2, report2) = migrate_if_needed(root)?;
         assert!(!report2.migrated);
-        assert_eq!(cfg2, cfg);
+        assert_eq!(cfg2.document().to_toml(), cfg.document().to_toml());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_maps_legacy_dark_edges_to_graphics_vignette() -> Result<()> {
+        for (ini_body, expected, expect_migrated) in [
+            ("dark_edges = off\n", false, true),
+            ("dark_edges = 0\n", false, true),
+            ("dark_edges = false\n", false, true),
+            ("dark_edges = on\n", true, true),
+            ("dark_edges = 1\n", true, true),
+            ("dark_edges = true\n", true, true),
+            // Explicit vignette takes precedence regardless of key order.
+            ("dark_edges = off\nvignette = on\n", true, true),
+            ("vignette = off\ndark_edges = on\n", false, true),
+            // Unrecognized value leaves default true untouched.
+            ("dark_edges = maybe\n", true, false),
+        ] {
+            let d = tempfile::tempdir()?;
+            fs::write(d.path().join("options.ini"), ini_body)?;
+            let (cfg, report) = migrate_if_needed(d.path())?;
+            assert_eq!(cfg.graphics.vignette, expected, "ini={ini_body:?}");
+            assert_eq!(
+                report
+                    .migrated_keys
+                    .iter()
+                    .any(|k| k == "graphics.vignette"),
+                expect_migrated,
+                "ini={ini_body:?}"
+            );
+            assert!(!is_dead_option_key("dark_edges"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dlc_switches_and_env_owned_ids_migrate_into_addons() -> Result<()> {
+        for live in ["dlc_ultimate_edition", "DLC_Vice_City_Pack"] {
+            assert!(!is_dead_option_key(live), "{live}");
+        }
+        for dead in ["dlc_old", "dlc_", "dlc_vice_city_pack_2"] {
+            assert!(is_dead_option_key(dead), "{dead}");
+        }
+        for (options, env, ultimate, vice_city, extras) in [
+            (
+                "owned_addons = none\ndlc_vice_city_pack = on\n",
+                "LARP_CUSTOM_FLAG = hello\n",
+                false,
+                true,
+                vec![],
+            ),
+            (
+                "owned_addons = none\ndlc_ultimate_edition = on\ndlc_vice_city_pack = off\n",
+                "",
+                true,
+                false,
+                vec![],
+            ),
+            (
+                "dlc_vice_city_pack = on\n",
+                "LARP_OWNED = 9pn4llbr8rch, custom77\nLARP_CUSTOM_FLAG = hello\n",
+                true,
+                true,
+                vec!["CUSTOM77"],
+            ),
+            (
+                "owned_addons = 9PLVSSH8849X\n",
+                "LARP_OWNED =\n",
+                false,
+                true,
+                vec![],
+            ),
+            (
+                "dlc_ultimate_edition = off\ndlc_vice_city_pack = 0\n",
+                "larp_owned = \"9PLVSSH8849X\"\n",
+                false,
+                true,
+                vec![],
+            ),
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            fs::write(root.join("options.ini"), options)?;
+            if !env.is_empty() {
+                fs::write(root.join("env.ini"), env)?;
+            }
+            let (cfg, report) = migrate_from_legacy(root, false)?;
+            let case = format!("options={options:?} env={env:?}");
+            assert_eq!(cfg.addons.ultimate_edition, ultimate, "{case}");
+            assert_eq!(cfg.addons.vice_city_pack, vice_city, "{case}");
+            assert_eq!(cfg.addons.extra_ids, extras, "{case}");
+            assert!(
+                !cfg.overrides
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("LARP_OWNED")),
+                "{case}"
+            );
+            assert_eq!(
+                cfg.overrides.get("LARP_CUSTOM_FLAG").map(String::as_str),
+                env.contains("LARP_CUSTOM_FLAG").then_some("hello"),
+                "{case}"
+            );
+            assert!(report.migrated_keys.iter().any(|k| k == "addons"), "{case}");
+            assert!(frontier::owned_override(&cfg).is_none(), "{case}");
+            let mut owned = Vec::new();
+            if ultimate {
+                owned.push(ADDON_ULTIMATE_EDITION.to_owned());
+            }
+            if vice_city {
+                owned.push(ADDON_VICE_CITY_PACK.to_owned());
+            }
+            owned.extend(extras.iter().map(|id| id.to_string()));
+            assert_eq!(cfg.owned_addon_ids(), owned, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_preserves_explicit_aim_vignette_and_omits_when_absent() -> Result<()> {
+        assert!(!is_dead_option_key("aim_vignette"));
+        for (ini_body, expected) in [
+            ("aim_vignette = off\n", Some(TomlValue::Bool(false))),
+            ("aim_vignette = 0\n", Some(TomlValue::Bool(false))),
+            ("aim_vignette = on\n", Some(TomlValue::Bool(true))),
+            ("vignette = off\n", None),
+        ] {
+            let d = tempfile::tempdir()?;
+            fs::write(d.path().join("options.ini"), ini_body)?;
+            let (cfg, report) = migrate_if_needed(d.path())?;
+            let actual = cfg
+                .extra_keys
+                .get("graphics")
+                .and_then(|g| g.get("aim_vignette"))
+                .cloned();
+            assert_eq!(actual, expected, "ini={ini_body:?}");
+            assert_eq!(
+                report
+                    .migrated_keys
+                    .iter()
+                    .any(|k| k == "graphics.aim_vignette"),
+                expected.is_some(),
+                "ini={ini_body:?}"
+            );
+            let serialized = fs::read_to_string(d.path().join("lmb.toml"))?;
+            assert_eq!(
+                serialized.contains("aim_vignette"),
+                expected.is_some(),
+                "ini={ini_body:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_and_legacy_upscaler_modes_survive_the_quality_default() -> Result<()> {
+        for (legacy, mode) in [
+            ("performance", "perf"),
+            ("balanced", "balanced"),
+            ("native", "native"),
+        ] {
+            let existing = tempfile::tempdir()?;
+            let lmb = existing.path().join("lmb.toml");
+            let saved = format!("[graphics]\nupscaler_mode = \"{mode}\"\n");
+            fs::write(&lmb, &saved)?;
+            let (cfg, report) = migrate_if_needed(existing.path())?;
+            assert!(!report.migrated, "{mode}");
+            assert_eq!(cfg.graphics.upscaler_mode, mode);
+            assert_eq!(fs::read_to_string(&lmb)?, saved);
+
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            let title_id = discover::title_id(root, None);
+            let settings = root.join("data").join(title_id).join("settings.ini");
+            fs::create_dir_all(settings.parent().unwrap())?;
+            fs::write(&settings, format!("[picture]\nupscaler_mode = {legacy}\n"))?;
+            let (cfg, report) = migrate_if_needed(root)?;
+            assert!(report.migrated, "{legacy}");
+            assert_eq!(cfg.graphics.upscaler_mode, mode, "{legacy}");
+            assert_eq!(
+                store::load_lmb(root)?.graphics.upscaler_mode,
+                mode,
+                "{legacy}"
+            );
+        }
+        Ok(())
+    }
+
+    fn stored_sync_interval(root: &Path) -> Result<Option<larp_settings_core::toml::LmbValue>> {
+        let text = fs::read_to_string(root.join("lmb.toml"))?;
+        let (doc, _) = larp_settings_core::toml::LmbDoc::parse_with_issues(&text);
+        assert_eq!(
+            doc.get("display", "vsync"),
+            Some(&larp_settings_core::toml::LmbValue::Bool(true)),
+            "{text}"
+        );
+        assert!(
+            doc.get("graphics.game", "sync_interval").is_none(),
+            "{text}"
+        );
+        Ok(doc.get("display", "sync_interval").cloned())
+    }
+
+    #[test]
+    fn vsync_on_never_gains_a_zero_sync_interval_through_migrate_save_or_preset() -> Result<()> {
+        use larp_settings_core::toml::LmbValue;
+        for (saved, kept) in [
+            ("[display]\nvsync = true\n", None),
+            (
+                "[display]\nvsync = true\nsync_interval = 2\n",
+                Some(LmbValue::Int(2)),
+            ),
+            ("[display]\nvsync = true\nsync_interval = 0\n", None),
+            (
+                "[display]\nvsync = true\n[graphics.game]\nsync_interval = \"0\"\n",
+                None,
+            ),
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            fs::write(root.join("lmb.toml"), saved)?;
+
+            let (mut cfg, _) = migrate_if_needed(root)?;
+            assert_eq!(stored_sync_interval(root)?, kept, "migrate {saved}");
+
+            cfg.display.hdr = true;
+            store::save_lmb(root, &cfg, "")?;
+            assert_eq!(stored_sync_interval(root)?, kept, "save {saved}");
+
+            let mut cfg = store::load_lmb(root)?;
+            cfg.apply_profile("ps5-pro")?;
+            store::save_lmb(root, &cfg, "")?;
+            assert_eq!(stored_sync_interval(root)?, kept, "preset {saved}");
+
+            let reloaded = store::load_lmb(root)?;
+            assert!(reloaded.display.vsync && reloaded.display.hdr, "{saved}");
+            assert_eq!(
+                reloaded.display.sync_interval,
+                if kept.is_some() { 2 } else { 0 },
+                "{saved}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_sync_interval_back_to_zero_removes_it_instead_of_forcing_vsync_off() -> Result<()> {
+        use larp_settings_core::toml::LmbValue;
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::write(root.join("lmb.toml"), "[display]\nvsync = true\n")?;
+        let (mut cfg, _) = migrate_if_needed(root)?;
+        cfg.display.sync_interval = 2;
+        store::save_lmb(root, &cfg, "")?;
+        assert_eq!(stored_sync_interval(root)?, Some(LmbValue::Int(2)));
+
+        let mut cfg = store::load_lmb(root)?;
+        cfg.display.sync_interval = 0;
+        store::save_lmb(root, &cfg, "")?;
+        assert_eq!(stored_sync_interval(root)?, None);
+
+        let mut cfg = store::load_lmb(root)?;
+        cfg.edit_document(|doc| doc.set("display", "sync_interval", LmbValue::Int(0)));
+        store::save_lmb(root, &cfg, "")?;
+        assert_eq!(stored_sync_interval(root)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_options_ini_with_vsync_migrates_without_a_zero_sync_interval() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::write(root.join("options.ini"), "vsync = on\n")?;
+        let (cfg, report) = migrate_if_needed(root)?;
+        assert!(report.migrated);
+        assert!(cfg.display.vsync);
+        assert_eq!(stored_sync_interval(root)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_balanced_upscaling_and_overrides_survive_load_save_and_preset_switch() -> Result<()>
+    {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let saved = "[graphics]\nupscaler_mode = \"balanced\"\n[overrides]\nLARP_TEXTURE_BIAS = \"nvidia\"\n";
+        fs::write(root.join("lmb.toml"), saved)?;
+        let (mut cfg, _) = migrate_if_needed(root)?;
+        assert_eq!(cfg.graphics.upscaler_mode, "balanced");
+        cfg.display.hdr = true;
+        store::save_lmb(root, &cfg, "")?;
+        let reloaded = store::load_lmb(root)?;
+        assert_eq!(reloaded.graphics.upscaler_mode, "balanced");
+        assert_eq!(reloaded.overrides["LARP_TEXTURE_BIAS"], "nvidia");
+
+        let mut cfg = reloaded;
+        cfg.apply_profile("ps5-pro")?;
+        store::save_lmb(root, &cfg, "")?;
+        assert_eq!(
+            store::load_lmb(root)?.overrides["LARP_TEXTURE_BIAS"],
+            "nvidia"
+        );
         Ok(())
     }
 
     #[test]
     fn migration_preserves_only_explicit_shortcut_choices() -> Result<()> {
         for (legacy, expected) in [
-            ("", "stick_clicks"),
-            ("pad_first_person = default", "stick_clicks"),
+            ("", "off"),
+            ("pad_first_person = default", "off"),
+            ("pad_first_person = square_dpad_down", "square_dpad_down"),
             ("pad_first_person = Off", "off"),
+            ("pad_first_person = stick_clicks", "stick_clicks"),
             ("pad_first_person = steam_grip", "steam_grip"),
         ] {
             let d = tempfile::tempdir()?;
@@ -1383,6 +1824,119 @@ dlc_old = 1
         let notice2 = check_and_quarantine_shader_replace(root, "v0.7.0")?.unwrap();
         assert_eq!(notice2.dxil_count, 2);
         assert!(notice2.reason.contains("unlisted"));
+        Ok(())
+    }
+
+    #[test]
+    fn shader_replace_accepts_v08_sealed_packs_and_quarantines_other_series() -> Result<()> {
+        let pack = |tag: &str| {
+            serde_json::json!({"schema":1,"release":tag,"version":tag,
+                "compat_version":tag,"files":{"abc123.dxil":"sha"}})
+        };
+        let setup = |manifest: Option<serde_json::Value>| -> Result<tempfile::TempDir> {
+            let d = tempfile::tempdir()?;
+            let sr = d.path().join("bin/shader-replace");
+            fs::create_dir_all(&sr)?;
+            fs::write(sr.join("abc123.dxil"), b"dxil")?;
+            if let Some(m) = manifest {
+                fs::write(sr.join("MANIFEST.json"), serde_json::to_vec(&m)?)?;
+            }
+            Ok(d)
+        };
+
+        for (pack_tag, runtime) in [
+            ("v0.8.0", "v0.8.0"),
+            ("v0.8.0", "v0.8.1"),
+            ("v0.8.1", "v0.8.0"),
+            ("v0.8.0-rc1", "v0.8.0"),
+            ("v0.7.1", "v0.7.0"),
+        ] {
+            let d = setup(Some(pack(pack_tag)))?;
+            assert!(
+                check_and_quarantine_shader_replace(d.path(), runtime)?.is_none(),
+                "{pack_tag} pack on {runtime} runtime must be kept"
+            );
+            assert!(d.path().join("bin/shader-replace/abc123.dxil").is_file());
+        }
+
+        let mut mixed = pack("v0.8.0");
+        mixed["compat_version"] = "v0.7.0".into();
+        for (manifest, runtime) in [
+            (Some(pack("v0.7.0")), "v0.8.0"),
+            (Some(pack("v0.8.0")), "v0.7.0"),
+            (Some(pack("v0.6.3")), "v0.8.0"),
+            (Some(pack("v0.9.0")), "v0.8.0"),
+            (Some(pack("v0.8.0")), "v0.9.0"),
+            (Some(pack("v0.8.0")), "v0.6.3"),
+            (Some(mixed), "v0.8.0"),
+            (None, "v0.8.0"),
+        ] {
+            let label = format!("{manifest:?} on {runtime}");
+            let d = setup(manifest)?;
+            let notice = check_and_quarantine_shader_replace(d.path(), runtime)?
+                .unwrap_or_else(|| panic!("{label} must quarantine"));
+            assert_eq!(notice.dxil_count, 1, "{label}");
+            assert!(!d.path().join("bin/shader-replace").exists(), "{label}");
+            assert!(
+                notice.quarantined_to.join("abc123.dxil").is_file(),
+                "{label}"
+            );
+        }
+
+        let d = setup(Some(pack("v0.8.0")))?;
+        fs::write(d.path().join("bin/shader-replace/old_v07.dxil"), b"stale")?;
+        let notice = check_and_quarantine_shader_replace(d.path(), "v0.8.0")?.unwrap();
+        assert_eq!(notice.dxil_count, 2);
+        assert!(notice.reason.contains("unlisted"), "{}", notice.reason);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_settings_resolution_exceeding_primary_monitor_resets_to_match_monitor() -> Result<()>
+    {
+        let hw_1440p = discover::Hardware {
+            monitors: vec![discover::MonitorInfo {
+                index: 1,
+                device: r"\\.\DISPLAY1".into(),
+                name: "Primary 1440p".into(),
+                width: 2560,
+                height: 1440,
+                refresh: 144,
+                primary: true,
+                hdr_capable: Some(false),
+            }],
+            ..Default::default()
+        };
+
+        // 4K settings.ini on a 1440p monitor resets to match_monitor with a migration warning,
+        // and retired frame_generator=skodar migrates to dlss.
+        let d1 = tempfile::tempdir()?;
+        fs::create_dir_all(d1.path().join("data/1234ABCD"))?;
+        fs::write(
+            d1.path().join("data/1234ABCD/settings.ini"),
+            "[picture]\nresolution = 3840x2160\nframe_generator = skodar\n",
+        )?;
+        let (cfg1, rep1) = migrate_from_legacy_with_hardware(d1.path(), false, Some(&hw_1440p))?;
+        assert_eq!(cfg1.display.resolution, "match_monitor");
+        assert_eq!(cfg1.graphics.frame_generator, "dlss");
+        assert!(
+            rep1.warnings.iter().any(|w| w.contains("3840x2160")
+                && w.contains("2560x1440")
+                && w.contains("match_monitor")),
+            "{:?}",
+            rep1.warnings
+        );
+
+        // 1080p settings.ini on a 1440p monitor is preserved as 1920x1080.
+        let d2 = tempfile::tempdir()?;
+        fs::create_dir_all(d2.path().join("data/1234ABCD"))?;
+        fs::write(
+            d2.path().join("data/1234ABCD/settings.ini"),
+            "[picture]\nresolution = 1920x1080\n",
+        )?;
+        let (cfg2, rep2) = migrate_from_legacy_with_hardware(d2.path(), false, Some(&hw_1440p))?;
+        assert_eq!(cfg2.display.resolution, "1920x1080");
+        assert!(!rep2.warnings.iter().any(|w| w.contains("match_monitor")));
         Ok(())
     }
 }

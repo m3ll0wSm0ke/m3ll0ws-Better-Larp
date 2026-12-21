@@ -68,13 +68,14 @@ pub(crate) struct Shader {
     pub(crate) flicker_foliage: bool,
     pub(crate) flicker_transform: bool,
     container: catalog::ContainerBytes,
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Option<Box<Translated>>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement (490597c safeguard).
     unreplaced: OnceLock<Option<Box<Translated>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Box<Translated>>>,
     rr_strip: OnceLock<Option<Box<Translated>>>,
+    rr_raw: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -145,6 +146,7 @@ fn shader_hashed(
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
                 rr_strip: OnceLock::new(),
+                rr_raw: OnceLock::new(),
             })
         })
         .clone()
@@ -182,6 +184,7 @@ enum TranslationKind {
     Base,
     Quad,
     RrStrip(larp_shader::emit::RrRtBlend),
+    RrRaw(larp_shader::emit::RrRaw),
 }
 
 impl TranslationKind {
@@ -194,6 +197,7 @@ impl TranslationKind {
             Self::Base => larp_shader::emit::translate(container),
             Self::Quad => larp_shader::emit::translate_quad_masked(container),
             Self::RrStrip(blend) => larp_shader::emit::translate_rr_stripped(container, blend),
+            Self::RrRaw(raw) => larp_shader::emit::translate_rr_raw(container, raw),
         }
     }
 
@@ -202,6 +206,7 @@ impl TranslationKind {
             Self::Base => crate::shader_cache::host_shader(container),
             Self::Quad => crate::shader_cache::host_shader_quad_masked(container),
             Self::RrStrip(blend) => crate::shader_cache::host_shader_rr_stripped(container, blend),
+            Self::RrRaw(raw) => crate::shader_cache::host_shader_rr_raw(container, raw),
         }
     }
 }
@@ -431,18 +436,35 @@ impl Translated {
 /// Root-budget translations made under explicit TLS overrides stay resident.
 type RootBudgetShaders = Mutex<HashMap<[u8; 32], Option<Arc<Translated>>>>;
 static WITHOUT_ULDC: OnceLock<RootBudgetShaders> = OnceLock::new();
+/// Pure-native zero-GS `TOPO(19)` (`rect_list_ms` / `rect_expand_vs`) shader cache.
+static RECT_VARIANTS: OnceLock<RootBudgetShaders> = OnceLock::new();
 
+#[cfg(test)]
 fn parse_shed_dxil(value: Option<&str>, ram_gib: Option<u64>) -> bool {
+    parse_shed_dxil_with_low_memory(value, None, ram_gib)
+}
+
+fn parse_shed_dxil_with_low_memory(value: Option<&str>, low_memory: Option<&str>, ram_gib: Option<u64>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "yes" | "true") => true,
         Some("0" | "off" | "no" | "false") => false,
-        _ => ram_gib.is_some_and(|ram| ram <= 24),
+        _ => match low_memory.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "yes" | "true") => true,
+            Some("0" | "off" | "no" | "false") => false,
+            _ => ram_gib.is_some_and(|ram| ram <= 24),
+        },
     }
 }
 
 fn shed_dxil_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_shed_dxil(std::env::var("LARP_SHED_DXIL").ok().as_deref(), make::total_ram_gib()))
+    *ENABLED.get_or_init(|| {
+        parse_shed_dxil_with_low_memory(
+            std::env::var("LARP_SHED_DXIL").ok().as_deref(),
+            std::env::var("LARP_LOW_MEMORY").ok().as_deref(),
+            make::total_ram_gib(),
+        )
+    })
 }
 
 fn start_post_warmup() {
@@ -497,7 +519,7 @@ fn shed_dxil() {
         if let Some(Some(translated)) = shader.translated.get() {
             inspect(translated, true);
         }
-        for cell in [&shader.unreplaced, &shader.quad, &shader.rr_strip] {
+        for cell in [&shader.unreplaced, &shader.quad, &shader.rr_strip, &shader.rr_raw] {
             if let Some(Some(translated)) = cell.get() {
                 inspect(translated, false);
             }
@@ -654,10 +676,11 @@ impl Shader {
                     if !t.replaced {
                         t.seal_dxil(self.container.is_empty());
                     }
-                    t
+                    Box::new(t)
                 })
             },
         )
+        .map(Box::as_ref)
     }
 
     /// Only a fully declared replacement can avoid the translator. Probe the
@@ -784,6 +807,53 @@ impl Shader {
         made
     }
 
+    /// Cache key for a pure-native zero-GS `TOPO(19)` vertex shader translation.
+    pub(crate) fn translated_rect_cache_key(
+        hash: &str,
+        mode: larp_shader::emit::RectTransform,
+        ps_cache_hash: u64,
+    ) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"larp-zero-gs-rect-v1");
+        h.update(hash.as_bytes());
+        h.update(&[match mode {
+            larp_shader::emit::RectTransform::MeshShader => 1,
+            larp_shader::emit::RectTransform::ExpandTriangles => 2,
+        }]);
+        h.update(&ps_cache_hash.to_le_bytes());
+        *h.finalize().as_bytes()
+    }
+
+    /// Pure-native zero-GS `TOPO(19)` translation of this vertex shader (`ms_6_6`
+    /// or `vs_6_6`), cached per `(vs_hash, mode, ps_flat_and_primid_hash)`.
+    pub(crate) fn translated_rect(
+        &self,
+        ps_dxil: Option<&[u8]>,
+        mode: larp_shader::emit::RectTransform,
+    ) -> Option<Arc<Translated>> {
+        if self.stage != "vertex" || self.container.is_empty() {
+            return None;
+        }
+        let ps_info = larp_shader::emit::inspect_ps_for_rect(ps_dxil).ok()?;
+        let key = Self::translated_rect_cache_key(&self.hash, mode, ps_info.cache_hash());
+        let map = RECT_VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return cached.clone();
+        }
+        let made = (|| -> Option<Arc<Translated>> {
+            use larp_shader::{Container, FourCC};
+            let c = Container::parse(&self.container).ok()?;
+            let dxil_part = c.part(FourCC::DXIL)?;
+            let programs = larp_shader::native_programs(dxil_part.data).ok()?;
+            let host = larp_shader::emit::translate_rect_list(&self.container, ps_dxil, mode).ok()?;
+            let mut t = native_half(host, programs);
+            t.seal_dxil(true);
+            Some(Arc::new(t))
+        })();
+        map.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
+        made
+    }
+
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
@@ -824,7 +894,7 @@ impl Shader {
 
     pub(crate) fn rr_strip(&self) -> Option<larp_shader::emit::RrStrip> {
         let hash = u64::from_str_radix(&self.hash, 16).ok()?;
-        larp_shader::emit::rr_strip(hash, larp_shader::emit::rr_rt_blend())
+        larp_shader::emit::rr_strip(hash, rr_rt_blend())
     }
 
     pub(crate) fn rr_strip_translated(&self) -> Option<&Translated> {
@@ -834,7 +904,7 @@ impl Shader {
             }
             self.rr_strip()?;
             let zone = larp_tracy::zone!("shader translation (rr strip variant)", "{}", self.hash);
-            let done = translate_for(&self.container, TranslationKind::RrStrip(larp_shader::emit::rr_rt_blend()), false);
+            let done = translate_for(&self.container, TranslationKind::RrStrip(rr_rt_blend()), false);
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -847,6 +917,58 @@ impl Shader {
                 }
             }
         }).map(Box::as_ref)
+    }
+
+    pub(crate) fn rr_raw_program(&self) -> Option<u64> {
+        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
+        larp_shader::emit::rr_raw(hash).then_some(hash)
+    }
+
+    pub(crate) fn rr_raw_wanted(&self) -> Option<u64> {
+        raw_program_when(crate::rrraw::state::preparing(), || self.rr_raw_program())
+    }
+
+    pub(crate) fn rr_raw_translated(&self) -> Option<&Translated> {
+        timed(&self.rr_raw, || self.rr_raw_translated_for(crate::rrraw::state::boot_keep())).map(Box::as_ref)
+    }
+
+    pub(crate) fn rr_raw_translated_for(&self, keep: u16) -> Option<Box<Translated>> {
+        if self.container.is_empty() {
+            return None;
+        }
+        self.rr_raw_program()?;
+        let zone = larp_tracy::zone!("shader translation (rr raw variant)", "{}", self.hash);
+        let done = translate_for(&self.container, TranslationKind::RrRaw(larp_shader::emit::RrRaw { keep }), false);
+        drop(zone);
+        match done {
+            Ok(mut t) => {
+                t.seal_dxil(false);
+                Some(Box::new(t))
+            }
+            Err(e) => {
+                tracing::warn!(hash = %self.hash, keep, error = %e, "rr raw variant: does not translate, the stock program stays bound");
+                None
+            }
+        }
+    }
+}
+
+fn raw_program_when(preparing: bool, program: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    if preparing { program() } else { None }
+}
+
+/// Parses runtime `LARP_RR_RT_BLEND` policy (delegates to `larp-shader`, default `RrRtBlend::Off`).
+#[cfg(test)]
+pub(crate) fn parse_runtime_rr_rt_blend(value: Option<&str>) -> larp_shader::emit::RrRtBlend {
+    larp_shader::emit::parse_rr_rt_blend(value)
+}
+
+/// The legacy denoiser override must yield before Beer RR prepares its pipelines.
+pub(crate) fn rr_rt_blend() -> larp_shader::emit::RrRtBlend {
+    if crate::rrraw::requested() || crate::rrraw::armed() {
+        larp_shader::emit::RrRtBlend::Off
+    } else {
+        larp_shader::emit::rr_rt_blend()
     }
 }
 
@@ -926,7 +1048,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         packed_shifts: true,
     };
     shader.seal_dxil(true);
-    let _ = translated.set(Some(shader));
+    let _ = translated.set(Some(Box::new(shader)));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
@@ -940,6 +1062,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
         rr_strip: OnceLock::new(),
+        rr_raw: OnceLock::new(),
     }))
 }
 
@@ -1114,6 +1237,8 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Lazy `RectMode::GeometryShader` fallback for indexed or misaligned `TOPO(19)` draws.
+    rect_gs: OnceLock<Box<host::HostPipeline>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
     /// One of its shaders is in `LARP_SKIP_PIPELINES` ([`skipped_shader`]),
@@ -1139,6 +1264,16 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+/// Thread builder configured with the same stack size policy as pipeline
+/// worker threads (translator threads may compile a pipeline on demand).
+pub(crate) fn worker_builder() -> std::thread::Builder {
+    let mut builder = std::thread::Builder::new();
+    if let Some(stack) = make::worker_stack() {
+        builder = builder.stack_size(stack);
+    }
+    builder
+}
+
 pub(crate) fn bound(this: This) {
     if this.is_null() {
         return;
@@ -1218,6 +1353,27 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Lazy `RectMode::GeometryShader` fallback for a `RECTANGLES` (`TOPO(19)`)
+/// pipeline when an indexed draw (possible arbitrary IB permutation) or
+/// misaligned `ExpandTriangles` draw hits a zero-GS rect pipeline.
+pub(crate) fn rect_gs_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if let Some(existing) = p.rect_gs.get() {
+        return Some(existing);
+    }
+    let made = host::HostPipeline::make_with_zero_gs(
+        &p.shaders,
+        p.host.graphics.as_deref(),
+        false,
+        false,
+    )?;
+    let _ = p.rect_gs.set(Box::new(made));
+    p.rect_gs.get().map(|b| &**b)
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -1273,6 +1429,12 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+pub(crate) fn captures_rr_surfaces(this: This) -> bool {
+    !this.is_null() && pipeline(this).shaders.first()
+        .and_then(|shader| u64::from_str_radix(&shader.hash, 16).ok())
+        .is_some_and(crate::rrraw::guides::surfaces::captures)
 }
 
 /// Whether `this`'s first stage is the program `hash` (16 lower-case hex digits).
@@ -1413,6 +1575,7 @@ fn hand_out(
         packet: [0; 8],
         host,
         quad,
+        rect_gs: OnceLock::new(),
         builder,
         skipped,
         dof_action,
@@ -1612,6 +1775,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+#[cfg(test)]
+pub(crate) use blobs::name_with_hdr as test_blob_name_with_hdr;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
@@ -1644,7 +1809,7 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
-pub use created::seed_pipelines;
+pub use created::{read_shader_containers, seed_pipelines};
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
@@ -1677,11 +1842,17 @@ pub(crate) fn prepare_host() {
 }
 
 /// At the end of a run: the pipelines' blobs still queued are written
-/// (`blobs::end`), and the title's creations the lists on disk lack
-/// (`created::save`).
+/// (`blobs::end`), the title's creations the lists on disk lack
+/// (`created::save`), and the shader translation packfile is flushed
+/// (`shader_cache::flush`).
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    save_pipeline_cache_with_timeout(crate::shader_cache::EXIT_FLUSH_TIMEOUT);
+}
+
+pub(crate) fn save_pipeline_cache_with_timeout(timeout: std::time::Duration) {
+    blobs::end_with_timeout(timeout);
+    let _ = blobs::save_created_timeout(timeout);
+    let _ = crate::shader_cache::flush_timeout(timeout);
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
@@ -1806,7 +1977,7 @@ pub(crate) fn test_indirect_split_compute_pipeline(
 ) -> TestPipeline {
     translated.seal_dxil(true);
     let translated_lock = OnceLock::new();
-    let _ = translated_lock.set(Some(translated));
+    let _ = translated_lock.set(Some(Box::new(translated)));
     let shader = Arc::new(Shader {
         stage: "compute",
         hash: hash.to_owned(),
@@ -1819,6 +1990,7 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
         rr_strip: OnceLock::new(),
+        rr_raw: OnceLock::new(),
     });
     let host = host::HostPipeline::test_indirect_split_compute(shader.clone(), plan, (0, 0));
     let shaders = vec![shader];
@@ -1830,10 +2002,69 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         bound: std::sync::atomic::AtomicBool::new(true),
         host: pending,
         quad: OnceLock::new(),
+        rect_gs: OnceLock::new(),
         builder: false,
         skipped: false,
         dof_action: crate::dof::Action::Keep,
     }))
+}
+
+#[cfg(test)]
+mod rr_raw_gate_tests {
+    use super::*;
+
+    fn named(hash: &str) -> Shader {
+        Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            cull: false,
+            shadow: false,
+            flicker_foliage: false,
+            flicker_transform: false,
+            container: catalog::ContainerBytes::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+            rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn rr_raw_unset_flag_prepares_no_sibling_for_the_five_programs() {
+        assert!(!crate::rrraw::state::preparing(), "the test process runs with LARP_RR_RAW unset");
+        for program in crate::rrraw::state::PROGRAMS {
+            let shader = named(&format!("{program:016x}"));
+            assert_eq!(shader.rr_raw_program(), Some(program), "the flag would change this program");
+            assert_eq!(shader.rr_raw_wanted(), None, "{program:016x}");
+            assert!(shader.rr_raw.get().is_none(), "{program:016x}: nothing is translated for it");
+        }
+        assert_eq!(named("4031c6c05fa7ec48").rr_raw_program(), None, "the plain resolve has no raw program");
+        assert_eq!(crate::rrraw::frame_token(), crate::rrraw::state::Token::STOCK);
+    }
+
+    #[test]
+    fn rr_raw_unset_flag_is_read_before_any_stage_hash_is_parsed() {
+        assert_eq!(raw_program_when(false, || panic!("a boot that prepares nothing parses no stage hash")), None);
+        let parsed = std::cell::Cell::new(0);
+        let program = || {
+            parsed.set(parsed.get() + 1);
+            Some(crate::rrraw::state::OPAQUE)
+        };
+        assert_eq!(raw_program_when(true, program), Some(crate::rrraw::state::OPAQUE), "the control: a preparing boot parses it");
+        assert_eq!(parsed.get(), 1);
+    }
+
+    #[test]
+    fn rr_raw_programs_have_no_strip_variant_a_stock_frame_could_lose() {
+        use larp_shader::emit::{RrRtBlend, rr_strip};
+        for blend in [RrRtBlend::Off, RrRtBlend::Strip(0.5), RrRtBlend::Raw] {
+            for program in crate::rrraw::state::PROGRAMS {
+                assert_eq!(rr_strip(program, blend), None, "{program:016x} under {blend:?}");
+            }
+        }
+        assert!(rr_strip(0x71883e40620a567a, RrRtBlend::Strip(0.5)).is_some(), "the control: a strip program has one");
+    }
 }
 
 #[cfg(test)]
@@ -1959,6 +2190,10 @@ pub(crate) mod shed_tests {
         assert!(!parse_shed_dxil(None, None));
         assert!(parse_shed_dxil(Some("1"), Some(64)));
         assert!(!parse_shed_dxil(Some(" false "), Some(8)));
+        assert!(!parse_shed_dxil_with_low_memory(None, Some("0"), Some(16)));
+        assert!(parse_shed_dxil_with_low_memory(None, Some("1"), Some(64)));
+        assert!(parse_shed_dxil_with_low_memory(None, None, Some(16)));
+        assert!(!parse_shed_dxil_with_low_memory(Some("0"), Some("1"), Some(8)));
         let path = fixture("variants");
         for variant in ["primary", "unreplaced", "quad", "canonical", "uldc"] {
             let code = variant.as_bytes();
@@ -2051,4 +2286,59 @@ pub(crate) mod shed_tests {
         let pending = make::Pending::new(Vec::new(), None);
         assert!(!make::is_ready(&pending));
     }
+    #[test]
+    fn beer_rr_takes_precedence_over_an_explicit_legacy_blend() {
+        use larp_shader::emit::RrRtBlend;
+
+        const CASE: &str = "LARP_TEST_RAW_BLEND_POLICY";
+        let Ok(case) = std::env::var(CASE) else {
+            for raw in ["off", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CASE, raw)
+                    .env("LARP_RR_RAW", raw)
+                    .env("LARP_RR_RAW_TITLE", "beer")
+                    .env("LARP_RR_RT_BLEND", "on")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            }
+            return;
+        };
+        let expected = if case == "1" { RrRtBlend::Off } else { RrRtBlend::Strip(0.0) };
+        assert_eq!(super::rr_rt_blend(), expected);
+    }
+
+    #[test]
+    fn runtime_rr_rt_blend_defaults_to_off_and_preserves_explicit_opt_ins() {
+        use larp_shader::emit::{RrRtBlend, rr_strip};
+        const RT_OPAQUE_HASHES: [u64; 3] = [0x7188_3e40_620a_567a, 0x6338_1c32_50b2_87fa, 0xff6f_df23_ce0b_9048];
+        for off in [None, Some(""), Some("  "), Some("default"), Some("AUTO"), Some("off"), Some("stock"), Some("1"), Some("0.999"), Some("bogus"), Some("NaN"), Some("inf")] {
+            let parsed = super::parse_runtime_rr_rt_blend(off);
+            assert_eq!(parsed, RrRtBlend::Off, "{off:?}");
+            for h in RT_OPAQUE_HASHES {
+                // With stock Off, zero stripped sibling PSOs are compiled or bound.
+                assert_eq!(rr_strip(h, parsed), None, "{off:?} {h:016x}");
+            }
+        }
+        for (raw, expected) in [
+            ("on", RrRtBlend::Strip(0.0)),
+            ("STRIP", RrRtBlend::Strip(0.0)),
+            (" 0.5 ", RrRtBlend::Strip(0.5)),
+            ("0.995", RrRtBlend::Strip(0.99)),
+            ("raw", RrRtBlend::Raw),
+            ("BYPASS", RrRtBlend::Raw),
+            ("0", RrRtBlend::Raw),
+            ("-0.5", RrRtBlend::Raw),
+        ] {
+            let parsed = super::parse_runtime_rr_rt_blend(Some(raw));
+            assert_eq!(parsed, expected, "{raw}");
+            for h in RT_OPAQUE_HASHES {
+                let strip = rr_strip(h, parsed).expect("explicit opt-in must resolve RR strip");
+                assert!(strip.engaged(parsed, true, true), "{raw} {h:016x}");
+                assert!(!strip.engaged(RrRtBlend::Off, true, true), "{raw} {h:016x}");
+            }
+        }
+    }
+
 }

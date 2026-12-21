@@ -85,7 +85,7 @@ $runtimeOn = @('LARP_RT_OWN_COMPACTION', 'LARP_TABLE_MEMO', 'LARP_BUDGET_ZERO_AT
     'LARP_TEXEVENTS_OURS_ASYNC', 'LARP_MIPS_FAST_EMPTY_DRAIN',
     'LARP_DSTORAGE_FAST_EMPTY_PROBE', 'LARP_DSTORAGE_SKIP_EMPTY_WAKE',
     'LARP_DRAW_BORROW_FED',
-    'LARP_DSTORAGE_LOW_IO_PRIO', 'LARP_LIGHTING_SPLIT_4WAY', 'LARP_PSO_IDLE_HYDRATE',
+    'LARP_DSTORAGE_LOW_IO_PRIO', 'LARP_PSO_IDLE_HYDRATE',
     'LARP_HOST_BOUNDED_REAP', 'LARP_REGIONS_SEQLOCK', 'LARP_WCDEMAND_FAST',
     'LARP_PACKFILE_CACHE', 'LARP_DEFERRED_DRAIN', 'LARP_XMEM_LAZY_COMMIT')
 $runtimeOff = @('LARP_DEEP_BARRIERS', 'LARP_CARD_CLOCK', 'LARP_COPY_MEMO', 'LARP_SENDPREP',
@@ -99,6 +99,7 @@ $runtimeNull = [ordered]@{
     LARP_SUBRENDER_WORKERS = '5'
     LARP_RECORDER_WORKERS = '6'
     LARP_SUBRENDER_CAP = '4'
+    LARP_LIGHTING_SPLIT_4WAY = '1'
 }
 $runtimeKeys = $runtimeOn + $runtimeOff + @($runtimeNull.Keys) + @('LARP_DISCARD_ZERO', 'LARP_PREWARM_TIER', 'LARP_SHADER_TUNE_JSON', 'LARP_SMT_POLICY',
     'LARP_GUEST_LARGE_PAGES', 'LARP_INFLATE_CACHE_MB', 'LARP_ASYNC_RESIDENT', 'LARP_RAM_TRIM', 'LARP_STACKS_AT_KILL', 'LARP_TITLE_WATCHDOG',
@@ -112,11 +113,11 @@ $envNames = @(
     'LARP_DS_TRIGGER_STRENGTH', 'LARP_DS_TRIGGERS', 'LARP_DS_HAPTICS',
     'LARP_DS_TRIGGER_RUMBLE', 'LARP_DS_LIGHTBAR', 'LARP_MFG_UNLOCKER',
     'LARP_DS_SPEAKER', 'LARP_DS_SPEAKER_GAIN_DB', 'LARP_DS_POLICE_RADIO',
-    'LARP_FLM3', 'LARP_SL_BUFFERS', 'LARP_FG_BACKEND', 'LARP_FRAME_WARP', 'LARP_FRAME_WARP_BACKEND',
+    'LARP_FLM3', 'LARP_SL_BUFFERS', 'LARP_FG_BACKEND', 'LARP_FG_CAMERA', 'LARP_FRAME_WARP', 'LARP_FRAME_WARP_BACKEND',
     'LARP_DISPLAY_MODE', 'LARP_RESOLUTION',
     'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE', 'LARP_UPSCALER', 'LARP_DLSS_RR_SCALE', 'LARP_AUDIO_DEVICE_MS',
     'LARP_AUDIO_PRIORITY', 'LARP_SKIP_PIPELINES',
-    'LARP_VIGNETTE', 'LARP_HDR_VIGNETTE',
+    'LARP_VIGNETTE', 'LARP_HDR_VIGNETTE', 'LARP_AIM_VIGNETTE',
     'LARP_CONTROLS', 'LARP_VSYNC', 'LARP_NO_TEARING', 'LARP_UNFOCUSED_FPS', 'LARP_OWNED',
     'LARP_FRAME_PACING', 'LARP_FRAME_PACING_FPS', 'LARP_FRAME_CAP', 'LARP_CORES', 'LARP_MIXED_INPUT', 'LARP_DOF',
     'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TTAS_SPIN_CAP', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_FRAME_GENERATOR', 'LARP_XESS_FG', 'LARP_MFG_UNLOCKER_DLL',
@@ -124,12 +125,17 @@ $envNames = @(
     'LARP_STREAMLINE_DIR', 'LARP_DLSS_PATH',
     'LARP_RR_DENOISER', 'LARP_DLSS_JITTER_32', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
     'LARP_BIND_PLAN', 'LARP_FRAME_RING_PAGES', 'LARP_FRAME_RING_PAGE_KB', 'LARP_DSP_SILENCE_SKIP',
-    'LARP_DSP_FAST', 'LARP_OPUS_CACHE', 'LARP_OPUS_CACHE_MB', 'LARP_SAFECOPY_VEX128', 'LARP_STAGED_MEMO',
+    'LARP_DSP_FAST', 'LARP_SAFECOPY_VEX128',
     'LARP_DESC_BATCH_32', 'LARP_CONST_RAW_SRV_CACHE', 'LARP_PLACED_WORDS_FAST', 'LARP_DSTORAGE_ZLIB_PERSIST',
-    'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB',
-    'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES', 'LARP_SYSDEP_WAIT_MODE',
-    'LARP_SPLIT_CARD', 'LARP_COPY_SLAB', 'LARP_COPY_SLAB_REUSE', 'LARP_COPY_SLAB_BINS',
-    'LARP_COPY_SLAB_BUDGET', 'LARP_BIND_SPARE_TRIM', 'LARP_NATIVE_SETTINGS'
+    'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB', 'LARP_DESC_WAIT_ON_ADDR',
+    'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES',
+    'LARP_DXCACHE_PROBE', 'LARP_OWNED_SLAB', 'LARP_BATCH_REMAKE', 'LARP_PLACED_BUFFER_FAST',
+    'LARP_STORE_PROVENANCE', 'LARP_TUPDATE_HLE', 'LARP_SYSDEP_WAIT_MODE', 'LARP_SYSDEP_SPIN_ITERS', 'LARP_ACHIEVEMENTS', 'LARP_OPT_FENCE_WAIT',
+    'LARP_DSTORAGE_STAGING_MB', 'LARP_TABLE_REUSE_V3', 'LARP_ASYNC_GAMESAVE',
+    'LARP_CARD_SUBHEAPS', 'LARP_OWNED_SLAB_BUDGET', 'LARP_TEXEVENT_THREADS', 'LARP_REBAR_UPLOADED',
+    'LARP_BIND_SPARE_TRIM',
+    'LARP_RR_HIT_FILTER', 'LARP_RR_HIT_SOURCE', 'LARP_DLSS_RR_MASK', 'LARP_RR_SANITIZE_COLOR',
+    'LARP_RR_PRESET', 'LARP_DLSS_RR_PRESET', 'LARP_RR_CAMERA_RH', 'LARP_PIPELINE_CACHE_DIR', 'LARP_SHADER_CERT'
 ) + $runtimeKeys + $audioInputKeys
 function Read-TestRuntime(
     [int64]$RamMb,
@@ -406,7 +412,7 @@ try {
             & $clear
             $options['mfg_unlocker'] = $setting
             [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", "frame_generator = $generator"))
-            Set-ControllerAndMfgEnvironment $options $binDir $gpuName (Get-MenuMfgUnlocker $fgIni)
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $overrides
         }
         try {
@@ -436,7 +442,7 @@ try {
             $env:LARP_MFG_UNLOCKER = '0'
             $options['mfg_unlocker'] = 'auto'
             [IO.File]::WriteAllLines($fgIni, @('frame_generation = 4x', 'frame_generator = default'))
-            Set-ControllerAndMfgEnvironment $options $binDir 'NVIDIA GeForce RTX 4090'
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 4090' $false $emptyOverrides
             Assert-Equal '0' $env:LARP_MFG_UNLOCKER
 
@@ -495,11 +501,7 @@ try {
             Assert-Equal '1' $env:LARP_MFG_UNLOCKER
             foreach ($gpuName in 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 4070') {
                 & $launchWith 'auto' '2x' 'default' $gpuName $emptyOverrides
-                Assert-Equal '1' $env:LARP_MFG_UNLOCKER
-                & $clear
-                $options['mfg_unlocker'] = 'auto'
-                Set-ControllerAndMfgEnvironment $options $binDir $gpuName '0'
-                Assert-Equal $null $env:LARP_MFG_UNLOCKER
+                Assert-Equal $null $env:LARP_MFG_UNLOCKER   # No Streamline runtime.
             }
 
             $null = New-Item -ItemType Directory -Force -Path $streamlineDir
@@ -523,6 +525,52 @@ try {
         }
     }
 
+    Test-Case 'External MFG auto requires saved 2x or higher Streamline DLSS' {
+        $binDir = Join-Path $temp 'mfg-streamline-gate'
+        $runtime = Join-Path $binDir 'streamline'
+        $null = New-Item -ItemType Directory -Force -Path $runtime
+        [IO.File]::WriteAllText((Join-Path $binDir 'winmm.dll'), '')
+        foreach ($file in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll') {
+            [IO.File]::WriteAllText((Join-Path $runtime $file), '')
+        }
+        $settings = Join-Path $temp 'mfg-streamline-gate.ini'
+        $options = (Read-TestOptions $bundled).Values
+        $overrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $names = 'LARP_FRAME_GENERATION', 'LARP_FRAME_GENERATOR', 'LARP_FG_BACKEND', 'LARP_MFG_UNLOCKER',
+            'LARP_MFG_UNLOCKER_DLL', 'LARP_STREAMLINE_DIR', 'LARP_DLSS_PATH', 'LARP_FRAME_WARP', 'LARP_XESS_FG'
+        $before = @{}
+        try {
+            foreach ($name in $names) {
+                $before[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $null)
+            }
+            foreach ($case in @(
+                @('off', 'dlss', 'streamline', $null),
+                @('1x', 'dlss', 'streamline', $null),
+                @('2x', 'fsr', 'streamline', $null),
+                @('2x', 'xess', 'streamline', $null),
+                @('2x', 'mvfg', 'streamline', $null),
+                @('2x', 'dlss', 'dlss_ngx', $null),
+                @('2x', 'dlss', 'streamline', '1'),
+                @('4x', 'default', '', '1')
+            )) {
+                $env:LARP_MFG_UNLOCKER = $null
+                $env:LARP_FRAME_GENERATOR = $null
+                $env:LARP_FG_BACKEND = $case[2]
+                [IO.File]::WriteAllLines($settings, @("frame_generation = $($case[0])", "frame_generator = $($case[1])"))
+                Set-FrameGenerationEnvironment $options $settings $binDir 'NVIDIA GeForce RTX 3080' $false $overrides
+                Assert-Equal $case[3] $env:LARP_MFG_UNLOCKER
+                Assert-Equal $null $env:LARP_FRAME_GENERATOR
+            }
+            $env:LARP_MFG_UNLOCKER = $null
+            $env:LARP_FRAME_GENERATION = 'off'
+            Set-FrameGenerationEnvironment $options $settings $binDir 'NVIDIA GeForce RTX 3080' $false $overrides
+            Assert-Equal $null $env:LARP_MFG_UNLOCKER
+        } finally {
+            foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+        }
+    }
+
     Test-Case 'MFG Unlocker auto leaves the unlocker off when Skodar is the frame generator, and on still turns it on' {
         $binDir = Join-Path $temp 'mfg-skodar-auto\bin'
         $fgIni = Join-Path $temp 'mfg-skodar-auto.ini'
@@ -536,7 +584,7 @@ try {
             & $clear
             $options['mfg_unlocker'] = $setting
             [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", "frame_generator = $generator"))
-            Set-ControllerAndMfgEnvironment $options $binDir $gpuName (Get-MenuMfgUnlocker $fgIni) (Get-ChosenFrameGenerator $fgIni)
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $emptyOverrides
         }
         try {
@@ -550,8 +598,6 @@ try {
                     Assert-Equal '1' $env:LARP_MFG_UNLOCKER
                     & $launchWith 'off' $multiplier 'skodar' $gpuName
                     Assert-Equal '0' $env:LARP_MFG_UNLOCKER
-                    & $launchWith 'auto' $multiplier 'default' $gpuName
-                    Assert-Equal '1' $env:LARP_MFG_UNLOCKER
                 }
             }
             & $clear
@@ -559,12 +605,11 @@ try {
             $options['mfg_unlocker'] = 'auto'
             [IO.File]::WriteAllLines($fgIni, @('frame_generation = 4x', 'frame_generator = default'))
             Assert-Equal 'skodar' (Get-ChosenFrameGenerator $fgIni)
-            Set-ControllerAndMfgEnvironment $options $binDir 'NVIDIA GeForce RTX 4070' '' (Get-ChosenFrameGenerator $fgIni)
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 4070' $false $emptyOverrides
             Assert-Equal $null $env:LARP_MFG_UNLOCKER
             & $clear
             Assert-Equal 'default' (Get-ChosenFrameGenerator $fgIni)
-            Assert-Equal $true ($launch.Extent.Text.Contains('(Get-MenuMfgUnlocker $gameIniPath) (Get-ChosenFrameGenerator $gameIniPath)'))
         } finally {
             & $clear
             Remove-Item -LiteralPath (Split-Path -Parent $binDir) -Recurse -Force -ErrorAction SilentlyContinue
@@ -698,14 +743,16 @@ try {
         $effects = $text.IndexOf("Add-Heading 'Effects'", $reset)
         $rt = $text.IndexOf("Add-Heading 'Ray tracing'", $game)
         Assert-Equal $true ($effects -gt $reset -and $effects -lt $rt)
-        $hidden = @('lumasharpen','vibrance','aim_vignette','lens_flare','letterbox','dark_edges','screen_overlay')
-        foreach ($key in $hidden + @('depth_of_field', 'vignette')) {
+        $hidden = @('lumasharpen','vibrance','lens_flare','letterbox','dark_edges','screen_overlay')
+        foreach ($key in $hidden + @('depth_of_field', 'vignette', 'aim_vignette')) {
             $choice = "Add-Choice '$key'"
             $at = $text.IndexOf($choice)
             Assert-Equal $at $text.LastIndexOf($choice)
-            if ($key -in 'depth_of_field', 'vignette') {
+            if ($key -in 'depth_of_field', 'vignette', 'aim_vignette') {
                 Assert-Equal $true ($at -gt $effects -and $at -lt $rt)
-                if ($key -eq 'vignette') {
+                if ($key -eq 'aim_vignette') {
+                    Assert-Equal $true ($at -gt $text.IndexOf("Add-Choice 'vignette'"))
+                } elseif ($key -eq 'vignette') {
                     Assert-Equal $true ($at -gt $text.IndexOf("Add-Choice 'depth_of_field'"))
                 } else {
                     Assert-Equal $true ($text.Substring($at, $rt - $at).Contains("'on' 'Off disables depth of field"))
@@ -817,9 +864,10 @@ try {
         $highEnd = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/High End PC.ini')
         foreach ($expected in @(
             'launcher.dlss_preset = default',
-            'launcher.rt_ultra = off',
+            'launcher.rr_raw = on',
+            'launcher.rt_ultra = crisp',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = auto',
+            'launcher.rr_rt_blend = off',
             'rr_mode = default',
             'rr_preset = default',
             'world_height_shadow_quality = default',
@@ -836,25 +884,31 @@ try {
             'launcher.resolution = monitor',
             'launcher.streamline = on',
             'launcher.dlss_preset = default',
-            'launcher.rt_ultra = off',
+            'launcher.rr_raw = on',
+            'launcher.rt_ultra = crisp',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = auto',
+            'launcher.rr_rt_blend = off',
             'launcher.weather_fix = on',
             'launcher.hair_tile_shadows = on',
             'launcher.aniso_16 = on',
+            'texture_streaming_quality = high',
             'resolution = default',
             'frame_rate = unlimited',
             'desired_fps = 30',
             'sync_interval = default',
             'upscaler = dlss-rr',
-            'upscaler_mode = quality',
+            'upscaler_mode = balanced',
             'rr_mode = default',
             'rr_preset = default',
             'bvh_quality = ultra',
             'global_illumination_quality = high',
             'reflection_quality = high',
             'directional_shadow_quality = high',
-            'local_shadow_quality = high',
+            'local_shadow_quality = medium',
+            'ped_max_texture_quality = ultra',
+            'ped_prop_max_texture_quality = ultra',
+            'weapon_max_texture_quality = high',
+            'max_tex_upgrades_per_frame = 20',
             'shadow_soft_shadows = high',
             'rt_directional_shadows = low',
             'vrs_enabled = off',
@@ -1065,7 +1119,7 @@ try {
         }
     }
 
-    Test-Case 'bundled presets start unlimited except Low-End and High End PC + PS5 Pro restore full shadow draw range while keeping RT sun shadows and VRS safe (#116)' {
+    Test-Case 'bundled presets start unlimited except Low-End and keep the configured shadow tiers, RT sun shadows and VRS (#116)' {
         foreach ($name in 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Default') {
             $rows = [IO.File]::ReadAllLines((Join-Path (Join-Path $Bin 'presets/launcher') "$name.ini"))
             Assert-Equal $true ($rows -ccontains 'frame_rate = unlimited')
@@ -1079,7 +1133,7 @@ try {
                 Assert-Equal $true ($rows -ccontains 'async_compute_enabled = off')
             } elseif ($name -eq 'PS5 Pro') {
                 Assert-Equal $true ($rows -ccontains 'directional_shadow_quality = high')
-                Assert-Equal $true ($rows -ccontains 'local_shadow_quality = high')
+                Assert-Equal $true ($rows -ccontains 'local_shadow_quality = medium')
                 Assert-Equal $true ($rows -ccontains 'shadow_soft_shadows = high')
                 Assert-Equal $true ($rows -ccontains 'rt_directional_shadows = low')
                 Assert-Equal $true ($rows -ccontains 'vrs_enabled = off')
@@ -1283,7 +1337,7 @@ try {
         }
     }
 
-    Test-Case 'PS5 Pro applies stock RT tuning alongside its explicit ray-tracing rows' {
+    Test-Case 'PS5 Pro enables Beer RR and Crisp with its explicit ray-tracing rows' {
         foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
             . (Get-TestFunction $launch $name)
         }
@@ -1297,8 +1351,28 @@ try {
         Write-GameSettings $gameIniPath ([ordered]@{ rt_dynamic_shadows = 'off'; rt_lod_light_shadows = 'off' })
         . (Get-TestStatement $launch '^if \(\$Profile\)')
         $rows = Read-GameSettings $gameIniPath
-        foreach ($key in 'rt_ultra', 'rt_experimental') { Assert-Equal 'off' $opt[$key] }
-        Assert-Equal 'auto' $opt['rr_rt_blend']
+        Assert-Equal 'crisp' $opt['rt_ultra']
+        Assert-Equal 'on' $opt['rr_raw']
+        Assert-Equal 'off' $opt['rt_experimental']
+        Assert-Equal 'off' $opt['rr_rt_blend']
+        $setBeerRr = Get-TestStatement $launch '^if \(\$opt\[''rr_raw''\] -eq ''on''\)'
+        $priorRaw = $env:LARP_RR_RAW
+        $priorTitle = $env:LARP_RR_RAW_TITLE
+        try {
+            $env:LARP_RR_RAW = $null
+            $env:LARP_RR_RAW_TITLE = $null
+            $curUpscaler = Get-GameSettingValue $rows 'upscaler'
+            Assert-Equal 'dlss-rr' $curUpscaler
+            . $setBeerRr
+            Assert-Equal '1' $env:LARP_RR_RAW
+            Assert-Equal 'beer' $env:LARP_RR_RAW_TITLE
+            $env:LARP_RR_RAW_TITLE = 'hooks'
+            . $setBeerRr
+            Assert-Equal 'hooks' $env:LARP_RR_RAW_TITLE
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_RR_RAW', $priorRaw)
+            [Environment]::SetEnvironmentVariable('LARP_RR_RAW_TITLE', $priorTitle)
+        }
         Assert-Equal 'ultra' (Get-GameSettingValue $rows 'bvh_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'global_illumination_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'reflection_quality')
@@ -1462,6 +1536,7 @@ try {
     Test-Case 'runtime switches use the shipping defaults and allow shell and env.ini overrides' {
         . (Get-TestStatement $launch '^\$runtimeDefaults =')
         Assert-Equal $runtimeKeys.Count $runtimeDefaults.Count
+        Assert-Equal $false ($runtimeDefaults.Contains('LARP_DESC_WAIT_ON_ADDR'))
         $reset = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
         $apply = Get-TestStatement $launch '^foreach \(\$key in \$runtimeDefaults\.Keys\)'
         # Limit the reset to the variables saved by this test.
@@ -1531,13 +1606,14 @@ try {
         Assert-Equal '1' $env:LARP_READONLY_EXTENT_CACHE
     }
 
-    Test-Case 'four-way lighting split defaults on and accepts inherited or env.ini opt-outs' {
+    Test-Case 'lighting split defers to the engine default-off and accepts inherited or env.ini opt-ins' {
         $defaults = Read-TestRuntime 65536
-        Assert-Equal '1' $defaults.LARP_LIGHTING_SPLIT_4WAY
+        Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT_4WAY
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT
         Assert-Equal $null $defaults.LARP_LIGHTING_SPLIT_3WAY
-        $shell = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT_4WAY = '0' }
-        Assert-Equal '0' $shell.LARP_LIGHTING_SPLIT_4WAY
+        $shell = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT = '1'; LARP_LIGHTING_SPLIT_4WAY = '1' }
+        Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT
+        Assert-Equal '1' $shell.LARP_LIGHTING_SPLIT_4WAY
         $ini = Read-TestRuntime 65536 -Inherited @{ LARP_LIGHTING_SPLIT_4WAY = '1' } -EnvLines 'LARP_LIGHTING_SPLIT_4WAY = 0'
         Assert-Equal '0' $ini.LARP_LIGHTING_SPLIT_4WAY
     }
@@ -1812,15 +1888,24 @@ try {
         Assert-Equal '1' $ini.LARP_XMEM_LAZY_COMMIT
     }
 
-    Test-Case 'half-resolution UI remains opt-in and describes the measured VRAM savings' {
+    Test-Case 'Half-resolution UI only exposes default and off' {
         Assert-Equal 'default' (Read-TestOptions $bundled).Values.ui_half
-        $uiHalf = $launcher.Find({
-            param($node)
-            $node -is [CommandAst] -and $node.Extent.Text -like "Add-Choice 'ui_half' *"
-        }, $true)
-        Assert-Equal 'default' $uiHalf.CommandElements[4].Value
-        Assert-Equal $false $uiHalf.Extent.Text.Contains('6 GB VRAM savings')
-        Assert-Equal $true $uiHalf.CommandElements[5].Value.Contains('~50 MB VRAM on 6 GB GPUs')
+        $uiHalf = Get-TestStatement $launcher "^Add-Choice 'ui_half'"
+        Assert-Equal $false ($uiHalf.ToString().Contains("'on'"))
+        $export = Get-TestStatement $launch '^if \(\$opt\[''ui_half''\]'
+        try {
+            foreach ($choice in 'default', 'half', 'on', 'off') {
+                [IO.File]::WriteAllText($optsIni, "ui_half = $choice")
+                $opt = (Read-TestOptions $optsIni).Values
+                Assert-Equal $(if ($choice -eq 'off') { 'off' } else { 'default' }) $opt['ui_half']
+                $env:LARP_UI_HALF = $null
+                . $export
+                Assert-Equal $(if ($choice -eq 'off') { '0' } else { $null }) $env:LARP_UI_HALF
+            }
+        } finally {
+            $env:LARP_UI_HALF = $null
+            [IO.File]::WriteAllText($optsIni, '')
+        }
     }
 
     Test-Case 'shipping runtime defaults keep the bench-proven GPU and CPU picks on and no bundled file overrides them' {
@@ -2281,30 +2366,24 @@ try {
         [pscustomobject]@{ Text = $text; Block = [scriptblock]::Create($text) }
     }
 
-    Test-Case 'rr_rt_blend: auto leaves LARP_RR_RT_BLEND unset, every explicit choice exports under an RR or SR startup upscaler' {
+    Test-Case 'RR startup exports only off from launcher options' {
         $rrStartup = (Get-RrBlendStartup).Block
         $gameIniPath = Join-Path $temp 'rr-rt-blend-settings.ini'
-        $startup = {
-            param([string]$Upscaler, [string]$Blend)
-            [IO.File]::WriteAllLines($gameIniPath, @("upscaler = $Upscaler"))
-            $opt = @{ rr_rt_blend = $Blend }
-            . $rrStartup
-        }
         try {
             foreach ($upscaler in 'dlss-rr', 'dlss') {
-                $hit = if ($upscaler -eq 'dlss-rr') { '1' } else { $null }
-                foreach ($blend in 'auto', 'off', '0', '0.5') {
-                    foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
-                    & $startup $upscaler $blend
-                    Assert-Equal $hit $env:LARP_RR_HIT_DISTANCE
-                    Assert-Equal $(if ($blend -eq 'auto') { $null } else { $blend }) $env:LARP_RR_RT_BLEND
+                [IO.File]::WriteAllText($gameIniPath, "upscaler = $upscaler")
+                foreach ($blend in 'auto', 'off', '0', '0.5', 'raw', 'bypass') {
+                    $env:LARP_RR_RT_BLEND = $null
+                    $env:LARP_RR_HIT_DISTANCE = $null
+                    $opt = @{ rr_rt_blend = $blend }
+                    . $rrStartup
+                    Assert-Equal $(if ($upscaler -eq 'dlss-rr') { '1' } else { $null }) $env:LARP_RR_HIT_DISTANCE
+                    Assert-Equal $(if ($blend -eq 'off') { 'off' } else { $null }) $env:LARP_RR_RT_BLEND
                 }
             }
-            $env:LARP_RR_RT_BLEND = 'raw'
-            & $startup 'dlss' 'off'
-            Assert-Equal 'raw' $env:LARP_RR_RT_BLEND
         } finally {
-            foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
+            $env:LARP_RR_RT_BLEND = $null
+            $env:LARP_RR_HIT_DISTANCE = $null
         }
     }
 
@@ -2334,14 +2413,14 @@ try {
         }
     }
 
-    Test-Case 'rr_rt_blend: every bundled preset adopts auto, and a saved Off survives a restored automatic profile' {
+    Test-Case 'RR blend is off in bundled presets and hidden in the launcher' {
         foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
             . (Get-TestFunction $launch $name)
         }
         foreach ($presetName in 'Default', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)') {
             $preset = Read-PresetSnapshot (Resolve-PresetFile $Bin $LauncherRoot $presetName)
-            Assert-Equal $true ($preset.Lines -ccontains 'launcher.rr_rt_blend = auto')
-            Assert-Equal $false ($preset.Lines -ccontains 'launcher.rr_rt_blend = off')
+            Assert-Equal $true ($preset.Lines -ccontains 'launcher.rr_rt_blend = off')
+            Assert-Equal $false ($preset.Lines -ccontains 'launcher.rr_rt_blend = auto')
         }
         foreach ($define in $script:schema) { . $define }
         $optsIni = Join-Path $temp 'rr-rt-blend-options.ini'
@@ -2349,9 +2428,7 @@ try {
         $options = Read-TestOptions $optsIni
         $null = Apply-LaunchProfileOptions 'Series S' $Bin $LauncherRoot $false 'persisted-auto' $options.Values $spec $options.Explicit $false
         Assert-Equal 'off' $options.Values['rr_rt_blend']
-        $rrChoice = Get-TestStatement $launcher "^Add-Choice 'rr_rt_blend'"
-        Assert-Equal $true ($rrChoice.ToString().Contains("'Auto (strip temporal reflection blur under RR)', 'auto'"))
-        Assert-Equal $true ($rrChoice.ToString().Contains("'Off (keep game denoiser)', 'off'"))
+        Assert-Equal $false ($launcher.Extent.Text.Contains("Add-Choice 'rr_rt_blend'"))
     }
 
     Test-Case 'Shader cache: the shared cache-v06 folder under LOCALAPPDATA, else this install''s cache-v06; a preset LARP_CACHE_DIR is kept' {
@@ -2404,6 +2481,7 @@ try {
     }
 
     Test-Case 'NVIDIA shader heap: left alone for a preset LARP_CACHE_DIR, else set without the run''s cache folder in its environment' {
+        . (Get-TestFunction $setup 'Test-ShaderHeapPromptBypass')
         $heapStmt = Get-TestStatement $launch '(?s)^if \(.*Set-ShaderHeap -Yes -ExePath \$exe'
         function Test-Nvidia { $true }
         function Get-WantedShaderHeapMb { 2048 }
@@ -2413,7 +2491,7 @@ try {
         $tool = $false
         $onLinux = $false
         $exe = 'C:\larp\bin\larp.exe'
-        $presetCacheDir = 'D:\larp-bench\waves\w1\cache'
+        $presetCacheDir = 'D:\larp\waves\w1\cache'
         $env:LARP_CACHE_DIR = $presetCacheDir
         . $heapStmt
         Assert-Equal 0 $script:heapEnv.Count
@@ -3468,7 +3546,7 @@ try {
         }
         [IO.File]::WriteAllLines($optsIni, @('ui_half = on'))
         $o = Read-TestOptions $optsIni
-        Assert-Equal 'on' $o.Values['ui_half']
+        Assert-Equal 'default' $o.Values['ui_half']
     }
 
     Test-Case 'T-LAUNCH: full VRAM x RAM x cores grid preserves >16 GB high-end defaults and engine-owned preload caps' {
@@ -3609,7 +3687,7 @@ try {
         Assert-Equal $true ($guiText.Contains("`$builtInLauncherPresets = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')"))
         Assert-Equal $true ($guiText.Contains("`$hero = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')"))
         Assert-Equal $true ($guiText.Contains("Add-Choice 'ui_half'"))
-        Assert-Equal $true ($guiText.Contains('~50 MB VRAM'))
+        Assert-Equal $true ($guiText.Contains('Off explicitly uses full-resolution UI.'))
         Assert-Equal $false ($guiText.Contains('~200 MB VRAM'))
 
         . (Get-TestFunction $launch 'Resolve-PresetFile')
@@ -3841,7 +3919,7 @@ try {
             kept_textures   = 'default'
             ui_half         = 'default'
             rt_experimental = 'off'
-            rr_rt_blend     = 'auto'
+            rr_rt_blend     = 'off'
             stream_pool_12g = 'default'
         }
         $gameChoices = [ordered]@{ borderless = 'default' }
@@ -3934,7 +4012,7 @@ try {
         Assert-Equal $false $cug.SeriesS
 
         # --- Scenario D: Migrated-only Low-End (6 GB) in presets\ + persisted auto + options.ini overrides ---
-        # Must NOT throw null-array indexing error under ErrorActionPreference = 'Stop' and MUST preserve opt-in ui_half = on & kept_textures = 512!
+        # Must NOT throw null-array indexing error under ErrorActionPreference = 'Stop' and keeps valid explicit texture overrides.
         $migPkg = New-UntouchedPackageCopy 'pkg-migrated-lowend-6gb'
         $migUserDir = Join-Path $migPkg 'presets'
         New-Item -ItemType Directory -Force $migUserDir | Out-Null
@@ -3946,15 +4024,14 @@ try {
         Assert-Equal 'Low-End (6 GB)' $mig1.Profile
         Assert-Equal $true $mig1.SeriesS
         Assert-Equal 'off' $mig1.UiHalf
-        # User manually opts into ui_half = on and kept_textures = 512 in options.ini after persisted auto-pick.
+        # Restore options.ini with a legacy UI choice and an explicit texture budget.
         [IO.File]::WriteAllLines((Join-Path $migPkg 'options.ini'), @('ui_half = on', 'kept_textures = 512'))
         $mig2 = Invoke-SimulatedLaunch $migPkg 6144 $false
         Assert-Equal 'persisted-auto' $mig2.Source
         Assert-Equal 'Low-End (6 GB)' $mig2.Profile
         Assert-Equal $true $mig2.SeriesS
-        Assert-Equal 'on' $mig2.UiHalf
+        Assert-Equal 'off' $mig2.UiHalf
         Assert-Equal '512' $mig2.KeptTextures
-        Assert-Equal $true (@($mig2.KeptMessages | Where-Object { $_ -like '*ui_half = on*' }).Count -ge 1)
         Assert-Equal $true (@($mig2.KeptMessages | Where-Object { $_ -like '*kept_textures = 512*' }).Count -ge 1)
         # Even if the migrated preset itself omits launcher.ui_half (absent from all presets), guard never indexes null!
         $migIniPath = Join-Path $migUserDir 'Low-End (6 GB).ini'
@@ -3962,8 +4039,7 @@ try {
         [IO.File]::WriteAllLines($migIniPath, $strippedLines)
         $mig3 = Invoke-SimulatedLaunch $migPkg 6144 $false
         Assert-Equal 'persisted-auto' $mig3.Source
-        Assert-Equal 'on' $mig3.UiHalf
-        Assert-Equal $true (@($mig3.KeptMessages | Where-Object { $_ -like '*ui_half = on*default*' }).Count -ge 1)
+        Assert-Equal 'default' $mig3.UiHalf
     }
 
     Test-Case 'RTX 20/30 FG guard reads individual rows from real Read-GameSettings collection' {
@@ -4310,7 +4386,7 @@ try {
         }
     }
 
-    Test-Case 'perf A/B overrides for the bind plan, frame ring, DSP, Opus cache and copy paths pass the inherited filter and stay unset by default' {
+    Test-Case 'perf A/B overrides for the bind plan, frame ring, DSP, copy, cache, save and wait paths pass the inherited filter and stay unset by default' {
         $filter = Get-TestStatement $launch '^Get-ChildItem env:LARP_\*'
         $kept = [ordered]@{
             LARP_BIND_PLAN = '0'
@@ -4318,11 +4394,8 @@ try {
             LARP_FRAME_RING_PAGE_KB = '256'
             LARP_DSP_SILENCE_SKIP = '1'
             LARP_DSP_FAST = '1'
-            LARP_OPUS_CACHE = '1'
-            LARP_OPUS_CACHE_MB = '64'
             LARP_SAFECOPY_VEX128 = '1'
-            LARP_STAGED_MEMO = '0'
-            LARP_DESC_BATCH_32 = '0'
+            LARP_DESC_BATCH_32 = '1'
             LARP_CONST_RAW_SRV_CACHE = '0'
             LARP_PLACED_WORDS_FAST = '0'
             LARP_DSTORAGE_ZLIB_PERSIST = '1'
@@ -4332,21 +4405,34 @@ try {
             LARP_RT_NVAPI_NATIVE = '0'
             LARP_RT_NVAPI_ELIDE_COPIES = '0'
             LARP_RR_RT_BLEND = '0.5'
-            LARP_SYSDEP_WAIT_MODE = 'futex'
-            LARP_SPLIT_CARD = '0'
-            LARP_COPY_SLAB = '0'
-            LARP_COPY_SLAB_REUSE = '0'
-            LARP_COPY_SLAB_BINS = '0'
-            LARP_COPY_SLAB_BUDGET = '0'
+            LARP_DESC_WAIT_ON_ADDR = '0'
+            LARP_DXCACHE_PROBE = '1'
+            LARP_OWNED_SLAB = '0'
+            LARP_BATCH_REMAKE = '1'
+            LARP_PLACED_BUFFER_FAST = '0'
+            LARP_STORE_PROVENANCE = '1'
+            LARP_TUPDATE_HLE = '1'
+            LARP_SYSDEP_WAIT_MODE = 'hybrid'
+            LARP_SYSDEP_SPIN_ITERS = '128'
+            LARP_OPT_FENCE_WAIT = '0'
+            LARP_DSTORAGE_STAGING_MB = '128'
+            LARP_TABLE_REUSE_V3 = '1'
+            LARP_ASYNC_GAMESAVE = '0'
+            LARP_CARD_SUBHEAPS = '0'
+            LARP_OWNED_SLAB_BUDGET = '1'
+            LARP_TEXEVENT_THREADS = '1'
+            LARP_REBAR_UPLOADED = '0'
             LARP_BIND_SPARE_TRIM = '0'
-            LARP_NATIVE_SETTINGS = '0'
         }
+        $pruned = @('LARP_OPUS_CACHE', 'LARP_OPUS_CACHE_MB', 'LARP_STAGED_MEMO')
         try {
             foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $kept[$name]) }
+            foreach ($name in $pruned) { [Environment]::SetEnvironmentVariable($name, '1') }
             $env:LARP_ZZ_FILTER_PROBE = '1'
             . $filter
             foreach ($name in $kept.Keys) { Assert-Equal $kept[$name] ([Environment]::GetEnvironmentVariable($name)) }
             Assert-Equal $null $env:LARP_ZZ_FILTER_PROBE
+            foreach ($name in $pruned) { Assert-Equal $null ([Environment]::GetEnvironmentVariable($name)) }
 
             foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
             . $filter
@@ -4354,6 +4440,7 @@ try {
         } finally {
             foreach ($name in $kept.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
             [Environment]::SetEnvironmentVariable('LARP_ZZ_FILTER_PROBE', $null)
+            foreach ($name in $pruned) { [Environment]::SetEnvironmentVariable($name, $null) }
         }
     }
 
@@ -4754,19 +4841,24 @@ try {
 
     Test-Case 'visual presets preserve vignette/effects (#76) and launcher.cmd protects on-disk High End PC (#45)' {
         $script:visualPresetLauncherKeys = @(
-            'vignette', 'aim_vignette', 'depth_of_field', 'weather_fix', 'hair_tile_shadows', 'aniso_16',
+            'vignette', 'aim_vignette', 'depth_of_field', 'weather_fix', 'rain_fix', 'hair_tile_shadows', 'aniso_16',
             'rt_ultra', 'rt_experimental', 'rt_q3_probes', 'rr_rt_blend', 'dlss_preset',
             'stream_pool_12g', 'ui_half', 'lumasharpen', 'vibrance', 'lens_flare', 'letterbox',
             'dark_edges', 'screen_overlay'
         )
         . (Get-TestFunction $launcher 'Build-VisualPresetLines')
-        $lVals = [ordered]@{ vignette = 'off'; depth_of_field = 'off'; weather_fix = 'on'; rt_ultra = 'crisp' }
+        $lVals = [ordered]@{ vignette = 'off'; depth_of_field = 'off'; weather_fix = 'on'; rain_fix = 'on'; rt_ultra = 'crisp' }
         $gVals = [ordered]@{ upscaler = 'dlss-rr'; resolution = '3840x2160'; quality_preset = 'ultra'; water_quality = 'high' }
         $lines = Build-VisualPresetLines 'my-visual' $lVals $gVals @('resolution') @('quality_preset') ([datetime]::new(2026, 12, 15, 10, 0, 0))
         Assert-Equal $true ($lines -contains 'game.* = default')
         Assert-Equal $true ($lines -contains 'launcher.vignette = off')
         Assert-Equal $true ($lines -contains 'launcher.depth_of_field = off')
         Assert-Equal $true ($lines -contains 'launcher.weather_fix = on')
+        Assert-Equal $true ($lines -contains 'launcher.rain_fix = on')
+        Assert-Equal $true ($launch.Extent.Text.Contains("'LARP_WEATHER_FIX'"))
+        Assert-Equal $true ($launch.Extent.Text.Contains("'LARP_RAIN_FIX'"))
+        Assert-Equal $true ($launch.Extent.Text.Contains("if (`$opt['weather_fix'] -eq 'off')"))
+        Assert-Equal $true ($launch.Extent.Text.Contains("if (`$opt['rain_fix'] -eq 'off')"))
         Assert-Equal $true ($lines -contains 'launcher.rt_ultra = crisp')
         Assert-Equal $true ($lines -contains 'upscaler = dlss-rr')
         Assert-Equal $true ($lines -contains 'water_quality = high')
@@ -4800,6 +4892,11 @@ try {
             foreach ($name in 'winmm.dll', 'MFGUnlocker.dll') { $dlls += Join-Path (Join-Path $parent 'mfg') $name }
         }
         try {
+            $runtime = Join-Path $binDir 'streamline'
+            $null = New-Item -ItemType Directory -Force -Path $runtime
+            foreach ($file in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll') {
+                [IO.File]::WriteAllText((Join-Path $runtime $file), '')
+            }
             foreach ($dll in $dlls) {
                 $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dll)
                 [IO.File]::WriteAllText($dll, '')
@@ -4808,9 +4905,9 @@ try {
                         Remove-Item Env:LARP_MFG_UNLOCKER, Env:LARP_FRAME_GENERATOR, Env:LARP_FG_BACKEND -ErrorAction SilentlyContinue
                         [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", 'frame_generator = dlss'))
                         Assert-Equal $true (Test-MfgUnlockerAvailable $gpuName $binDir)
-                        Set-ControllerAndMfgEnvironment $options $binDir
-                        Assert-Equal '1' $env:LARP_MFG_UNLOCKER
+                        Set-ControllerAndMfgEnvironment $options
                         Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $emptyOverrides
+                        Assert-Equal '1' $env:LARP_MFG_UNLOCKER
                         Assert-Equal $null $env:LARP_FRAME_GENERATOR
                         Assert-Equal 'dlss' (Get-GameFrameGenSettings $fgIni).FrameGenerator
                         Assert-Equal $multiplier (Get-GameFrameGenSettings $fgIni).FrameGeneration
@@ -4826,13 +4923,13 @@ try {
 
             $options['mfg_unlocker'] = 'off'
             [IO.File]::WriteAllText((Join-Path $binDir 'winmm.dll'), '')
-            Set-ControllerAndMfgEnvironment $options $binDir
+            Set-ControllerAndMfgEnvironment $options
             Assert-Equal '0' $env:LARP_MFG_UNLOCKER
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 3090' $false $emptyOverrides
             Assert-Equal 'mvfg' $env:LARP_FRAME_GENERATOR
             Remove-Item Env:LARP_FRAME_GENERATOR
             $options['mfg_unlocker'] = 'on'
-            Set-ControllerAndMfgEnvironment $options $binDir
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 3090' $false $emptyOverrides
             Assert-Equal $null $env:LARP_FRAME_GENERATOR
         } finally {
@@ -5278,6 +5375,259 @@ try {
             [Environment]::SetEnvironmentVariable('LARP_GPU_TIMING', $prevTiming)
             [Environment]::SetEnvironmentVariable('LARP_EXEC_BATCH', $prevBatch)
             [Environment]::SetEnvironmentVariable('LARP_EXEC_HELP', $prevHelp)
+        }
+    }
+
+    Test-Case 'NVIDIA shader heap manual command uses dynamic actual binDir and active exe name' {
+        . (Get-TestFunction $setup 'Get-WantedShaderHeapMb')
+        . (Get-TestFunction $setup 'Format-ShaderHeapManualCommand')
+        . (Get-TestFunction $setup 'Format-ShaderHeapWarningBanner')
+        . (Get-TestFunction $setup 'Format-ShaderHeapWarningDialogText')
+
+        Assert-Equal 2048 (Get-WantedShaderHeapMb)
+        $SetupBin = 'D:\Custom Path\Larp-Next\bin'
+        $cmdV3 = Format-ShaderHeapManualCommand -ExePath 'D:\Custom Path\Larp-Next\bin\larp.exe' -Mb 2048
+        Assert-Equal 'Set-Location -LiteralPath "D:\Custom Path\Larp-Next\bin"; .\larp.exe nv-profile --mb 2048' $cmdV3
+        $cmdZ5 = Format-ShaderHeapManualCommand -ExePath 'E:\Games\MyInstall\bin\larp-znver5.exe' -Mb 2048
+        Assert-Equal 'Set-Location -LiteralPath "E:\Games\MyInstall\bin"; .\larp-znver5.exe nv-profile --mb 2048' $cmdZ5
+        $cmdDollar = Format-ShaderHeapManualCommand -ExePath 'C:\My $Dir\bin\larp-alderlake.exe' -Mb 2048
+        Assert-Equal "Set-Location -LiteralPath 'C:\My `$Dir\bin'; .\larp-alderlake.exe nv-profile --mb 2048" $cmdDollar
+
+        $banner = Format-ShaderHeapWarningBanner -ExePath 'E:\Games\MyInstall\bin\larp-znver5.exe' -HaveMb 0 -WantMb 2048
+        Assert-Equal $true ($banner.Contains('REQUIRED NVIDIA SETUP MISSING'))
+        Assert-Equal $true ($banner.Contains('larp-znver5.exe'))
+        Assert-Equal $true ($banner.Contains($cmdZ5))
+        Assert-Equal $false ($banner.Contains('v0.6.0'))
+
+        $dialog = Format-ShaderHeapWarningDialogText -ExePath 'E:\Games\MyInstall\bin\larp-znver5.exe' -HaveMb 1024 -WantMb 2048
+        Assert-Equal $true ($dialog.Contains('YES (Recommended)'))
+        Assert-Equal $true ($dialog.Contains('Continue Anyway (Acknowledge Risk)'))
+        Assert-Equal $true ($dialog.Contains('CANCEL'))
+        Assert-Equal $true ($dialog.Contains($cmdZ5))
+    }
+
+    Test-Case 'NVIDIA shader heap guard handles declined UAC: retry, cancel block, acknowledge risk, and bench bypass' {
+        . (Get-TestFunction $setup 'Format-ShaderHeapManualCommand')
+        . (Get-TestFunction $setup 'Test-ShaderHeapPromptBypass')
+        . (Get-TestFunction $setup 'Format-ShaderHeapWarningBanner')
+        . (Get-TestFunction $setup 'Invoke-ShaderHeapMissingGuard')
+        $heapStmt = Get-TestStatement $launch '(?s)^if \(.*Set-ShaderHeap -Yes -ExePath \$exe'
+
+        $SetupBin = 'D:\UserFolder\bin'
+        $exe = 'D:\UserFolder\bin\larp-znver5.exe'
+        $prevSkip = $env:LARP_SKIP_NV_PROFILE_PROMPT
+        $prevAllow = $env:LARP_ALLOW_LOW_NV_HEAP
+        $prevBench = $env:LARP_BENCH_PROFILE
+        $prevCi = $env:CI
+        try {
+            Remove-Item env:LARP_SKIP_NV_PROFILE_PROMPT, env:LARP_ALLOW_LOW_NV_HEAP, env:LARP_BENCH_PROFILE, env:CI -ErrorAction SilentlyContinue
+
+            # 1. Retry succeeds on second attempt -> Applied
+            $script:retryCalls = 0
+            $resRetry = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb 0 -WantMb 2048 `
+                -PromptAction { param($p, $h, $w) 'Retry' } `
+                -RetryAction { $script:retryCalls++; $script:retryCalls -ge 2 }
+            Assert-Equal 'Applied' $resRetry
+            Assert-Equal 2 $script:retryCalls
+
+            # 2. Explicit ContinueAnyway -> does not hard-lock, logs instability warning
+            $resContinue = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb 512 -WantMb 2048 `
+                -PromptAction { param($p, $h, $w) 'ContinueAnyway' }
+            Assert-Equal 'ContinueAnyway' $resContinue
+
+            # 3. Cancel -> stops launch and returns Cancel
+            $resCancel = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb 0 -WantMb 2048 `
+                -PromptAction { param($p, $h, $w) 'Cancel' }
+            Assert-Equal 'Cancel' $resCancel
+
+            # 4. Bench/CI/opt-out env vars bypass interactive prompt cleanly
+            $env:LARP_BENCH_PROFILE = 'bench_mix'
+            Assert-Equal $true (Test-ShaderHeapPromptBypass)
+            $resBench = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb 0 -WantMb 2048 `
+                -PromptAction { throw 'must not prompt during bench' }
+            Assert-Equal 'Bypassed' $resBench
+            Remove-Item env:LARP_BENCH_PROFILE
+
+            $env:LARP_SKIP_NV_PROFILE_PROMPT = '1'
+            Assert-Equal $true (Test-ShaderHeapPromptBypass)
+            Remove-Item env:LARP_SKIP_NV_PROFILE_PROMPT
+
+            $env:LARP_ALLOW_LOW_NV_HEAP = '1'
+            Assert-Equal $true (Test-ShaderHeapPromptBypass)
+            Remove-Item env:LARP_ALLOW_LOW_NV_HEAP
+
+            # 5. Live launch.ps1 declined-UAC path: Retry restores LARP_CACHE_DIR; ContinueAnyway sets LARP_ALLOW_LOW_NV_HEAP=1; Cancel sets $heapCancelled
+            function Test-Nvidia { $true }
+            function Get-WantedShaderHeapMb { 2048 }
+            function Get-ShaderHeapMb([string]$ExePath) { 0 }
+            $tool = $false
+            $onLinux = $false
+            $presetCacheDir = ''
+            $env:LARP_CACHE_DIR = 'C:\fixture\cache-v06'
+
+            # 5a. Declined initial UAC -> user chooses ContinueAnyway -> sets LARP_ALLOW_LOW_NV_HEAP=1
+            function Set-ShaderHeap([switch]$Yes, [string]$ExePath) { $false }
+            function Show-ShaderHeapWarningPrompt([string]$ExePath, [int]$HaveMb, [int]$WantMb) { 'ContinueAnyway' }
+            . $heapStmt
+            Assert-Equal '1' $env:LARP_ALLOW_LOW_NV_HEAP
+            Assert-Equal $false $heapCancelled
+            Assert-Equal 'C:\fixture\cache-v06' $env:LARP_CACHE_DIR
+            Remove-Item env:LARP_ALLOW_LOW_NV_HEAP
+
+            # 5b. Declined initial UAC -> user clicks Retry -> succeeds with LARP_CACHE_DIR cleared during apply
+            $script:attempt = 0
+            $script:seenCacheOnRetry = 'unset'
+            function Set-ShaderHeap([switch]$Yes, [string]$ExePath) {
+                $script:attempt++
+                if ($script:attempt -eq 1) { return $false }
+                $script:seenCacheOnRetry = [string]$env:LARP_CACHE_DIR
+                return $true
+            }
+            function Show-ShaderHeapWarningPrompt([string]$ExePath, [int]$HaveMb, [int]$WantMb) { 'Retry' }
+            . $heapStmt
+            Assert-Equal 2 $script:attempt
+            Assert-Equal '' $script:seenCacheOnRetry
+            Assert-Equal 'C:\fixture\cache-v06' $env:LARP_CACHE_DIR
+            Assert-Equal $false $heapCancelled
+            Assert-Equal $true ([string]::IsNullOrEmpty($env:LARP_ALLOW_LOW_NV_HEAP))
+
+            # 5c. Verify launch.ps1 exits non-zero when user clicks Cancel (never silently launches broken)
+            Assert-Equal $true ($launch.Extent.Text.Contains('if ($heapCancelled) { exit 1 }'))
+            $cancelScript = Join-Path $temp 'nv-heap-cancel-check.ps1'
+            $scriptLines = @(
+                '$ErrorActionPreference = ''Stop''',
+                (Get-TestFunction $setup 'Format-ShaderHeapManualCommand').ToString(),
+                (Get-TestFunction $setup 'Test-ShaderHeapPromptBypass').ToString(),
+                (Get-TestFunction $setup 'Format-ShaderHeapWarningBanner').ToString(),
+                (Get-TestFunction $setup 'Invoke-ShaderHeapMissingGuard').ToString(),
+                'function Test-Nvidia { $true }',
+                'function Get-WantedShaderHeapMb { 2048 }',
+                'function Get-ShaderHeapMb([string]$ExePath) { 0 }',
+                'function Set-ShaderHeap([switch]$Yes, [string]$ExePath) { $false }',
+                'function Show-ShaderHeapWarningPrompt([string]$ExePath, [int]$HaveMb, [int]$WantMb) { ''Cancel'' }',
+                '$SetupBin = ''D:\UserFolder\bin''',
+                '$exe = ''D:\UserFolder\bin\larp-znver5.exe''',
+                '$tool = $false',
+                '$onLinux = $false',
+                '$presetCacheDir = ''''',
+                $heapStmt.ToString()
+            )
+            [IO.File]::WriteAllText($cancelScript, ($scriptLines -join "`n"))
+            $psExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell.exe' }
+            $cancelOut = & $psExe -NoProfile -File $cancelScript 2>&1
+            Assert-Equal 1 $LASTEXITCODE
+            $joinedOut = (($cancelOut | ForEach-Object { "$_" }) -join "`n")
+            Assert-Equal $true ($joinedOut.Contains('Set-Location -LiteralPath "D:\UserFolder\bin"; .\larp-znver5.exe nv-profile --mb 2048'))
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_SKIP_NV_PROFILE_PROMPT', $prevSkip)
+            [Environment]::SetEnvironmentVariable('LARP_ALLOW_LOW_NV_HEAP', $prevAllow)
+            [Environment]::SetEnvironmentVariable('LARP_BENCH_PROFILE', $prevBench)
+            [Environment]::SetEnvironmentVariable('CI', $prevCi)
+            Remove-Item env:LARP_CACHE_DIR -ErrorAction SilentlyContinue
+        }
+    }
+
+    Test-Case 'NVIDIA shader heap: launcher Continue Anyway and the skip opt-out survive the shell reset and ask for no second admin prompt' {
+        . (Get-TestFunction $setup 'Format-ShaderHeapManualCommand')
+        . (Get-TestFunction $setup 'Test-ShaderHeapPromptBypass')
+        . (Get-TestFunction $setup 'Format-ShaderHeapWarningBanner')
+        . (Get-TestFunction $setup 'Invoke-ShaderHeapMissingGuard')
+        $heapStmt = Get-TestStatement $launch '(?s)^if \(.*Set-ShaderHeap -Yes -ExePath \$exe'
+        $bypassKeys = @('LARP_ALLOW_LOW_NV_HEAP', 'LARP_SKIP_NV_PROFILE_PROMPT')
+        $prev = @{}
+        foreach ($name in $bypassKeys + @('LARP_BENCH_PROFILE', 'CI')) { $prev[$name] = [Environment]::GetEnvironmentVariable($name) }
+        try {
+            Remove-Item env:LARP_BENCH_PROFILE, env:CI -ErrorAction SilentlyContinue
+            . (Get-TestStatement $launch '^\$runtimeDefaults =')
+            foreach ($name in $bypassKeys) {
+                foreach ($other in $bypassKeys) { [Environment]::SetEnvironmentVariable($other, $null) }
+                [Environment]::SetEnvironmentVariable($name, '1')
+                function Get-ChildItem { Get-Item "env:$name" }
+                . (Get-TestStatement $launch '^Get-ChildItem env:LARP_\*')
+                Remove-Item function:Get-ChildItem
+                Assert-Equal '1' ([Environment]::GetEnvironmentVariable($name))
+
+                function Test-Nvidia { $true }
+                function Get-WantedShaderHeapMb { 2048 }
+                function Get-ShaderHeapMb([string]$ExePath) { 0 }
+                $script:adminPrompts = 0
+                function Set-ShaderHeap([switch]$Yes, [string]$ExePath) { $script:adminPrompts++; $false }
+                function Show-ShaderHeapWarningPrompt([string]$ExePath, [int]$HaveMb, [int]$WantMb) { throw "$name must not show a second dialog" }
+                $tool = $false
+                $onLinux = $false
+                $presetCacheDir = ''
+                $SetupBin = 'D:\UserFolder\bin'
+                $exe = 'D:\UserFolder\bin\larp.exe'
+                $heapCancelled = $false
+                . $heapStmt
+                Assert-Equal 0 $script:adminPrompts
+                Assert-Equal $false $heapCancelled
+            }
+        } finally {
+            foreach ($name in $prev.Keys) { [Environment]::SetEnvironmentVariable($name, $prev[$name]) }
+            Remove-Item env:LARP_CACHE_DIR -ErrorAction SilentlyContinue
+        }
+    }
+
+    Test-Case 'README.txt leads with unmistakable NVIDIA 2048 MiB warning box before Quick Start' {
+        $readmeText = [IO.File]::ReadAllText((Join-Path $LauncherRoot 'README.txt'))
+        $warnIdx = $readmeText.IndexOf('!!! REQUIRED FOR NVIDIA GPUS')
+        $quickIdx = $readmeText.IndexOf('Quick Start')
+        Assert-Equal $true ($warnIdx -ge 0)
+        Assert-Equal $true ($quickIdx -gt $warnIdx)
+        Assert-Equal $true ($readmeText.Contains('BUILD WILL NOT WORK WITHOUT THIS'))
+        Assert-Equal $true ($readmeText.Contains('DO NOT CLICK NO'))
+        Assert-Equal $true ($readmeText.Contains('Set-Location -LiteralPath "<your-extracted-folder>\bin"'))
+        Assert-Equal $true ($readmeText.Contains('.\larp.exe nv-profile --mb 2048'))
+        Assert-Equal $true ($readmeText.Contains('larp-znver5.exe'))
+        Assert-Equal $true ($readmeText.Contains('larp-alderlake.exe'))
+    }
+
+    Test-Case 'launch.ps1 preserves LARP_PIPELINE_CACHE_DIR, delegates settings resolution to Rust via --title-dir, and handles absent drives safely for precompile' {
+        $launchText = $launch.Extent.Text
+        Assert-Equal $true ($launchText.Contains("'LARP_PIPELINE_CACHE_DIR'"))
+        Assert-Equal $true ($launchText.Contains("'LARP_SHADER_CERT'"))
+        $setEnvIdx = $launchText.IndexOf('Set-EnvIni (Join-Path')
+        $pcCallIdx = $launchText.IndexOf('Resolve-PrecompileArgs ')
+        Assert-Equal $true ($setEnvIdx -ge 0 -and $pcCallIdx -gt $setEnvIdx)
+        $heapGuardIdx = $launchText.IndexOf('if ($heapCancelled) { exit 1 }')
+        Assert-Equal $true ($heapGuardIdx -ge 0 -and $pcCallIdx -gt $heapGuardIdx)
+        . (Get-TestFunction $launch 'Resolve-PrecompileArgs')
+
+        $pcRoot = Join-Path $temp 'precompile-parity'
+        $pcCache = Join-Path $pcRoot 'cache'
+        $pcGame = Join-Path $pcRoot 'game'
+        $pcRedirData = Join-Path $pcRoot 'redir-data'
+        New-Item -ItemType Directory -Force $pcCache, $pcGame, $pcRedirData | Out-Null
+        [IO.File]::WriteAllText((Join-Path $pcGame 'MicrosoftGame.config'), '<Game xmlns="http://schemas.microsoft.com/gaming/2018/gameconfig" configVersion="1"><TitleId>1234abcd</TitleId></Game>')
+
+        $prevDataDir = [Environment]::GetEnvironmentVariable('LARP_DATA_DIR')
+        $prevPipeDir = [Environment]::GetEnvironmentVariable('LARP_PIPELINE_CACHE_DIR')
+        try {
+            # (a) After env.ini redirects LARP_DATA_DIR, launcher passes --title-dir without --settings
+            #     so Rust derives <LARP_DATA_DIR>/<TitleId>/settings.ini identically for namespaced and unnamespaced manifests.
+            $envIni = Join-Path $pcRoot 'env.ini'
+            [IO.File]::WriteAllLines($envIni, @("LARP_DATA_DIR = $pcRedirData"))
+            Set-EnvIni $envIni
+            Assert-Equal $pcRedirData $env:LARP_DATA_DIR
+            $pcArgs = Resolve-PrecompileArgs $pcCache 'full' $pcGame
+            Assert-Equal $true ($pcArgs -contains '--skip-missing-catalog')
+            Assert-Equal $false ($pcArgs -contains '--settings')
+            $tIdx = [Array]::IndexOf($pcArgs, '--title-dir')
+            Assert-Equal $true ($tIdx -ge 0)
+            Assert-Equal "`"$pcGame`"" $pcArgs[$tIdx + 1]
+
+            # (b) Absent/unusable drive override never throws under ErrorActionPreference=Stop;
+            #     Rust precompile resolves fallback <cache>/pipelines and first-boot skip cleanly.
+            $env:LARP_PIPELINE_CACHE_DIR = 'Q:\larp-absent-drive-test\pipelines'
+            $absentArgs = Resolve-PrecompileArgs $pcCache 'essential' $pcGame
+            Assert-Equal $true ($absentArgs -contains '--skip-missing-catalog')
+            Assert-Equal $true ($absentArgs -contains '--cache-dir')
+            Assert-Equal $true ($absentArgs -contains '--title-dir')
+            Assert-Equal $false ($absentArgs -contains '--settings')
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_DATA_DIR', $prevDataDir)
+            [Environment]::SetEnvironmentVariable('LARP_PIPELINE_CACHE_DIR', $prevPipeDir)
         }
     }
 } finally {

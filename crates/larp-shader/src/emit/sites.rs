@@ -676,6 +676,7 @@ thread_local! {
 
 mod derive;
 mod local;
+pub mod sun_shadows;
 
 /// Programs in the table.
 pub const PROGRAMS: usize = ENTRIES.len() + local::MAX;

@@ -643,10 +643,7 @@ fn maintain(
     let active = active.parent().unwrap_or(dir);
     gc(dir, active, &generations, &files.unavailable);
 
-    let bcpack_bytes = files.data_end.saturating_sub(files.zlib_bytes);
-    if store.cap <= HEADER * 2 || !at_percent(bcpack_bytes, store.cap, AUTO_TRIM_TRIGGER_PCT) {
-        return files;
-    }
+    let Some(retention) = Retention::after(&files, store.cap, store.zlib_cap) else { return files };
     let Some(next) = next else { return files };
     let active = store.current();
     if active.index.is_empty() {
@@ -661,7 +658,7 @@ fn maintain(
     let start = Instant::now();
     tracing::info!(original_bytes, "dstorage store: compacting while serving active generation");
     let mut published = false;
-    let result = compact_background(dir, next, &files, &map, store.cap, free_disk(), |step| {
+    let result = compact_background(dir, next, &files, &map, retention, free_disk(), |step| {
         published |= step == CompactionStep::Published;
         checkpoint(step)
     });
@@ -712,7 +709,7 @@ fn gc(dir: &Path, active: &Path, generations: &[(u64, PathBuf)], unavailable: &[
 }
 
 fn compact_background(
-    dir: &Path, next: u64, files: &Files, map: &IndexMap, cap: u64, free: u64,
+    dir: &Path, next: u64, files: &Files, map: &IndexMap, retention: Retention, free: u64,
     checkpoint: impl FnMut(CompactionStep) -> std::io::Result<()>,
 ) -> std::io::Result<(PathBuf, Files, IndexMap)> {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
@@ -727,7 +724,7 @@ fn compact_background(
     }
     // SAFETY: priority hint on our own thread. Failure leaves normal priority.
     let _priority = RestorePriority(unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) } != 0);
-    compact(dir, next, files, map, cap, free, checkpoint)
+    compact(dir, next, files, map, retention, free, checkpoint)
 }
 
 fn open_store_file(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
@@ -857,18 +854,57 @@ fn index_record(key: &Key, loc: Loc) -> [u8; INDEX_RECORD] {
     record
 }
 
-fn select_kept_entries(map: &IndexMap, cap: u64) -> Vec<(Key, Loc)> {
-    let target_end = ((u128::from(cap) * u128::from(AUTO_TRIM_TARGET_PCT) / 100) as u64).max(HEADER + 1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Retention {
+    bcpack_end: u64,
+    zlib_bytes: u64,
+}
+
+impl Retention {
+    const KEEP_ALL: Self = Self { bcpack_end: u64::MAX, zlib_bytes: u64::MAX };
+
+    fn after(files: &Files, cap: u64, zlib_cap: u64) -> Option<Self> {
+        let bcpack_bytes = files.data_end.saturating_sub(files.zlib_bytes);
+        let bcpack_full = cap > HEADER * 2 && at_percent(bcpack_bytes, cap, AUTO_TRIM_TRIGGER_PCT);
+        let zlib_full = files.zlib_bytes > 0 && at_percent(files.zlib_bytes, zlib_cap, AUTO_TRIM_TRIGGER_PCT);
+        let mut retention = Self::KEEP_ALL;
+        if bcpack_full {
+            retention.bcpack_end = trim_target(cap).max(HEADER + 1);
+        }
+        if zlib_full {
+            retention.zlib_bytes = trim_target(zlib_cap);
+        }
+        (bcpack_full || zlib_full).then_some(retention)
+    }
+}
+
+fn trim_target(cap: u64) -> u64 {
+    (u128::from(cap) * u128::from(AUTO_TRIM_TARGET_PCT) / 100) as u64
+}
+
+fn select_kept_entries(map: &IndexMap, retention: Retention) -> Vec<(Key, Loc)> {
+    let target_end = retention.bcpack_end.max(HEADER + 1);
     let small_budget = HEADER + (target_end - HEADER) / 3;
     let mut all: Vec<(Key, Loc)> = map.iter().map(|(&k, &v)| (k, v)).collect();
     // Newest first by offset so recently used areas and recently written items survive.
     all.sort_unstable_by(|a, b| b.1.offset.cmp(&a.1.offset));
 
     let mut chosen = vec![false; all.len()];
+    let mut zlib_running = 0u64;
+    for (i, (key, loc)) in all.iter().enumerate() {
+        if !key.plain_zlib() {
+            continue;
+        }
+        let next = zlib_running.saturating_add(loc.record_len());
+        if next <= retention.zlib_bytes {
+            chosen[i] = true;
+            zlib_running = next;
+        }
+    }
     let mut running = HEADER;
     // Pass 1: preserve small hot entries (<= 64 KiB) up to 1/3 of target budget.
-    for (i, &(_, loc)) in all.iter().enumerate() {
-        if loc.len as usize > LARGE_ADMISSION_BYTES {
+    for (i, (key, loc)) in all.iter().enumerate() {
+        if key.plain_zlib() || loc.len as usize > LARGE_ADMISSION_BYTES {
             continue;
         }
         let next = running.saturating_add(loc.record_len());
@@ -877,9 +913,8 @@ fn select_kept_entries(map: &IndexMap, cap: u64) -> Vec<(Key, Loc)> {
             running = next;
         }
     }
-    // Pass 2: fill the remaining budget with newest entries overall.
-    for (i, &(_, loc)) in all.iter().enumerate() {
-        if chosen[i] {
+    for (i, (key, loc)) in all.iter().enumerate() {
+        if chosen[i] || key.plain_zlib() {
             continue;
         }
         let next = running.saturating_add(loc.record_len());
@@ -912,11 +947,11 @@ fn compact(
     generation: u64,
     source: &Files,
     map: &IndexMap,
-    cap: u64,
+    retention: Retention,
     free: u64,
     mut checkpoint: impl FnMut(CompactionStep) -> std::io::Result<()>,
 ) -> std::io::Result<(PathBuf, Files, IndexMap)> {
-    let chosen = select_kept_entries(map, cap);
+    let chosen = select_kept_entries(map, retention);
     if chosen.is_empty() {
         return Err(std::io::Error::other("no cache records fit compaction target"));
     }
@@ -1882,7 +1917,7 @@ mod tests {
         std::fs::create_dir(&collision).unwrap();
         let active = store.active.read().unwrap();
         let map = active.index.snapshot();
-        assert!(compact(&dir.0, 1, &files, &map, cap, 64 << 30, |_| Ok(())).is_err());
+        assert!(compact(&dir.0, 1, &files, &map, Retention::KEEP_ALL, 64 << 30, |_| Ok(())).is_err());
         drop(active);
         assert!(collision.is_dir());
         assert!(!dir.0.join(COMPACTION_STAGING).exists());
@@ -2500,12 +2535,81 @@ mod tests {
             assert_eq!(hit.get_from(&reopened).map(|s| s.bytes().to_vec()), stored.then(|| entry.bytes.0.clone()));
         }
         let map = reopened.current().index.snapshot();
-        let (path, compacted, kept) = compact(&dir.0, 1, &files, &map, 64 << 20, 64 << 30, |_| Ok(())).unwrap();
+        let (path, compacted, kept) = compact(&dir.0, 1, &files, &map, Retention::KEEP_ALL, 64 << 30, |_| Ok(())).unwrap();
         assert_eq!(kept.len(), 3);
         assert_eq!(compacted.zlib_bytes, 2 * (head + 1000));
         reopened.activate(&path, &compacted, kept);
         assert_eq!(reopened.zlib_bytes.load(Relaxed), 2 * (head + 1000));
         assert_eq!(reopened.bcpack_bytes(), HEADER + head + 1000);
+        READER.with(|c| c.borrow_mut().open = None);
+    }
+
+    fn retained(store: &Store, batch: &[Entry]) -> Vec<bool> {
+        let index = store.current().index.snapshot();
+        assert_eq!(index.len(), batch.iter().filter(|entry| index.contains_key(&entry.key)).count());
+        batch.iter().map(|entry| index.contains_key(&entry.key)).collect()
+    }
+
+    #[test]
+    fn a_bcpack_compaction_keeps_newer_plain_zlib_out_of_the_bcpack_budget() {
+        let dir = TempDir::new("bcpack-trim-zlib-isolated");
+        let file = fake_file("G:/data/bcpack-trim.rpf");
+        let cap = 1 << 20;
+        let mut store = Store::new(&dir.0, cap);
+        store.zlib_cap = 1 << 20;
+        let mut files = load(&store, &dir.0).unwrap();
+        let batch: Vec<Entry> = (0..5)
+            .map(|i| make_entry(&file, i << 20, vec![i as u8; 180 << 10]))
+            .chain((5..8).map(|i| zlib_entry(&file, i << 20, vec![i as u8; 100 << 10])))
+            .collect();
+        let appended = append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
+        assert_eq!(appended.stored, 8);
+        assert!(at_percent(files.data_end - files.zlib_bytes, cap, AUTO_TRIM_TRIGGER_PCT));
+        assert!(!at_percent(files.zlib_bytes, store.zlib_cap, AUTO_TRIM_TRIGGER_PCT));
+        let writing = AtomicBool::new(true);
+        let files = maintain(&store, &dir.0, files, &writing, || 64 << 30, |_| Ok(()));
+        assert_eq!(retained(&store, &batch), [false, false, false, true, true, true, true, true]);
+        let head = (RECORD_HEAD + file.path.len()) as u64;
+        assert_eq!(files.zlib_bytes, 3 * (head + (100 << 10)));
+        assert_eq!(files.data_end, HEADER + 2 * (head + (180 << 10)) + files.zlib_bytes);
+        READER.with(|c| c.borrow_mut().open = None);
+    }
+
+    #[test]
+    fn a_lowered_zlib_cap_alone_trims_only_plain_zlib() {
+        let dir = TempDir::new("zlib-only-trim");
+        let file = fake_file("G:/data/zlib-trim.rpf");
+        let head = (RECORD_HEAD + file.path.len()) as u64;
+        let cap = 64 << 20;
+        let store = Store::new(&dir.0, cap);
+        let mut files = load(&store, &dir.0).unwrap();
+        let batch = [
+            zlib_entry(&file, 0, vec![1; 1000]),
+            make_entry(&file, 1 << 16, vec![2; 1000]),
+            zlib_entry(&file, 2 << 16, vec![3; 1000]),
+            zlib_entry(&file, 3 << 16, vec![4; 1000]),
+            zlib_entry(&file, 4 << 16, vec![5; 1000]),
+            make_entry(&file, 5 << 16, vec![6; 1000]),
+        ];
+        let appended = append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
+        assert_eq!(appended.stored, 6);
+        drop(files);
+
+        let writing = AtomicBool::new(true);
+        let unchanged = Store::new(&dir.0, cap);
+        let files = load(&unchanged, &dir.0).unwrap();
+        let files = maintain(&unchanged, &dir.0, files, &writing, || 64 << 30, |_| Ok(()));
+        assert_eq!(retained(&unchanged, &batch), [true; 6]);
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        let mut lowered = Store::new(&dir.0, cap);
+        lowered.zlib_cap = 4 * (head + 1000);
+        let files = load(&lowered, &dir.0).unwrap();
+        let files = maintain(&lowered, &dir.0, files, &writing, || 64 << 30, |_| Ok(()));
+        assert_eq!(retained(&lowered, &batch), [false, true, false, true, true, true]);
+        assert_eq!(files.zlib_bytes, 2 * (head + 1000));
+        assert_eq!(lowered.bcpack_bytes(), HEADER + 2 * (head + 1000));
         READER.with(|c| c.borrow_mut().open = None);
     }
 

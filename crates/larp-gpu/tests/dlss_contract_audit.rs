@@ -6,17 +6,27 @@ use std::ffi::c_void;
 
 use larp_gpu::{dlss, ffx, mfg, nr, sampler, sharpen};
 
+#[unsafe(no_mangle)]
+#[used]
+pub static D3D12SDKVersion: u32 = 620;
+
+#[unsafe(no_mangle)]
+#[used]
+pub static D3D12SDKPath: &u8 = &b".\\D3D12\\\0"[0];
+
+static UPSCALER_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
-fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
+fn contract_nyquist_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
     let console_word12 = |scale: f32| (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
     let effective_bias = |scale: f32| {
         let sec = console_word12(scale);
-        let off = sampler::auto_offset_for_scale(scale, sec);
+        let off = sampler::nyquist_offset_for_scale(scale, sec);
         sampler::level_bias_with_offset(0.0, sec, off)
     };
 
     // 1.0x DLAA: +1.0 offset -> 0.0 effective secondary bias (no -0.42 native shimmer).
-    assert_eq!(sampler::auto_offset_for_scale(1.0, -1.0), 1.0);
+    assert_eq!(sampler::nyquist_offset_for_scale(1.0, -1.0), 1.0);
     assert_eq!(effective_bias(1.0), 0.0);
 
     for &(label, scale) in &[
@@ -29,10 +39,10 @@ fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
         ("UltraPerformance 1/3", 1.0 / 3.0),
     ] {
         let eff = effective_bias(scale);
+        let want = scale.log2().clamp(sampler::AUTO_BIAS_FLOOR, 0.0);
         assert!(
-            (eff - sampler::AUTO_BIAS_FLOOR).abs() < 1e-4,
-            "{label}: effective bias {eff} left the {} floor",
-            sampler::AUTO_BIAS_FLOOR
+            (eff - want).abs() < 1e-4,
+            "{label}: effective bias {eff} diverged from Nyquist target {want}"
         );
     }
 
@@ -44,11 +54,12 @@ fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
         (0.50_f32, -32.0 / 16.0),
         (0.33_f32, -32.0 / 16.0),
     ] {
-        let off = sampler::auto_offset_for_scale(scale, q_sec);
+        let off = sampler::nyquist_offset_for_scale(scale, q_sec);
         let eff = sampler::level_bias_with_offset(0.0, q_sec, off);
+        let want = scale.log2().clamp(sampler::AUTO_BIAS_FLOOR, 0.0);
         assert!(
-            (eff - sampler::AUTO_BIAS_FLOOR).abs() <= 1.0 / 16.0,
-            "quantized scale={scale}: eff={eff}"
+            (eff - want).abs() <= 1.0 / 16.0,
+            "quantized scale={scale}: eff={eff} vs nyquist={want}"
         );
     }
 
@@ -60,13 +71,40 @@ fn contract_auto_mip_bias_holds_dlss_scales_at_the_floor_and_dlaa_at_zero() {
 }
 
 #[test]
+fn contract_default_mip_bias_follows_the_nvidia_dlss_guide_and_nyquist_stays_opt_in() {
+    let effective_bias = |env: Option<&str>, scale: f32| {
+        let sec = (scale.log2() - 1.0).clamp(-2.0, 31.0 / 16.0);
+        sampler::level_bias_with_offset(0.0, sec, sampler::auto_offset_for_env(env, scale, sec))
+    };
+    let scales = [1.0_f32, 2.0 / 3.0, 0.58, 0.50];
+    let guide = [0.0_f32, -1.535, -1.736, -1.95];
+    let nyquist = [0.0_f32, -0.585, -0.786, -1.0];
+
+    for env in [None, Some(""), Some("auto"), Some("nvidia")] {
+        for (scale, want) in scales.into_iter().zip(guide) {
+            let eff = effective_bias(env, scale);
+            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs guide {want}");
+        }
+    }
+    for env in [Some("nyquist"), Some("soft")] {
+        for (scale, want) in scales.into_iter().zip(nyquist) {
+            let eff = effective_bias(env, scale);
+            assert!((eff - want).abs() < 2e-3, "{env:?} scale={scale}: effective bias {eff} vs nyquist {want}");
+        }
+    }
+}
+
+#[test]
 fn contract_query_phase_count_follows_the_area_ratio_under_dlss_and_rr() {
     assert!(std::env::var_os("LARP_DLSS_JITTER_32").is_none(), "pins the default phase floor: unset LARP_DLSS_JITTER_32");
+    let _upscaler = UPSCALER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Pure helper contract across all standard upscaler scales (4K output).
-    let expected = [(7680_u32, 8), (3840, 8), (2960, 13), (2560, 18), (2224, 23), (1920, 32), (1280, 72)];
-    for (render_w, phases) in expected {
+    let expected = [(7680_u32, 16), (3840, 16), (2960, 16), (2560, 18), (2224, 24), (1920, 32), (1280, 72)];
+    let other = [(7680_u32, 8), (3840, 8), (2960, 13), (2560, 18), (2224, 23), (1920, 32), (1280, 72)];
+    for ((render_w, phases), (_, other_phases)) in expected.into_iter().zip(other) {
         assert_eq!(dlss::jitter_phase_count(render_w, 3840, true), phases, "render={render_w}");
-        assert_eq!(dlss::jitter_phase_count(render_w, 3840, false), phases, "render={render_w}");
+        assert_eq!(dlss::jitter_phase_count_for(render_w, 3840, true, true), phases.max(32), "render={render_w}");
+        assert_eq!(dlss::jitter_phase_count(render_w, 3840, false), other_phases, "render={render_w}");
     }
 
     // End-to-end C-ABI `ffxCreateContext` -> `ffxQuery(QUERY_UPSCALE_JITTER_PHASE_COUNT)` -> `ffxDestroyContext`.
@@ -141,6 +179,12 @@ fn contract_sr_and_rr_preset_defaults_and_explicit_overrides() {
     let rr_default = dlss::rr_preset_hints(0);
     assert_eq!(dlss::RR_PRESET_DEFAULT, 0);
     assert!(rr_default.iter().all(|&(_, p)| p == 0), "{rr_default:?}");
+
+    // Driver-aware RR default maps to explicit Preset F (6) on driver >= 580.00 (#188, #267),
+    // safely downgrading to Preset E (5) on older drivers.
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(580_00)), (dlss::RR_PRESET_F, false));
+    assert_eq!(dlss::rr_render_preset_for_driver(dlss::RR_PRESET_DEFAULT, Some(566_36)), (dlss::RR_PRESET_E, true));
+    assert!(dlss::rr_preset_hints(dlss::RR_PRESET_F).iter().all(|&(_, p)| p == dlss::RR_PRESET_F));
 
     // Explicit d (4), e (5), f (6) overrides apply uniformly.
     for (name, code) in [("d", 4_u32), ("e", 5), ("f", 6)] {
@@ -269,12 +313,14 @@ fn contract_rr_on_to_rr_off_teardown_and_projection_only_camera_safety() {
         message: *const c_void,
     }
 
-    // Verify View::projection_only() fallback produces valid finite matrices when no camera hook exists.
-    let [world_to_view, view_to_clip] =
-        dlss::rr_camera_matrices([2560, 1440], [0.1, 1000.0], 1.0, true).expect("projection_only fallback");
-    assert!(world_to_view.iter().flatten().all(|v| v.is_finite()));
-    assert!(view_to_clip.iter().flatten().all(|v| v.is_finite()));
+    // Verify rr_camera_matrices NEVER feeds silent WorldToViewMatrix = IDENTITY when no camera exists.
+    dlss::clear_rr_camera();
+    assert!(
+        dlss::rr_camera_matrices([2560, 1440], [0.1, 1000.0], 1.0, true).is_err(),
+        "rr_camera_matrices must skip RR instead of feeding identity WorldToViewMatrix"
+    );
 
+    let _upscaler = UPSCALER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Simulate RR ON -> RR OFF (DLSS) -> OWN across frame resets and overlapping context teardown.
     dlss::ask_upscaler(Some(dlss::DLSS_RR));
     dlss::resetting();

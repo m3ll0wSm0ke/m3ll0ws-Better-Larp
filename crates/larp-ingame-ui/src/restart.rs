@@ -1,25 +1,23 @@
-use crate::settings::{SettingId, Settings};
+use crate::settings::{IdSet, SettingId, Settings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PendingSet(u64);
+pub struct PendingSet(IdSet);
 
 impl PendingSet {
     pub fn contains(self, id: SettingId) -> bool {
-        self.0 & (1 << id.index()) != 0
+        self.0.contains(id)
     }
 
     pub fn count(self) -> u32 {
-        self.0.count_ones()
+        self.0.len()
     }
 
     pub fn is_empty(self) -> bool {
-        self.0 == 0
+        self.0.is_empty()
     }
 
     pub fn iter(self) -> impl Iterator<Item = SettingId> {
-        SettingId::ALL
-            .into_iter()
-            .filter(move |&id| self.contains(id))
+        self.0.iter()
     }
 }
 
@@ -41,7 +39,7 @@ impl RestartTracker {
         &self.applied
     }
 
-    pub fn mark_applied(&mut self, id: SettingId, value: u8) {
+    pub fn mark_applied(&mut self, id: SettingId, value: u16) {
         self.applied.set(id, value);
     }
 
@@ -67,17 +65,11 @@ impl RestartTracker {
     }
 
     pub fn pending(&self, current: &Settings) -> PendingSet {
-        let mut mask = 0u64;
-        for id in SettingId::ALL {
-            if current.known(id) != self.applied.known(id) {
-                mask |= 1 << id.index();
-            }
-        }
-        PendingSet(mask)
+        PendingSet(SettingId::ALL.into_iter().filter(|&id| current.known(id) != self.applied.known(id)).collect())
     }
 
     fn signature(pending: PendingSet, current: &Settings) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ pending.0;
+        let mut h = pending.0.words().iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| (h ^ w).wrapping_mul(0x0100_0000_01b3));
         for id in pending.iter() {
             h = (h ^ ((id.index() as u64) << 8 | current.get(id) as u64))
                 .wrapping_mul(0x0100_0000_01b3);
@@ -154,7 +146,7 @@ mod tests {
         assert!(r.banner_visible(pa, &a));
         r.later(pa, &a);
         assert!(!r.banner_visible(pa, &a));
-        let b = a.with(SettingId::StreamlineFg, value::ON);
+        let b = a.with(SettingId::StreamlineFg, value::FG_BACKEND_STREAMLINE);
         let pb = r.pending(&b);
         assert_eq!(pb.count(), 2);
         assert!(r.banner_visible(pb, &b));

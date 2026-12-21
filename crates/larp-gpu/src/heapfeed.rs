@@ -1576,9 +1576,26 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Lock-free reference to the fed heap card buffer and `(start, bytes)` once initialized.
+/// `FED` is written before `RANGE[1]` (`Release`), so `RANGE[1]` (`Acquire`) guarantees both
+/// `RANGE[0]` and `FED.get()` are live for the rest of the run with zero mutex/COM ref churn.
+#[inline]
+pub(crate) fn card_buffer_ref() -> Option<(&'static ID3D12Resource, u64, u64)> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Relaxed);
+    let shadow = FED.get()?;
+    Some((&shadow.buffer, start, end.saturating_sub(start)))
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
+    if let Some((buf, start, len)) = card_buffer_ref() {
+        return Some((buf.clone(), start, len));
+    }
     let feed = feed();
     let heap = feed.heap.as_ref()?;
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))

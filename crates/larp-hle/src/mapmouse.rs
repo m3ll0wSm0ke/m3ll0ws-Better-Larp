@@ -441,6 +441,15 @@ pub fn is_map_active() -> bool {
     unsafe { is_map_active_at(base, handler, map_cam, recent) }
 }
 
+/// Yields map cursor ownership back to the controller when a physical pad stick
+/// deflects on the open world map so the hidden mouse cursor stops fighting pad panning.
+pub fn on_pad_stick() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut d) = DRAG_STEP.lock() {
+        *d = None;
+    }
+}
+
 fn forget_map() {
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
@@ -1481,5 +1490,21 @@ mod tests {
         assert!(!ui.sync(false));
         assert_eq!(ui.last_xy, None);
         assert!(!ui.note_move_xy(510, 300));
+    }
+
+    #[test]
+    fn on_pad_stick_clears_mouse_cursor_ownership() {
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        on_pad_stick();
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn map_stage_to_canvas_centers_16_10_vertical_stage() {
+        assert_eq!(map_stage_to_canvas([1920.0, 1200.0], (3840, 2400)), [1920.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([0.0, 0.0], (3840, 2400)), [0.0, -120.0]);
+        assert_eq!(map_stage_to_canvas([3840.0, 2400.0], (3840, 2400)), [3840.0, 2280.0]);
+        let scaled = map_stage_to_canvas([2560.0, 1600.0], (5120, 3200));
+        assert!((scaled[0] - 1920.0).abs() < 1e-3 && (scaled[1] - 1080.0).abs() < 1e-3);
     }
 }

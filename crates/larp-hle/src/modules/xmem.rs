@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, GetLastError,
@@ -63,6 +63,13 @@ const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 /// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
 /// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+static LOW4G_WINDOW: OnceLock<(usize, usize)> = OnceLock::new();
+
+/// The span first reserved below 4 GiB for 32-bit title allocations, as `(start, bytes)`; kept after a 32-bit
+/// allocation takes it over.
+pub fn low4g_window() -> Option<(usize, usize)> {
+    LOW4G_WINDOW.get().copied()
+}
 
 /// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
 /// 4 GiB before the host D3D12 device is created. Released automatically if a
@@ -95,6 +102,7 @@ pub fn reserve_low4g_cushion() {
         };
         if !at.is_null() {
             *slot = Some(at as usize);
+            let _ = LOW4G_WINDOW.set((at as usize, mb * MIB));
             tracing::info!(
                 at = format_args!("{at:p}"),
                 size_mb = mb,
@@ -288,7 +296,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
-        physical().reservations.insert(at as usize, size);
+        physical().insert_reservation(at as usize, size);
     }
     at
 }
@@ -520,7 +528,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, a slab, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                physical().remove_reservation(address as usize);
+            }
             return;
         }
         if (address as usize).is_multiple_of(larp_core::large_pages::DEFAULT_LARGE_PAGE_BYTES)
@@ -817,6 +827,27 @@ impl Physical {
     fn placed(&self, page: usize) -> Option<Slice> {
         let p = self.pages.get(&page)?;
         Some(Slice { section: p.section.clone(), index: p.place? })
+    }
+
+    /// Records a new placeholder reservation `[base, base + size)`, pruning any
+    /// stale overlapping reservations from addresses the OS has since reused.
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        let end = base.saturating_add(size);
+        if let Some((&prev_base, &prev_len)) = self.reservations.range(..base).next_back()
+            && prev_base.saturating_add(prev_len) > base
+        {
+            self.reservations.remove(&prev_base);
+        }
+        let overlapping: Vec<usize> = self.reservations.range(base..end).map(|(&at, _)| at).collect();
+        for at in overlapping {
+            self.reservations.remove(&at);
+        }
+        self.reservations.insert(base, size);
+    }
+
+    /// Removes a placeholder reservation when its address range is released.
+    fn remove_reservation(&mut self, base: usize) {
+        self.reservations.remove(&base);
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -2062,5 +2093,20 @@ mod physical_page_tests {
         // SAFETY: unmapping restored the placeholder; release it.
         assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
         assert_ne!(XMemFreePhysicalPages(count, pages.as_ptr()), 0);
+    }
+
+    #[test]
+    fn placeholder_reservations_prune_overlaps_and_remove_on_release() {
+        let mut phys = Physical::default();
+        phys.insert_reservation(0x10_0000, 4 * PAGE);
+        assert_eq!(phys.wanted(0x10_0000 + 2 * PAGE), Some(2));
+        // A new reservation overlapping the previous range prunes the stale entry.
+        phys.insert_reservation(0x10_0000 + PAGE, 4 * PAGE);
+        assert_eq!(phys.reservations.len(), 1);
+        assert_eq!(phys.wanted(0x10_0000), None);
+        assert_eq!(phys.wanted(0x10_0000 + 2 * PAGE), Some(1));
+        phys.remove_reservation(0x10_0000 + PAGE);
+        assert!(phys.reservations.is_empty());
+        assert_eq!(phys.wanted(0x10_0000 + 2 * PAGE), None);
     }
 }

@@ -298,6 +298,41 @@ mod split_wave_tests {
         check_selection(&straight_line(), 256, false);
     }
 
+    fn lane_number_names(threads: [u32; 3], nvidia: bool) -> Vec<String> {
+        let mut body = LANE_NUMBER.to_vec();
+        body.push(0x7E00_0305);
+        let mut native = compute(&body, 0);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads });
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let io = io::raise(&p, &native).expect("IO");
+        let was = lower::TEST_HOST_NVIDIA.replace(Some(nvidia));
+        let shader = with_host_wave32(true, || super::super::emit(&EMPTY, &native, &p, &st, &io, &res));
+        lower::TEST_HOST_NVIDIA.set(was);
+        let shader = shader.expect("emit");
+        validate(&shader);
+        lower::int_image_load_tests::dxil_names(&shader.dxil)
+    }
+
+    #[test]
+    fn a_wave64_lane_number_on_nvidia_comes_straight_from_the_flat_thread_index() {
+        for threads in [[64, 1, 1], [32, 2, 1], [16, 4, 1]] {
+            let names = lane_number_names(threads, true);
+            assert!(names.iter().any(|n| n == "dx.op.flattenedThreadIdInGroup.i32"), "{threads:?}: {names:?}");
+            assert!(
+                !names.iter().any(|n| n == "dx.op.waveReadLaneFirst.i32" || n == "dx.op.waveGetLaneIndex"),
+                "{threads:?}: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wave64_lane_number_off_nvidia_keeps_the_wave_base() {
+        let names = lane_number_names([64, 1, 1], false);
+        assert!(names.iter().any(|n| n == "dx.op.waveReadLaneFirst.i32"), "{names:?}");
+    }
+
     /// The lowest remaining lane leaves each round. The two halves run 32
     /// and 64 rounds respectively. The optional barrier has its own block.
     fn rank_loop(barrier: bool) -> Vec<u32> {
@@ -1103,6 +1138,7 @@ mod gpu {
             slot_views: l.slot_views,
                 flat_tables: l.flat_tables,
                 promo_cbvs: l.promo_cbvs,
+                static_views: l.static_views,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -2424,6 +2460,47 @@ mod zero_hlsl_nonrt_tests {
     }
 
     #[test]
+    fn guarded_lds_reads_use_the_active_address_or_a_constant_in_bounds() {
+        let Some(tools) = std::env::var_os("LARP_TOOLS") else { return };
+        let bin = std::path::PathBuf::from(tools).join("dxc/bin");
+        for (src, constant) in [(1, false), (int(0), true), (int(4), true)] {
+            let mut words = if constant {
+                vec![vop1(1, 2, src)]
+            } else {
+                vec![vop1(1, 2, 255), 0x3f80_0000] // stale float bits
+            };
+            words.extend([
+                0x7d84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xbe8c_246a, // s_and_saveexec_b64 s[12:13], vcc
+            ]);
+            if !constant {
+                words.push(vop1(1, 2, src));
+            }
+            words.extend(ds(0x36, 2, 0, 0, 0, 0));
+            words.extend([0xbf8c_c07f, 0xbefe_040c]);
+            words.extend(mubuf_store_raw(0, 0, 0));
+            let (shader, _) = lower_cs_wave64(&words, 512, Lowering::default());
+            let path = std::env::temp_dir().join(format!("larp-guarded-lds-{}-{src}.dxil", std::process::id()));
+            std::fs::write(&path, shader.dxil).unwrap();
+            let dxv = std::process::Command::new(bin.join("dxv")).arg(&path).output().unwrap();
+            let dump = std::process::Command::new(bin.join("dxc")).arg("-dumpbin").arg(&path).output().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(dxv.status.success(), "{}", String::from_utf8_lossy(&dxv.stderr));
+            assert!(dump.status.success());
+            let text = String::from_utf8(dump.stdout).unwrap();
+            let gep = text.lines().find(|l| l.contains("getelementptr") && l.contains("@lds")).expect("LDS read");
+            if constant {
+                let index = (src - int(0)) / 4;
+                assert!(gep.contains(&format!("@lds, i32 0, i32 {index}")), "{gep}");
+            } else {
+                let index = gep.split("i32 ").last().unwrap().trim_end_matches(')');
+                let def = text.lines().find(|l| l.trim_start().starts_with(&format!("{index} = "))).unwrap();
+                assert!(def.contains("select i1") && def.ends_with("i32 0"), "{def}");
+            }
+        }
+    }
+
+    #[test]
     fn exchanges_alternate_banks_and_gather_within_block() {
         // Two independent v_readfirstlane_b32s followed by a dependent one (plus one v_readlane_b32
         // to force cross-half Wave64-on-Wave32 lowering): with ample LDS (`xbanks = true`),
@@ -2813,13 +2890,132 @@ mod one_wave_lds_meeting_tests {
         let st = structure::structure(&p).expect("structure");
         let whole = lower::all_lane_blocks(&st).expect("all-lane blocks");
         let meet = lower::one_wave_lds_meetings(&p, &st, Some(&whole));
-        let fences = lower::guarded_lds_fences(&p, &st, Some(&whole), &meet);
+        let fences = lower::guarded_lds_fences(&p, &st, Some(&whole), &meet, true);
         (p, st, whole, fences)
     }
 
     fn inst_at(p: &ir::Program, name: &str) -> (usize, usize) {
         let b = block_with(p, name);
         (b, p.blocks[b].insts.iter().position(|i| i.name() == name).expect(name))
+    }
+
+    const V_MOV_V2_V0: u32 = 0x7E04_0300;
+    const V_CMP_NE_U32_VCC_ZERO_V0: u32 = 0x7D8A_0080;
+    const S_CBRANCH_VCCNZ_TO_THE_END: u32 = 0xBF87_0008;
+    const S_CBRANCH_EXECZ_TO_THE_END: u32 = 0xBF88_0008;
+
+    fn every_lane_writes_one_word(data: u32, early_out: &[u32]) -> NativeProgram {
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend([V_MOV_V1_ZERO, data]);
+        words.extend(early_out);
+        words.extend(DS_WRITE_B32_V1_V2);
+        words.extend(DS_READ_B32_V0_V1);
+        words.push(S_WAITCNT_LGKMCNT_0);
+        words.extend(BUFFER_STORE_DWORD_V0_S8);
+        words.push(S_ENDPGM);
+        if !early_out.is_empty() {
+            words.push(S_ENDPGM);
+        }
+        native_of(&words)
+    }
+
+    #[test]
+    fn every_lane_reading_back_the_one_uniform_word_it_wrote_does_not_meet() {
+        let native = every_lane_writes_one_word(V_MOV_V2_S0, &[]);
+        let (_, _, _, fences) = fences(&native);
+        assert!(fences.before.is_empty() && !fences.exit.contains(&true));
+        assert_eq!(emitted_barriers(&native), 0);
+    }
+
+    #[test]
+    fn every_lane_writing_its_own_value_to_one_word_meets_before_the_read() {
+        let native = every_lane_writes_one_word(V_MOV_V2_V0, &[]);
+        let (p, _, whole, fences) = fences(&native);
+        let read = inst_at(&p, "ds_read_b32");
+        assert!(whole[read.0], "the read runs on every lane");
+        assert_eq!(fences.before.iter().copied().collect::<Vec<_>>(), [read]);
+        assert_eq!(emitted_barriers(&native), 1);
+    }
+
+    #[test]
+    fn a_one_thread_group_does_not_meet_itself_over_its_own_write() {
+        let mut native = every_lane_writes_one_word(V_MOV_V2_V0, &[]);
+        let StageIo::Cs(cs) = &mut native.io else {
+            panic!("a compute program");
+        };
+        cs.threads = [1, 1, 1];
+        assert_eq!(emitted_barriers(&native), 0);
+    }
+
+    fn widened_early_outs(native: &NativeProgram) -> (ir::Program, Vec<usize>) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let prev = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let early = lower::one_wave_lds_early_outs(&p, &st, native);
+        lower::TEST_HOST_WAVE32.set(prev);
+        let mut early: Vec<usize> = early.into_iter().collect();
+        early.sort_unstable();
+        (p, early)
+    }
+
+    #[test]
+    fn a_wave_wide_early_out_to_the_end_is_kept_so_the_lanes_left_meet() {
+        for (early_out, branch) in [
+            (&[V_CMP_EQ_U32_VCC_ZERO_V0, S_CBRANCH_VCCNZ_TO_THE_END][..], "s_cbranch_vccnz"),
+            (&[V_CMP_NE_U32_VCC_ZERO_V0, S_AND_SAVEEXEC_B32_S20_VCC, S_CBRANCH_EXECZ_TO_THE_END][..], "s_cbranch_execz"),
+        ] {
+            let native = every_lane_writes_one_word(V_MOV_V2_V0, early_out);
+            let (p, early) = widened_early_outs(&native);
+            assert_eq!(early, [block_with(&p, branch)], "{branch}");
+            assert_eq!(emitted_barriers(&native), 1, "{branch}");
+        }
+    }
+
+    const S_CBRANCH_VCCNZ_PAST_THE_LOOP: u32 = 0xBF87_000B;
+    const S_CBRANCH_VCCZ_OUT_OF_THE_LOOP: u32 = 0xBF86_0001;
+    const S_BRANCH_BACK_TO_THE_HEAD: u32 = 0xBF82_FFF8;
+
+    fn every_lane_meets_its_word_in_a_loop_it_leaves_as_a_wave() -> NativeProgram {
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend([V_MOV_V1_ZERO, V_MOV_V2_V0, V_CMP_EQ_U32_VCC_ZERO_V0, S_CBRANCH_VCCNZ_PAST_THE_LOOP]);
+        words.extend(DS_WRITE_B32_V1_V2);
+        words.extend(DS_READ_B32_V0_V1);
+        words.extend([S_WAITCNT_LGKMCNT_0, V_CMP_NE_U32_VCC_ZERO_V0, S_CBRANCH_VCCZ_OUT_OF_THE_LOOP, S_BRANCH_BACK_TO_THE_HEAD]);
+        words.extend(BUFFER_STORE_DWORD_V0_S8);
+        words.extend([S_ENDPGM, S_ENDPGM]);
+        native_of(&words)
+    }
+
+    #[test]
+    fn a_wave_wide_loop_exit_behind_an_early_out_is_kept_so_the_lanes_meet_inside() {
+        let native = every_lane_meets_its_word_in_a_loop_it_leaves_as_a_wave();
+        let (p, early) = widened_early_outs(&native);
+        let mut expected = vec![block_with(&p, "s_cbranch_vccnz"), block_with(&p, "s_cbranch_vccz")];
+        expected.sort_unstable();
+        assert_eq!(early, expected);
+        assert_eq!(emitted_barriers(&native), 1);
+    }
+
+    const S_CBRANCH_EXECZ_PAST_THE_WRITE: u32 = 0xBF88_0002;
+
+    #[test]
+    fn a_wave_wide_early_out_over_lds_no_lane_reads_stays_per_lane() {
+        let mut words = vec![S_MOV_S5_ZERO];
+        words.extend(S_LOAD_DWORDX4_S8_S4);
+        words.extend([V_MOV_V1_ZERO, V_MOV_V2_V0, V_CMP_EQ_U32_VCC_ZERO_V0, S_CBRANCH_VCCNZ_TO_THE_END]);
+        words.extend(DS_WRITE_B32_V1_V2);
+        words.extend([V_CMP_NE_U32_VCC_ZERO_V0, S_AND_SAVEEXEC_B32_S20_VCC, S_CBRANCH_EXECZ_PAST_THE_WRITE]);
+        words.extend(DS_WRITE_B32_V1_V2);
+        words.extend([S_ENDPGM, S_ENDPGM]);
+        assert_eq!(widened_early_outs(&native_of(&words)).1, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_wave_wide_early_out_with_no_lds_hazard_behind_it_stays_per_lane() {
+        let native = every_lane_writes_one_word(V_MOV_V2_S0, &[V_CMP_EQ_U32_VCC_ZERO_V0, S_CBRANCH_VCCNZ_TO_THE_END]);
+        assert_eq!(widened_early_outs(&native).1, Vec::<usize>::new());
     }
 
     #[test]
@@ -3260,11 +3456,19 @@ mod lds_or_reduction_tests {
 }
 
 mod lane_loop_exit_tests {
-    use super::super::lower;
+    use super::super::{lower, shader};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
-    use crate::{io, ir, structure};
+    use crate::{Container, io, ir, resource, structure};
+
+    const EMPTY: Container<'static> = Container {
+        digest: [0; 16],
+        version: (0, 0),
+        size: 0,
+        parts: Vec::new(),
+        raw: &[],
+    };
 
     const V_MOV_V3_S5: u32 = 0x7E06_0205;
     const S_MOV_S5_ZERO: u32 = 0xBE85_0380;
@@ -3359,8 +3563,8 @@ mod lane_loop_exit_tests {
         let header = (0..p.blocks.len()).find(|&h| p.blocks[h].preds.contains(&latch) && rpo[h] <= rpo[latch]).expect("header");
         let folds = lower::guard_exits(&st, &rpo, &[header]);
         assert_eq!(folds.len(), 1, "{folds:?}");
-        let (&at, &(h, leave)) = folds.iter().next().expect("fold");
-        assert_eq!((at, h, leave), (test, header, out));
+        let (&at, found) = folds.iter().next().expect("fold");
+        assert_eq!((at, found.as_slice()), (test, &[(header, out)][..]));
     }
 
     struct LaneLoop {
@@ -3440,13 +3644,13 @@ mod lane_loop_exit_tests {
     fn a_loop_with_a_second_exit_takes_its_limit_at_the_test_that_cuts_its_latch() {
         let (plain, _) = loop_with_a_body_block(false);
         let folds = lower::guard_exits(&plain.st, &plain.rpo, &[plain.header]);
-        assert_eq!(folds.get(&plain.test), Some(&(plain.header, plain.out)), "{folds:?}");
+        assert_eq!(folds.get(&plain.test), Some(&vec![(plain.header, plain.out)]), "{folds:?}");
         let (two_exits, body) = loop_with_a_body_block(true);
         assert!(matches!(two_exits.st.exits[two_exits.latch], structure::LaneExit::Jump(t) if t == two_exits.header));
         assert!(matches!(two_exits.st.exits[body], structure::LaneExit::Branch { not_taken, .. } if not_taken == two_exits.out));
         let folds = lower::guard_exits(&two_exits.st, &two_exits.rpo, &[two_exits.header]);
         assert_eq!(folds.len(), 1, "{folds:?}");
-        assert_eq!(folds.get(&two_exits.test), Some(&(two_exits.header, two_exits.out)), "{folds:?}");
+        assert_eq!(folds.get(&two_exits.test), Some(&vec![(two_exits.header, two_exits.out)]), "{folds:?}");
     }
 
     #[test]
@@ -3461,14 +3665,14 @@ mod lane_loop_exit_tests {
         assert!(matches!(l.st.exits[l.latch], structure::LaneExit::Jump(t) if t == header));
         let folds = lower::guard_exits(&l.st, &l.rpo, &[header]);
         assert_eq!(folds.len(), 1, "{folds:?}");
-        assert_eq!(folds.get(&l.test), Some(&(header, l.out)), "{folds:?}");
+        assert_eq!(folds.get(&l.test), Some(&vec![(header, l.out)]), "{folds:?}");
     }
 
     #[test]
     fn a_loop_whose_latch_is_reachable_around_its_test_keeps_its_latch_guard() {
         let (through_test, _) = loop_with_a_new_header(false);
         let folds = lower::guard_exits(&through_test.st, &through_test.rpo, &[through_test.header]);
-        assert_eq!(folds.get(&through_test.test), Some(&(through_test.header, through_test.out)), "{folds:?}");
+        assert_eq!(folds.get(&through_test.test), Some(&vec![(through_test.header, through_test.out)]), "{folds:?}");
         let (around_test, header) = loop_with_a_new_header(true);
         assert_ne!(header, around_test.test);
         assert!(matches!(around_test.st.exits[around_test.latch], structure::LaneExit::Jump(t) if t == header));
@@ -3489,8 +3693,8 @@ mod lane_loop_exit_tests {
         l.st.exits[latch] = structure::LaneExit::Jump(header);
         let folds = lower::guard_exits(&l.st, &l.rpo, &[header]);
         assert_eq!(folds.len(), 2, "{folds:?}");
-        assert_eq!(folds.get(&l.test), Some(&(header, out)), "{folds:?}");
-        assert_eq!(folds.get(&second), Some(&(header, out)), "{folds:?}");
+        assert_eq!(folds.get(&l.test), Some(&vec![(header, out)]), "{folds:?}");
+        assert_eq!(folds.get(&second), Some(&vec![(header, out)]), "{folds:?}");
     }
 
     #[test]
@@ -3528,5 +3732,71 @@ mod lane_loop_exit_tests {
         assert!(after[block_with(&p, "buffer_store_dword")]);
         assert!(!after[block_with(&p, "v_add_nc_u32")] && inside[block_with(&p, "v_add_nc_u32")]);
         assert!(!after[0]);
+    }
+
+    #[test]
+    fn nested_loops_sharing_an_exit_test_both_fold_their_guards() {
+        let mut l = lane_loop();
+        let (inner, latch, out, test) = (l.header, l.latch, l.out, l.test);
+        let at = l.rpo[inner] - 1;
+        let outer = add_block(&mut l, structure::LaneExit::Jump(inner), at);
+        for b in (0..outer).filter(|&b| b != latch && l.rpo[b] != usize::MAX) {
+            retarget(&mut l.st.exits[b], inner, outer);
+        }
+        let structure::LaneExit::Branch { taken, not_taken, .. } = l.st.exits[test] else { panic!("test exit") };
+        let inside = if taken == out { not_taken } else { taken };
+        let at = l.rpo[latch] + 1;
+        let outer_latch = add_block(&mut l, structure::LaneExit::Jump(outer), at);
+        let at = l.rpo[inside] - 1;
+        let side = add_block(
+            &mut l,
+            structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: inside, not_taken: outer_latch },
+            at,
+        );
+        retarget(&mut l.st.exits[test], inside, side);
+        let at = l.rpo[out];
+        let [first, second] = [at + 1, at + 3].map(|rpo| add_block(&mut l, structure::LaneExit::End, rpo));
+        l.st.exits[out] = structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: first, not_taken: second };
+        let folds = lower::guard_exits(&l.st, &l.rpo, &[inner, outer]);
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        assert_eq!(folds.get(&test), Some(&vec![(inner, out), (outer, out)]), "{folds:?}");
+    }
+
+    #[test]
+    fn guard_exits_prefers_non_end_merge_exit_over_early_end_exit() {
+        let (mut l, body) = loop_with_a_body_block(true);
+        let out = l.out;
+        let after = l.rpo[out] + 1;
+        let end = add_block(&mut l, structure::LaneExit::End, after);
+        let at = l.rpo[out] - 1;
+        let merge = add_block(
+            &mut l,
+            structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: out, not_taken: end },
+            at,
+        );
+        retarget(&mut l.st.exits[body], out, merge);
+        let folds = lower::guard_exits(&l.st, &l.rpo, &[l.header]);
+        assert_eq!(folds.len(), 1, "{folds:?}");
+        assert_eq!(folds.get(&body), Some(&vec![(l.header, merge)]), "{folds:?}");
+    }
+
+    #[test]
+    fn pixel_shader_jump_latched_loop_folds_without_discard_abort() {
+        let mut native = program(&jump_latched_loop());
+        native.stage = HwStage::Ps;
+        native.io = StageIo::Ps {
+            inputs: Vec::new(),
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0,
+            patches: Vec::new(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("IO");
+        let (shader, ops) = shader::recording(|| super::super::emit(&EMPTY, &native, &p, &st, &io, &res));
+        shader.expect("emit");
+        assert_eq!(ops.iter().filter(|op| *op == "discard").count(), 1, "{ops:?}");
     }
 }

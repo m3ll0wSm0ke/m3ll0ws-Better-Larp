@@ -61,7 +61,7 @@
 //!
 //! Translated programs that query a structure view (`larp_shader::emit::sites`) are bound
 //! the host top level of the view's address ([`structure`]), or an empty top level of ours
-//! when none was built there.
+//! when none was built there (on AMD and Intel they are dropped until it is, [`drops_unbuilt`]).
 //!
 //! The title's compacted-size asks are answered from the host structure's own post-build
 //! information (emitted into a layer buffer at the build, copied into the title's destination
@@ -109,8 +109,15 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, QueueFence, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+pub(crate) mod async_blas;
 mod opt;
+mod ptlas;
 mod scratch;
+
+pub(crate) fn log_shutdown_stats() {
+    ptlas::log_shutdown();
+    async_blas::log_shutdown();
+}
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -167,6 +174,8 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// Persistent TLAS (`LARP_PTLAS=1`) layer-owned inert stand-in BLAS (`None` when off).
+    ptlas_inert_blas: Option<(ID3D12Resource, u64)>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -190,6 +199,22 @@ struct Copies {
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+    /// [`ptlas::INSTANCES_PTLAS`], compiled only when `LARP_PTLAS=1`.
+    instances_ptlas: Option<Pass>,
+}
+
+impl Ready {
+    /// Returns the PTLAS instance-translation pass and its non-null inert stand-in BLAS GPU VA
+    /// when `LARP_PTLAS=1` is enabled and both initialized cleanly.
+    #[inline]
+    fn ptlas_instances_pass(&self) -> Option<(&Pass, &ID3D12Resource, u64)> {
+        if !ptlas::enabled() {
+            return None;
+        }
+        let pass = self.copies.instances_ptlas.as_ref()?;
+        let (res, gpu) = self.ptlas_inert_blas.as_ref()?;
+        ptlas::can_activate(true, Some(*gpu)).then_some((pass, res, *gpu))
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -274,6 +299,15 @@ fn make_ready() -> Option<Ready> {
     };
     crate::host::name(&counts, || "host ray tracing counts".into());
     let empty = make_empty(host, &device)?;
+    let ptlas_inert_blas = if ptlas::enabled() {
+        let built = ptlas::build_inert_blas(host, &device);
+        if built.is_none() {
+            tracing::warn!("host ray tracing: failed to build PTLAS inert stand-in BLAS; LARP_PTLAS will fail closed");
+        }
+        built
+    } else {
+        None
+    };
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -283,6 +317,7 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        ptlas_inert_blas,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -302,6 +337,15 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles_fast = pass_with_root(device, "triangle positions (fast)", TRIANGLES_F32_I16_NOTF, &triangles.root);
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances_ptlas = if ptlas::enabled() {
+        let compiled = pass(device, "PTLAS instances with inert stand-in", ptlas::INSTANCES_PTLAS, &INSTANCES_PTLAS_ROOT);
+        if compiled.is_none() {
+            tracing::warn!("host ray tracing: failed to compile INSTANCES_PTLAS pass; LARP_PTLAS will fail closed");
+        }
+        compiled
+    } else {
+        None
+    };
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -318,7 +362,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, triangles_fast, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, triangles_fast, copy, instances, instances_ptlas })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -1204,7 +1248,7 @@ struct UnsubmittedCancel {
     refit_dests: Vec<u64>,
     pending_tokens: Vec<(u64, u64)>,
     post_slots: Vec<(u64, usize)>,
-    restore_committed: Mutex<HashMap<u64, (Structure, Option<Refit>)>>,
+    restore_committed: Mutex<HashMap<u64, (Structure, Option<Refit>, Option<ptlas::Slot>)>>,
 }
 
 impl UnsubmittedCancel {
@@ -1240,7 +1284,7 @@ fn cancel_unsubmitted_recording(
     refit_dests: &[u64],
     pending_tokens: &[(u64, u64)],
     post_slots: &[(u64, usize)],
-    mut restore_committed: HashMap<u64, (Structure, Option<Refit>)>,
+    mut restore_committed: HashMap<u64, (Structure, Option<Refit>, Option<ptlas::Slot>)>,
 ) {
     if !dests.is_empty() {
         let mut dropped = Vec::new();
@@ -1249,12 +1293,15 @@ fn cancel_unsubmitted_recording(
             if let Some(m) = m.as_mut() {
                 for &dest in dests {
                     if m.get(&dest).is_some_and(|s| s.record_id == record_id) {
-                        if let Some((prev_s, prev_r)) = restore_committed.remove(&dest) {
+                        if let Some((prev_s, prev_r, prev_p)) = restore_committed.remove(&dest) {
                             if let Some(discarded) = put(m, dest, prev_s) {
                                 dropped.push(discarded);
                             }
                             if prev_r.is_some() {
                                 refit_note(dest, prev_r);
+                            }
+                            if prev_p.is_some() {
+                                ptlas::note(dest, prev_p);
                             }
                         } else if let Some(old) = gone(m, dest) {
                             dropped.push(old);
@@ -1275,6 +1322,7 @@ fn cancel_unsubmitted_recording(
                 }
             }
         }
+        ptlas::cancel_recording(record_id, refit_dests);
     }
     if !pending_tokens.is_empty() {
         let mut s = heap_slots();
@@ -1421,12 +1469,14 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
     refit_note(at, None);
+    ptlas::note(at, None);
     old
 }
 
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     refit_note(at, None);
+    ptlas::note(at, None);
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
         mark_bottom_dirty(at);
@@ -2119,8 +2169,9 @@ fn warn_dropped_before_ready() {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
+/// what it holds until `list` is reset. `None` before [`Ready`] is made, and on AMD/Intel
+/// while the named top level is not built ([`drops_unbuilt`]): the dispatch is dropped.
+/// Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
 ///
@@ -2140,11 +2191,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         warn_dropped_before_ready();
         return None;
     };
-    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
+        list.note_rt_read();
         list.keep(&s.resource);
         keep_span(list, &s.span);
         keep_span(list, &s.prev_span);
@@ -2167,9 +2218,79 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    if resolve_structure_action(false, title, drops_unbuilt()) == StructureAction::DropUnbuilt {
+        count(hash, P_DROPPED);
+        return None;
+    }
+    list.note_rt_read();
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructureAction {
+    BindHost,
+    DropUnbuilt,
+    BindEmpty,
+}
+
+/// Whether a view names a top level (asked once none was found built there), not none.
+fn names_unbuilt(title: Option<u64>) -> bool {
+    title.is_some_and(|at| at != 0)
+}
+
+fn resolve_structure_action(has_built_tlas: bool, title: Option<u64>, drop_unbuilt: bool) -> StructureAction {
+    if has_built_tlas {
+        StructureAction::BindHost
+    } else if names_unbuilt(title) && drop_unbuilt {
+        StructureAction::DropUnbuilt
+    } else {
+        StructureAction::BindEmpty
+    }
+}
+
+fn drops_unbuilt_default_for_vendor(vendor: Option<u32>) -> bool {
+    matches!(vendor, Some(AMD_VENDOR_ID | INTEL_VENDOR_ID))
+}
+
+fn drops_unbuilt_for(raw: Option<&str>, vendor: Option<u32>) -> bool {
+    switch_or(raw, drops_unbuilt_default_for_vendor(vendor))
+}
+
+/// Whether a program bound to a top level that is not built yet is dropped instead of
+/// running over the empty one: auto-enabled on AMD (`0x1002`) and Intel (`0x8086`),
+/// where pre-TLAS world-entry dispatches hang or remove the device; off by default
+/// on NVIDIA (`0x10de`). `LARP_RT_DROP_UNBUILT=0/1` overrides.
+fn drops_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let raw = std::env::var("LARP_RT_DROP_UNBUILT").ok();
+    if let Some(explicit) = parse_switch_word(raw.as_deref()) {
+        return *ON.get_or_init(|| {
+            tracing::info!(
+                on = explicit,
+                override_env = true,
+                "host ray tracing: programs wait for their top level (LARP_RT_DROP_UNBUILT)"
+            );
+            explicit
+        });
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let vendor = host.adapter_vendor();
+    *ON.get_or_init(|| {
+        let on = drops_unbuilt_for(raw.as_deref(), vendor);
+        tracing::info!(
+            on,
+            vendor = format_args!("{:#06x}", vendor.unwrap_or(0)),
+            "host ray tracing: programs wait for their top level (LARP_RT_DROP_UNBUILT)"
+        );
+        on
+    })
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -3547,6 +3668,9 @@ struct Job {
     /// while preserving its exact ordered position, level, destination, and post-build targets
     /// for `record_jobs()` ordered refusal handling (P0-RT2).
     early_refused: bool,
+    own_compaction: bool,
+    ptlas_fallback: bool,
+    unplaced: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -3585,6 +3709,19 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 jobs.push(job);
                 continue;
             }
+            // Persistent TLAS (`LARP_PTLAS=1`): fail closed to a normal non-ALLOW_UPDATE full
+            // build BEFORE `placed_with_hint` if the destination room cannot fit ALLOW_UPDATE.
+            if ready.ptlas_instances_pass().is_some() && job.top && job.flags & 0x20 == 0
+                && range_at(dest).is_some_and(|(_, room, _)| room > 0 && room < job.info.ResultDataMaxSizeInBytes)
+            {
+                size_job_with(ready, &mut job, false);
+                job.ptlas_fallback = true;
+                ptlas::record_size_fallback();
+                if job.early_refused {
+                    jobs.push(job);
+                    continue;
+                }
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -3606,6 +3743,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let Some(placement) = placed_with_hint(dest, need, job.top, existing_in_slab, what, false) else {
                 mark_job_early_refused(&mut job);
+                job.unplaced = true;
                 jobs.push(job);
                 continue;
             };
@@ -3616,6 +3754,21 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 jobs.push(job);
                 continue;
             };
+            if ready.ptlas_instances_pass().is_some()
+                && job.top
+                && job.flags & 0x20 == 0
+                && !job.ptlas_fallback
+                && (scratch_bytes < job.info.UpdateScratchDataSizeInBytes
+                    || scratch_bytes < job.info.ScratchDataSizeInBytes)
+            {
+                size_job_with(ready, &mut job, false);
+                job.ptlas_fallback = true;
+                ptlas::record_size_fallback();
+                if job.early_refused {
+                    jobs.push(job);
+                    continue;
+                }
+            }
             if let Placement::Block(block, span) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
@@ -3649,6 +3802,10 @@ fn mark_job_early_refused(job: &mut Job) {
     job.block = None;
     job.span = None;
     job.scratch = None;
+}
+
+pub(crate) fn takes_post_size(copy: &crate::shadow::Shadow, dest: u64) -> bool {
+    copy.left(dest) >= 8 && (!copy.owned() || copy.gut()) && !copy.uploaded()
 }
 
 fn title_scratch(dest: u64, at: u64, all: &[u64], evict_now: bool) -> Option<(u64, u64, ID3D12Resource)> {
@@ -3772,6 +3929,7 @@ fn post_asks(n: Option<u32>, at: Option<u64>) -> Vec<u64> {
 }
 
 const AMD_VENDOR_ID: u32 = 0x1002;
+const INTEL_VENDOR_ID: u32 = 0x8086;
 
 /// Whether to compact rehydrated static bottom levels after their build.
 pub(crate) fn own_compaction() -> bool {
@@ -3786,7 +3944,7 @@ pub(crate) fn own_compaction() -> bool {
         return own_compaction_without_dedicated_memory(&ON, raw.as_deref());
     }
     *ON.get_or_init(|| {
-        let on = own_compaction_for(raw.as_deref(), vendor_id != Some(AMD_VENDOR_ID));
+        let on = switch_or(raw.as_deref(), vendor_id != Some(AMD_VENDOR_ID));
         tracing::info!(
             on,
             amd = vendor_id == Some(AMD_VENDOR_ID),
@@ -3800,32 +3958,73 @@ pub(crate) fn own_compaction() -> bool {
 #[inline(never)]
 fn own_compaction_without_dedicated_memory(on: &OnceLock<bool>, raw: Option<&str>) -> bool {
     let Some(host) = crate::host::host_if_initialized() else {
-        return own_compaction_for(raw, false);
+        return switch_or(raw, false);
     };
-    *on.get_or_init(|| own_compaction_for(raw, !host.is_amd()))
+    *on.get_or_init(|| switch_or(raw, !host.is_amd()))
 }
 
-fn own_compaction_for(raw: Option<&str>, default: bool) -> bool {
+fn parse_switch_word(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "on" | "true" | "yes") => true,
-        Some("0" | "off" | "false" | "no") => false,
-        _ => default,
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
     }
+}
+
+/// A switch's value read from the environment, `default` when unset or not a switch word.
+fn switch_or(raw: Option<&str>, default: bool) -> bool {
+    parse_switch_word(raw).unwrap_or(default)
 }
 
 #[cfg(test)]
 #[test]
 fn static_compaction_respects_explicit_overrides() {
     for unset in [None, Some(" "), Some("typo")] {
-        assert!(own_compaction_for(unset, true));
-        assert!(!own_compaction_for(unset, false));
+        assert!(switch_or(unset, true));
+        assert!(!switch_or(unset, false));
     }
     for off in ["0", "off", " false ", "NO"] {
-        assert!(!own_compaction_for(Some(off), true));
+        assert!(!switch_or(Some(off), true));
     }
     for on in ["1", "on", " true ", "YES"] {
-        assert!(own_compaction_for(Some(on), false));
+        assert!(switch_or(Some(on), false));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pre_tlas_guard_vendor_defaults_and_state_transitions() {
+    assert!(names_unbuilt(Some(0x3_b214_0000)));
+    assert!(!names_unbuilt(Some(0)));
+    assert!(!names_unbuilt(None));
+
+    // Vendor defaults: ON for AMD (0x1002) and Intel (0x8086); OFF for NVIDIA (0x10de), WARP, unknown.
+    for unset in [None, Some(""), Some("auto"), Some(" AUTO "), Some("typo")] {
+        assert!(drops_unbuilt_for(unset, Some(AMD_VENDOR_ID)), "AMD {unset:?}");
+        assert!(drops_unbuilt_for(unset, Some(INTEL_VENDOR_ID)), "Intel {unset:?}");
+        assert!(!drops_unbuilt_for(unset, Some(0x10de)), "NVIDIA {unset:?}");
+        assert!(!drops_unbuilt_for(unset, Some(0x1414)), "WARP {unset:?}");
+        assert!(!drops_unbuilt_for(unset, None), "None {unset:?}");
+    }
+    // Explicit env overrides win for every vendor.
+    for vendor in [Some(AMD_VENDOR_ID), Some(INTEL_VENDOR_ID), Some(0x10de), None] {
+        for on in ["1", "on", " true ", "YES"] {
+            assert!(drops_unbuilt_for(Some(on), vendor), "{vendor:?} {on}");
+        }
+        for off in ["0", "off", " false ", "NO"] {
+            assert!(!drops_unbuilt_for(Some(off), vendor), "{vendor:?} {off}");
+        }
+    }
+
+    // State transition: before TLAS is built, AMD/Intel drop named views; null views keep empty TLAS;
+    // once TLAS is built, all vendors bind the host TLAS.
+    let tlas = Some(0x3_b214_0000);
+    assert_eq!(resolve_structure_action(false, tlas, true), StructureAction::DropUnbuilt);
+    assert_eq!(resolve_structure_action(false, tlas, false), StructureAction::BindEmpty);
+    assert_eq!(resolve_structure_action(false, Some(0), true), StructureAction::BindEmpty);
+    assert_eq!(resolve_structure_action(false, None, true), StructureAction::BindEmpty);
+    assert_eq!(resolve_structure_action(true, tlas, true), StructureAction::BindHost);
+    assert_eq!(resolve_structure_action(true, tlas, false), StructureAction::BindHost);
 }
 
 #[cfg(test)]
@@ -4305,6 +4504,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
             if auto_compact && !job.top && job.flags & 0x1 == 0 {
+                job.own_compaction = job.flags & ALLOW_COMPACTION == 0;
                 job.flags |= ALLOW_COMPACTION;
             }
             size_job(ready, &mut job);
@@ -4645,6 +4845,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         scratch_buffer: None,
         posts: Vec::new(),
         early_refused: false,
+        own_compaction: false,
+        ptlas_fallback: false,
+        unplaced: false,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -4717,21 +4920,11 @@ fn elide_native_position_copies_with(
     op98_active && elide_requested && replace_clean()
 }
 
-// An immutable empty replacement set leaves only the native emitter (also
-// used by fallback, both heap widths and root-budget recompilation).
 fn elide_native_position_copies() -> bool {
-    static REPLACE_CLEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     elide_native_position_copies_with(
         larp_shader::emit::sites::nvapi_op98(),
         crate::perf_flags::rt_nvapi_elide_copies(),
-        || {
-            *REPLACE_CLEAN.get_or_init(|| {
-                crate::shader_replace::switched_off()
-                    && crate::shader_replace::open().is_ok()
-                    && crate::shader_replace::identity() == *blake3::hash(b"larp-shader-replace-identity-v1\0").as_bytes()
-                    && crate::shader_replace::counts()[1] == 0
-            })
-        },
+        || !crate::shader_replace::replacements_read_positions(),
     )
 }
 
@@ -4765,6 +4958,10 @@ fn host_prebuild(ready: &Ready, mut inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    size_job_with(ready, job, true);
+}
+
+fn size_job_with(ready: &Ready, job: &mut Job, allow_ptlas: bool) {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
@@ -4777,7 +4974,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs_with(job.top, job.flags & !0x20, job.count, &geometries, instances, allow_ptlas);
     if let Some(info) = host_prebuild(ready, inputs, &geometries) {
         job.info = info;
     } else {
@@ -5031,9 +5228,24 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-    // Top levels built for refits take updates: their sizes (the title's prebuild answers,
-    // a build's own) and their builds alike.
-    let flags = if top && tl_refit_every().is_some() { flags | 0x1 } else { flags };
+    host_inputs_with(top, flags, count, geometries, instances, true)
+}
+
+fn host_inputs_with(
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: u64,
+    allow_ptlas: bool,
+) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // Top levels built for persistent refit (`LARP_PTLAS=1`) or legacy refits (`LARP_RT_TL_REFIT`)
+    // take updates: their sizes (the title's prebuild answers, a build's own) and their builds alike.
+    let flags = if top && allow_ptlas && (ptlas::enabled() || tl_refit_every().is_some()) {
+        flags | 0x1
+    } else {
+        flags
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -5100,7 +5312,16 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // D3D12 may need none for a structure it builds: the title is told 256 bytes (the
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
-            let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
+            let scratch = if result > 0 {
+                let need = if top && ptlas::enabled() {
+                    info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes)
+                } else {
+                    info.ScratchDataSizeInBytes
+                };
+                need.max(256)
+            } else {
+                info.ScratchDataSizeInBytes
+            };
             Some([result, scratch, info.UpdateScratchDataSizeInBytes])
         }
         Err(r) => {
@@ -5318,16 +5539,70 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
     let Some(ready) = made() else { return };
     let this = list as crate::object::This;
-    let tail = if crate::t4::enabled() && !rehydrate && crate::list::t4_eligible(this) {
-        use crate::t4::Reject;
-        if jobs.iter().any(|job| job.flags & ALLOW_COMPACTION != 0) {
-            crate::t4::rejected(Reject::Compaction);
-            None
-        } else if jobs.iter().any(|job| job.early_refused || !job.posts.is_empty() || nvapi_triangles(&job.geometries)) {
-            crate::t4::rejected(Reject::BuildEffects);
-            None
+    let mut async_blas_track = false;
+    let tail = if crate::t4::enabled() {
+        let p78_on = crate::t4::p78_enabled();
+        let async_on = async_blas::enabled();
+        if !async_on {
+            if !rehydrate && crate::list::t4_eligible(this) {
+                use crate::t4::Reject;
+                if jobs.iter().any(|job| job.flags & ALLOW_COMPACTION != 0) {
+                    reject_compaction(jobs.iter());
+                    None
+                } else if jobs.iter().any(|job| job.early_refused || !job.posts.is_empty() || nvapi_triangles(&job.geometries)) {
+                    crate::t4::rejected(Reject::BuildEffects);
+                    None
+                } else {
+                    crate::list::t4_tail()
+                }
+            } else {
+                None
+            }
         } else {
-            crate::list::t4_tail()
+            let summaries: Vec<async_blas::JobSummary> = jobs
+                .iter()
+                .map(|job| async_blas::JobSummary {
+                    top: job.top,
+                    flags: job.flags,
+                    has_posts: !job.posts.is_empty(),
+                    early_refused: job.early_refused,
+                    nvapi_triangles: nvapi_triangles(&job.geometries),
+                })
+                .collect();
+            match async_blas::evaluate_batch(p78_on, true, rehydrate, &summaries) {
+                async_blas::GateVerdict::Allow { require_p78 } => {
+                    if crate::list::t4_eligible_for(this, require_p78) {
+                        let t = crate::list::t4_tail();
+                        if !require_p78 {
+                            if t.is_some() {
+                                async_blas::note_eligible();
+                                async_blas_track = true;
+                            } else {
+                                async_blas::note_fallback(async_blas::FallbackReason::PacketRecordFailed);
+                            }
+                        }
+                        t
+                    } else {
+                        if !require_p78 {
+                            async_blas::note_fallback(async_blas::FallbackReason::ListIneligible);
+                        }
+                        None
+                    }
+                }
+                async_blas::GateVerdict::Fallback(reason) => {
+                    async_blas::note_fallback(reason);
+                    match reason {
+                        async_blas::FallbackReason::Compaction => reject_compaction(jobs.iter()),
+                        async_blas::FallbackReason::Posts
+                        | async_blas::FallbackReason::EarlyRefused
+                        | async_blas::FallbackReason::NvapiRefused => {
+                            crate::t4::rejected(crate::t4::Reject::BuildEffects);
+                        }
+                        _ => {}
+                    }
+                    None
+                }
+            }
         }
     } else {
         None
@@ -5336,7 +5611,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate, tail.is_some());
+        let passes = record_jobs(ready, l, jobs, rehydrate, tail.is_some(), async_blas_track);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -5424,7 +5699,9 @@ fn parse_lean_barriers(value: Option<&str>) -> bool {
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 #[inline(never)]
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool, try_t4: bool) -> bool {
+fn record_jobs(
+    ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool, try_t4: bool, async_blas_track: bool,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -5478,7 +5755,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
     let batch_submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let track_owned_compaction = rehydrate && post.is_some() && own_compaction();
     let mut compact_candidates = Vec::new();
-    let mut saved_committed: HashMap<u64, (Structure, Option<Refit>)> = HashMap::new();
+    let mut saved_committed: HashMap<u64, (Structure, Option<Refit>, Option<ptlas::Slot>)> = HashMap::new();
     let mut last_tlas_refusal: HashMap<u64, usize> = HashMap::new();
     let mut last_map_owner: HashMap<u64, Option<usize>> = HashMap::new();
     let mut recorded_refits: Vec<u64> = Vec::new();
@@ -5490,6 +5767,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
     let mut top_job_indices: Vec<usize> = Vec::new();
     let mut desc_stats: Vec<(usize, bool)> = Vec::new();
     plan_job_builds(l, &mut jobs, BuildPlanning {
+        ready,
         tables: &tables,
         pre_refused: &pre_refused,
         pre_evicted: &pre_evicted,
@@ -5537,7 +5815,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
         kept.give(written, tables, barriers, descs, build_memory, writes, tops, rt_ranges);
         return passes;
     }
-    let t4_packet = try_record_t4_jobs(try_t4, post.as_ref(), &jobs, &descs, &build_memory, &t4_snapshots);
+    let t4_packet = try_record_t4_jobs(try_t4, async_blas_track, post.as_ref(), &jobs, &descs, &build_memory, &t4_snapshots);
     // The layer's scratch, for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 || t4_packet.is_some() {
@@ -5717,20 +5995,48 @@ fn invalidate_job_refusals(last_post_refusal: &BTreeMap<u64, usize>, last_tlas_r
 
 #[inline(never)]
 fn try_record_t4_jobs(
-    try_t4: bool, post: Option<&Arc<PostBuild>>, jobs: &[Job], descs: &[scratch::Desc],
+    try_t4: bool, async_blas_track: bool, post: Option<&Arc<PostBuild>>, jobs: &[Job], descs: &[scratch::Desc],
     build_memory: &[scratch::BuildMem], t4_snapshots: &[Option<crate::t4::Snapshot>],
 ) -> Option<crate::t4::Packet> {
     if try_t4 {
         use crate::t4::Reject;
         let packet = if post.is_some() {
+            count_compaction_sources(&COMPACTION_REJECTS, jobs.iter().map(|job| (job.flags, job.own_compaction)));
+            if async_blas_track {
+                async_blas::note_fallback(async_blas::FallbackReason::PostBuildPresent);
+            }
             Err(Reject::Compaction)
-        } else if jobs.iter().any(|job| !job.posts.is_empty() || nvapi_triangles(&job.geometries)) {
+        } else if jobs.iter().any(|job| !job.posts.is_empty()) {
+            if async_blas_track {
+                async_blas::note_fallback(async_blas::FallbackReason::Posts);
+            }
+            Err(Reject::BuildEffects)
+        } else if !async_blas_track && jobs.iter().any(|job| nvapi_triangles(&job.geometries)) {
             Err(Reject::BuildEffects)
         } else {
+            let mut nvapi_count = 0u64;
             let builds = descs.iter().zip(build_memory).map(|((desc, k, _), &(_, scratch_bytes, result_bytes))| {
-                crate::t4::Build { desc, scratch_bytes, result_bytes, snapshot: t4_snapshots[*k].as_ref() }
+                let nvapi = nvapi_triangles(&jobs[*k].geometries);
+                if nvapi {
+                    nvapi_count += 1;
+                }
+                crate::t4::Build {
+                    desc,
+                    scratch_bytes,
+                    result_bytes,
+                    snapshot: t4_snapshots[*k].as_ref(),
+                    nvapi_triangles: nvapi,
+                }
             }).collect::<Vec<_>>();
-            host().ok_or(Reject::Allocation).and_then(|host| crate::t4::Packet::record(host, &builds))
+            let recorded = host().ok_or(Reject::Allocation).and_then(|host| crate::t4::Packet::record_kind(host, &builds, async_blas_track));
+            if async_blas_track {
+                match &recorded {
+                    Ok(_) => async_blas::note_packet_recorded(descs.len() as u64, nvapi_count),
+                    Err(Reject::BuildEffects) => async_blas::note_fallback(async_blas::FallbackReason::NvapiRefused),
+                    Err(_) => async_blas::note_fallback(async_blas::FallbackReason::PacketRecordFailed),
+                }
+            }
+            recorded
         };
         packet.inspect_err(|&why| crate::t4::rejected(why)).ok()
     } else {
@@ -5959,6 +6265,7 @@ fn prevalidate_rt_builds(jobs: &mut [Job], pre_refused: &mut [bool], pre_evicted
             note_static_trace_refusal(false, traversal_flags_with(false, flags, false, prefer_static_trace(), false));
             pre_refused[k] = true;
             if let Some(room) = bounds_err {
+                jobs[k].unplaced = true;
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                 log_refused_larger(dest, write_bytes, room, flags & 0x20 != 0, spanned.is_none());
             } else {
@@ -5976,7 +6283,7 @@ fn prevalidate_rt_builds(jobs: &mut [Job], pre_refused: &mut [bool], pre_evicted
         if should_pre_evict_refused(jobs.iter().map(|j| (j.dest, j.top)), pre_refused, k) {
             let dest = jobs[k].dest;
             pre_evicted[k] = true;
-            let old = map().as_mut().and_then(|m| gone(m, dest));
+            let old = map().as_mut().and_then(|m| refused_structure(m, &jobs[k]).taken());
             if let Some(old) = old {
                 ended(dest, Some(old));
             }
@@ -6121,7 +6428,7 @@ fn decode_job_inputs(
             if should_pre_evict_refused(jobs.iter().map(|j| (j.dest, j.top)), pre_refused, k) {
                 let dest = jobs[k].dest;
                 pre_evicted[k] = true;
-                let old = map().as_mut().and_then(|m| gone(m, dest));
+                let old = map().as_mut().and_then(|m| refused_structure(m, &jobs[k]).taken());
                 if let Some(old) = old {
                     ended(dest, Some(old));
                 }
@@ -6164,10 +6471,16 @@ fn translate_job_instances(
         let Some(addresses) = instance_table(table_upload, &live, |live| upload_instance_table(l, live)) else {
             continue;
         };
+        let ptlas_pass = ready.ptlas_instances_pass();
         let (first, synchronize) = instances_prepared.push(array.at, *passes);
         if first {
             crate::barriers::flush_for_dispatch(l);
-            ready.copies.instances.bind(l);
+            if let Some((pass, inert_res, _)) = ptlas_pass {
+                pass.bind(l);
+                l.keep(inert_res);
+            } else {
+                ready.copies.instances.bind(l);
+            }
             l.keep(&ready.counts);
         }
         l.hold(Box::new(array.clone()));
@@ -6181,8 +6494,13 @@ fn translate_job_instances(
         l.mark_work();
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, live.entries, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            if let Some((_, _, inert_gpu)) = ptlas_pass {
+                let constants = [job.count, live.entries, bias, 0, inert_gpu as u32, (inert_gpu >> 32) as u32];
+                l.list.SetComputeRoot32BitConstants(0, ptlas::INSTANCES_PTLAS_CONSTANTS, constants.as_ptr().cast(), 0);
+            } else {
+                let constants = [job.count, live.entries, bias, 0];
+                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            }
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             if bound_table != Some(addresses) {
                 l.list.SetComputeRootShaderResourceView(2, addresses[0]);
@@ -6226,6 +6544,7 @@ fn translate_job_instances(
 }
 
 struct BuildPlanning<'a> {
+    ready: &'a Ready,
     tables: &'a [scratch::Table],
     pre_refused: &'a [bool],
     pre_evicted: &'a [bool],
@@ -6244,7 +6563,7 @@ struct BuildPlanning<'a> {
     tops: &'a mut Vec<scratch::Top>,
     descs: &'a mut Vec<scratch::Desc>,
     compact_candidates: &'a mut Vec<(usize, PendingCompact<Lease>)>,
-    saved_committed: &'a mut HashMap<u64, (Structure, Option<Refit>)>,
+    saved_committed: &'a mut HashMap<u64, (Structure, Option<Refit>, Option<ptlas::Slot>)>,
     last_tlas_refusal: &'a mut HashMap<u64, usize>,
     last_map_owner: &'a mut HashMap<u64, Option<usize>>,
     recorded_refits: &'a mut Vec<u64>,
@@ -6260,6 +6579,7 @@ struct BuildPlanning<'a> {
 #[inline(never)]
 fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
     let BuildPlanning {
+        ready,
         tables,
         pre_refused,
         pre_evicted,
@@ -6298,8 +6618,10 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             if job.top {
                 last_tlas_refusal.insert(job.dest, k);
             }
-            if !pre_evicted[k] {
-                if let Some(old) = map().as_mut().and_then(|m| gone(m, job.dest)) {
+            if !pre_evicted[k]
+                && let Refused::Gone(old) = map().as_mut().map_or(Refused::Gone(None), |m| refused_structure(m, job))
+            {
+                if let Some(old) = old {
                     dropped_structures.push(old);
                 }
                 last_map_owner.insert(job.dest, None);
@@ -6358,10 +6680,58 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             flags &= !0x20;
         }
-        // A top level built for refits (`LARP_RT_TL_REFIT`): an update in place where the
-        // structure there is its last full build's and the description holds
-        // ([`refit_plan`]), else a full build.
-        let refit = job.top && !update && tl_refit_every().is_some();
+        let instance_descs = instances.map_or(0, |t| t.0);
+        let use_ptlas = job.top && !update && ready.ptlas_instances_pass().is_some();
+        let mut ptlas_decision: Option<ptlas::Decision> = None;
+        let mut allow_ptlas_inputs = !job.ptlas_fallback;
+        let mut info = job.info;
+        let mut ptlas_title_range: Option<u64> = None;
+        if use_ptlas && !job.ptlas_fallback {
+            let ptlas_prev = ptlas::get(job.dest);
+            let resident = mapped.as_ref().map(|s| ptlas::Resident {
+                top: s.0,
+                updatable: s.1,
+                gpu: s.4,
+                ready: s.9,
+            });
+            ptlas_title_range = job.block.as_ref().map(|block| verified_title_range(job.dest, block));
+            let budget = ptlas::SizeBudget {
+                dest_size: build_room(job.span.as_ref().map(|s| s.1), ptlas_title_range),
+                scratch_size: job.scratch.map(|(_, r)| r),
+                result_bytes: info.ResultDataMaxSizeInBytes,
+                build_scratch_bytes: info.ScratchDataSizeInBytes,
+                update_scratch_bytes: info.UpdateScratchDataSizeInBytes,
+            };
+            let decision = ptlas::decide(ptlas_prev, resident, job.count, flags, budget, ptlas::rebuild_every());
+            match decision {
+                ptlas::Decision::PerformUpdate { .. } => {
+                    flags |= ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE;
+                }
+                ptlas::Decision::FullAllowUpdate(_) => {
+                    flags = (flags & !ptlas::PERFORM_UPDATE) | ptlas::ALLOW_UPDATE;
+                }
+                ptlas::Decision::FallbackNormalFull => {
+                    flags &= !(ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE);
+                    allow_ptlas_inputs = false;
+                    let raw_inputs = host_inputs_with(
+                        true,
+                        flags,
+                        job.count,
+                        &job.geometries,
+                        if job.count > 0 { ready.empty_gpu } else { 0 },
+                        false,
+                    );
+                    if let Some(raw_info) = host_prebuild(ready, raw_inputs, &job.geometries) {
+                        info = raw_info;
+                    }
+                }
+            }
+            ptlas_decision = Some(decision);
+        }
+        // A top level built for legacy refits (`LARP_RT_TL_REFIT`, bypassed when `LARP_PTLAS=1`):
+        // an update in place where the structure there is its last full build's and the description
+        // holds ([`refit_plan`]), else a full build.
+        let refit = !use_ptlas && job.top && !update && tl_refit_every().is_some();
         let refit_prev = if refit { refit_get(job.dest) } else { None };
         if refit {
             flags |= 0x1;
@@ -6376,9 +6746,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
                 flags |= 0x20;
             }
         }
-        let instance_descs = instances.map_or(0, |t| t.0);
-        let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-        let info = job.info;
+        let inputs = host_inputs_with(job.top, flags, job.count, &job.geometries, instance_descs, allow_ptlas_inputs);
         let updating = flags & 0x20 != 0;
         // An update leaves its structure as compactable as it was: a compacted one is not
         // compacted again ([`copied`]).
@@ -6387,8 +6755,9 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
         let assigned_slot = job_size_slots[k].filter(|_| takes_size(flags, standing, !job.posts.is_empty()));
         let sizes = assigned_slot.is_some();
         let update_unsized = updating && !sizes && flags & ALLOW_COMPACTION != 0;
-        let title_range = full_build_bounds_required(job.block.is_some(), updating)
-            .then(|| job.block.as_ref().map_or(0, |block| verified_title_range(job.dest, block)));
+        let title_range = full_build_bounds_required(job.block.is_some(), updating).then(|| {
+            ptlas_title_range.unwrap_or_else(|| job.block.as_ref().map_or(0, |block| verified_title_range(job.dest, block)))
+        });
         let fallback_to_slab = job.block.is_some()
             && !updating
             && promote_oversized_blas_to_slab(
@@ -6434,26 +6803,31 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             placed
         };
         let m = map_guard.get_or_insert_with(BTreeMap::new);
-        let mut note_refusal = |m: &mut BTreeMap<u64, Structure>, preserve_concurrent: bool| {
+        let mut note_refusal = |m: &mut BTreeMap<u64, Structure>, preserve_concurrent: bool, may_keep: bool| {
             let replaced_concurrently = preserve_concurrent
                 && m.get(&job.dest).is_some_and(|cur| {
                     mapped.as_ref().is_none_or(|old| cur.struct_gen != old.10)
                 });
-            if !replaced_concurrently {
-                if let Some(old) = gone(m, job.dest) {
-                    dropped_structures.push(old);
-                }
-                last_map_owner.insert(job.dest, None);
-            }
+            let kept = !replaced_concurrently
+                && match refused_entry(m, job.dest, (job.top, flags, geom_sig, may_keep), structure_standing, gone) {
+                    Refused::Kept => true,
+                    Refused::Gone(old) => {
+                        dropped_structures.extend(old);
+                        last_map_owner.insert(job.dest, None);
+                        false
+                    }
+                };
             if !job.top {
-                phase_c_refused_blases.push(job.dest);
+                if !kept {
+                    phase_c_refused_blases.push(job.dest);
+                }
             } else {
                 last_tlas_refusal.insert(job.dest, k);
             }
             record_post_refusals(last_post_refusal, &job.posts, k);
         };
         let Some((resource, gpu, lease)) = placed else {
-            note_refusal(m, true);
+            note_refusal(m, true, true);
             continue;
         };
         if updating
@@ -6466,7 +6840,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
                     && is_update_source_ready(s.record_id, s.submitted.load(Ordering::Acquire), record_id)
             })
         {
-            note_refusal(m, true);
+            note_refusal(m, true, true);
             continue;
         }
         // Bound every block-backed full build (including failed updates promoted to full)
@@ -6480,7 +6854,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             C[C_LARGER].fetch_add(1, Ordering::Relaxed);
             note_static_trace_refusal(job.top, inputs.Flags.0 as u32);
             log_refused_larger(job.dest, write_bytes, room, job.flags & 0x20 != 0, job.span.is_none());
-            note_refusal(m, true);
+            note_refusal(m, true, false);
             continue;
         }
         let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
@@ -6495,7 +6869,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             Some((_, range)) if need > range => {
                 C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                 note_static_trace_refusal(job.top, inputs.Flags.0 as u32);
-                note_refusal(m, true);
+                note_refusal(m, true, true);
                 continue;
             }
             Some((at, _)) => Ok(at),
@@ -6605,6 +6979,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             compactable
         };
         let prev_refit_before_put = refit_get(job.dest);
+        let prev_ptlas_before_put = if use_ptlas { ptlas::get(job.dest) } else { None };
         if let Some(prev_struct) = put(
             m,
             job.dest,
@@ -6635,7 +7010,7 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             },
         ) {
             if prev_struct.submitted.load(Ordering::Acquire) && !saved_committed.contains_key(&job.dest) {
-                saved_committed.insert(job.dest, (prev_struct, prev_refit_before_put));
+                saved_committed.insert(job.dest, (prev_struct, prev_refit_before_put, prev_ptlas_before_put));
             } else {
                 dropped_structures.push(prev_struct);
             }
@@ -6644,6 +7019,30 @@ fn plan_job_builds(l: &HostList, jobs: &mut [Job], plan: BuildPlanning<'_>) {
             update_producer[k] = last_map_owner.get(&job.dest).copied().flatten();
         }
         last_map_owner.insert(job.dest, Some(k));
+        if let Some(decision) = ptlas_decision {
+            ptlas::record_decision(decision);
+            let next_slot = match decision {
+                ptlas::Decision::PerformUpdate { next_updates } => Some(ptlas::Slot {
+                    num_descs: job.count,
+                    base_flags: flags & !ptlas::PERFORM_UPDATE,
+                    gpu,
+                    updates_since_rebuild: next_updates,
+                    record_id,
+                }),
+                ptlas::Decision::FullAllowUpdate(_) => Some(ptlas::Slot {
+                    num_descs: job.count,
+                    base_flags: flags & !ptlas::PERFORM_UPDATE,
+                    gpu,
+                    updates_since_rebuild: 0,
+                    record_id,
+                }),
+                ptlas::Decision::FallbackNormalFull => None,
+            };
+            if next_slot.is_some() {
+                recorded_refits.push(job.dest);
+            }
+            ptlas::note(job.dest, next_slot);
+        }
         if refit {
             let next_refit = if updating {
                 refit_prev.map(|p| Refit { updates: p.updates + 1, record_id, ..p })
@@ -6772,10 +7171,16 @@ fn regenerate_job_instances(
                 strip_jobs.insert(*k);
                 continue;
             };
+            let ptlas_pass = ready.ptlas_instances_pass();
             let (first, synchronize) = regen_batch.push(array.at, *passes);
             if first {
                 crate::barriers::flush_for_dispatch(l);
-                ready.copies.instances.bind(l);
+                if let Some((pass, inert_res, _)) = ptlas_pass {
+                    pass.bind(l);
+                    l.keep(inert_res);
+                } else {
+                    ready.copies.instances.bind(l);
+                }
                 l.keep(&ready.counts);
             }
             l.hold(Box::new(array.clone()));
@@ -6790,8 +7195,13 @@ fn regenerate_job_instances(
             l.mark_work();
             // SAFETY: an open list, live buffers.
             unsafe {
-                let constants = [job.count, fresh_live.entries, *bias, 0];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                if let Some((_, _, inert_gpu)) = ptlas_pass {
+                    let constants = [job.count, fresh_live.entries, *bias, 0, inert_gpu as u32, (inert_gpu >> 32) as u32];
+                    l.list.SetComputeRoot32BitConstants(0, ptlas::INSTANCES_PTLAS_CONSTANTS, constants.as_ptr().cast(), 0);
+                } else {
+                    let constants = [job.count, fresh_live.entries, *bias, 0];
+                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                }
                 l.list.SetComputeRootShaderResourceView(1, *source - u64::from(*bias));
                 if regen_bound_table != Some(addresses) {
                     l.list.SetComputeRootShaderResourceView(2, addresses[0]);
@@ -6840,6 +7250,7 @@ fn regenerate_job_instances(
                     s.updatable = false;
                 }
                 refit_note(job.dest, None);
+                ptlas::note(job.dest, None);
             }
             for (top, &top_k) in tops.iter_mut().zip(top_job_indices.iter()) {
                 if top_k == *k {
@@ -7195,6 +7606,77 @@ fn refit_every_from(value: Option<&str>) -> u32 {
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactionSource {
+    TitleDynamic,
+    TitleStatic,
+    LarpOwn,
+}
+
+static COMPACTION_REJECTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn compaction_source(flags: u32, own: bool) -> Option<CompactionSource> {
+    if flags & ALLOW_COMPACTION == 0 {
+        None
+    } else if own {
+        Some(CompactionSource::LarpOwn)
+    } else if flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32 != 0 {
+        Some(CompactionSource::TitleDynamic)
+    } else {
+        Some(CompactionSource::TitleStatic)
+    }
+}
+
+fn count_compaction_sources(into: &[AtomicU64; 3], jobs: impl Iterator<Item = (u32, bool)>) {
+    for source in jobs.filter_map(|(flags, own)| compaction_source(flags, own)) {
+        into[source as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn reject_compaction<'a>(jobs: impl Iterator<Item = &'a Job>) {
+    crate::t4::rejected(crate::t4::Reject::Compaction);
+    count_compaction_sources(&COMPACTION_REJECTS, jobs.map(|job| (job.flags, job.own_compaction)));
+}
+
+#[cfg(test)]
+mod compaction_source_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_rejects_are_split_by_who_asked() {
+        assert_eq!(compaction_source(0, false), None);
+        assert_eq!(compaction_source(0x1, true), None);
+        assert_eq!(compaction_source(0x20 | 0x1, false), None);
+        assert_eq!(compaction_source(ALLOW_COMPACTION, false), Some(CompactionSource::TitleStatic));
+        assert_eq!(compaction_source(ALLOW_COMPACTION | 0x4, false), Some(CompactionSource::TitleStatic));
+        assert_eq!(compaction_source(ALLOW_COMPACTION | 0x1, false), Some(CompactionSource::TitleDynamic));
+        assert_eq!(compaction_source(ALLOW_COMPACTION | 0x1 | 0x20, false), Some(CompactionSource::TitleDynamic));
+        assert_eq!(compaction_source(ALLOW_COMPACTION, true), Some(CompactionSource::LarpOwn));
+        assert_eq!(compaction_source(ALLOW_COMPACTION | 0x1, true), Some(CompactionSource::LarpOwn));
+
+        let counts: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let batch = [
+            (ALLOW_COMPACTION | 0x1, false),
+            (ALLOW_COMPACTION | 0x1, false),
+            (ALLOW_COMPACTION, false),
+            (ALLOW_COMPACTION, true),
+            (0x1, false),
+            (0, true),
+        ];
+        count_compaction_sources(&counts, batch.into_iter());
+        count_compaction_sources(&counts, [(ALLOW_COMPACTION, true)].into_iter());
+        assert_eq!(counts.each_ref().map(|v| v.load(Ordering::Relaxed)), [2, 1, 2]);
+        assert_eq!(
+            [CompactionSource::TitleDynamic as usize, CompactionSource::TitleStatic as usize, CompactionSource::LarpOwn as usize],
+            [0, 1, 2]
+        );
+    }
+}
+
+pub(crate) fn compaction_rejects() -> [u64; 3] {
+    COMPACTION_REJECTS.each_ref().map(|v| v.load(Ordering::Relaxed))
+}
+
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
@@ -7274,8 +7756,7 @@ fn give_sizes(
                 recorded_slots.push((dest, from));
                 continue;
             }
-            let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8 && !c.owned() && !c.uploaded())
-            else {
+            let Some(copy) = crate::shadow::find(dest, 8).filter(|c| takes_post_size(c, dest)) else {
                 C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
                 continue;
             };
@@ -7667,6 +8148,46 @@ fn standing<'a>(
     standing_entry(m, jobs, index, |s| (s.top, s.updatable, s.build_flags, s.geom_sig))
 }
 
+enum Refused<T> {
+    Kept,
+    Gone(Option<T>),
+}
+
+impl<T> Refused<T> {
+    fn taken(self) -> Option<T> {
+        match self {
+            Refused::Kept => None,
+            Refused::Gone(old) => old,
+        }
+    }
+}
+
+fn refused_entry<T>(
+    m: &mut BTreeMap<u64, T>,
+    dest: u64,
+    (top, flags, geom_sig, may_keep): (bool, u32, u64, bool),
+    meta: impl Fn(&T) -> ((bool, bool, u32, u64), bool),
+    take: impl FnOnce(&mut BTreeMap<u64, T>, u64) -> Option<T>,
+) -> Refused<T> {
+    let keeps_standing = may_keep
+        && !top
+        && flags & 0x20 != 0
+        && m.get(&dest).is_some_and(|s| {
+            let (existing, submitted) = meta(s);
+            submitted && update_compatible(existing, top, flags, geom_sig)
+        });
+    if keeps_standing { Refused::Kept } else { Refused::Gone(take(m, dest)) }
+}
+
+fn structure_standing(s: &Structure) -> ((bool, bool, u32, u64), bool) {
+    ((s.top, s.updatable, s.build_flags, s.geom_sig), s.submitted.load(Ordering::Acquire))
+}
+
+fn refused_structure(m: &mut BTreeMap<u64, Structure>, job: &Job) -> Refused<Structure> {
+    let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+    refused_entry(m, job.dest, (job.top, job.flags, geom_sig, !job.unplaced), structure_standing, gone)
+}
+
 fn reusable_decoded_ibs_entry<T, V: Clone>(
     m: Option<&BTreeMap<u64, T>>,
     jobs: &[Job],
@@ -8049,6 +8570,8 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// [`ptlas::INSTANCES_PTLAS`]: adds 2 root constants `(inert_lo, inert_hi)` for the stand-in BLAS.
+const INSTANCES_PTLAS_ROOT: RootShape = RootShape { constants: ptlas::INSTANCES_PTLAS_CONSTANTS, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -10816,6 +11339,9 @@ mod live_parts_tests {
             scratch_buffer: None,
             posts: Vec::new(),
             early_refused: false,
+            own_compaction: false,
+            ptlas_fallback: false,
+            unplaced: false,
             #[cfg(feature = "diagnostics")]
             sources: Vec::new(),
             #[cfg(feature = "diagnostics")]
@@ -10906,6 +11432,46 @@ mod live_parts_tests {
         super::record_post_refusals(&mut post_ref, &bad_then_tlas[0].posts, 0);
         assert!(!super::post_publication_allowed(&post_ref, 0x7778, 0));
     }
+
+    #[test]
+    fn keeps_standing_on_update_refusal() {
+        use super::{Refused, refused_entry};
+        use std::collections::BTreeMap;
+
+        const SIG: u64 = 0x5EED;
+        type Entry = ((bool, bool, u32, u64), bool);
+        let standing: Entry = ((false, true, 0x05, SIG), true);
+        let mut m: BTreeMap<u64, Entry> = BTreeMap::new();
+        m.insert(0xA000, standing);
+        m.insert(0xB000, standing);
+        m.insert(0xC000, ((false, true, 0x05, SIG), false));
+        m.insert(0xD000, standing);
+        m.insert(0xE000, ((true, true, 0x05, SIG), true));
+        m.insert(0xF000, standing);
+        m.insert(0xF100, ((false, false, 0x05, SIG), true));
+        let refuse = |m: &mut BTreeMap<u64, Entry>, dest, update| refused_entry(m, dest, update, |e| *e, |m, d| m.remove(&d));
+
+        assert!(matches!(refuse(&mut m, 0xA000, (false, 0x25, SIG, true)), Refused::Kept));
+        assert_eq!(m.get(&0xA000), Some(&standing));
+
+        assert!(refuse(&mut m, 0x9000, (false, 0x25, SIG, true)).taken().is_none());
+        assert!(refuse(&mut m, 0x9000, (false, 0x05, SIG, true)).taken().is_none());
+        assert!(!m.contains_key(&0x9000));
+
+        for (dest, update) in [
+            (0xA000, (false, 0x05, SIG, true)),
+            (0xB000, (false, 0x25, SIG, false)),
+            (0xC000, (false, 0x25, SIG, true)),
+            (0xD000, (false, 0x25, SIG ^ 1, true)),
+            (0xE000, (true, 0x25, SIG, true)),
+            (0xF000, (false, 0x27, SIG, true)),
+            (0xF100, (false, 0x25, SIG, true)),
+        ] {
+            assert!(refuse(&mut m, dest, update).taken().is_some(), "{dest:#x} must be evicted");
+            assert!(!m.contains_key(&dest));
+        }
+        assert!(m.is_empty());
+    }
 }
 
 
@@ -10960,7 +11526,7 @@ mod static_compaction_hardware_tests {
                 decodes: Vec::new(), decode_keys: Vec::new(), cached_ibs: None,
                 positions: Vec::new(), transforms: Vec::new(), instances: None, array: None,
                 info: Default::default(), block: None, span: None, scratch: None, scratch_buffer: None,
-                posts: Vec::new(), early_refused: false,
+                posts: Vec::new(), early_refused: false, own_compaction: false, ptlas_fallback: false, unplaced: false,
                 #[cfg(feature = "diagnostics")]
                 described: Vec::new(),
                 #[cfg(feature = "diagnostics")]
@@ -10985,7 +11551,7 @@ mod static_compaction_hardware_tests {
         NARROW_RT_BATCHES.with(|b| b.borrow_mut().clear());
         let breaks = break_on_debug_messages(host, true);
         let build = host.new_list().expect("build list");
-        let _ = record_jobs(rt, &build, jobs, true, false);
+        let _ = record_jobs(rt, &build, jobs, true, false, false);
         assert_eq!(NARROW_RT[NARROW_RT_NAMED].load(Ordering::Relaxed) - named_before, named_expected);
         assert_eq!(NARROW_RT[NARROW_RT_GLOBAL].load(Ordering::Relaxed), global_before);
         let batches = NARROW_RT_BATCHES.with(|b| b.take());
@@ -11082,7 +11648,7 @@ mod static_compaction_hardware_tests {
                     decodes: Vec::new(), decode_keys: Vec::new(), cached_ibs: None,
                     positions: Vec::new(), transforms: Vec::new(), instances: None, array: None,
                     info: Default::default(), block: None, span: None, scratch: None, scratch_buffer: None,
-                    posts: Vec::new(), early_refused: false,
+                    posts: Vec::new(), early_refused: false, own_compaction: false, ptlas_fallback: false, unplaced: false,
                     #[cfg(feature = "diagnostics")]
                     described: Vec::new(),
                     #[cfg(feature = "diagnostics")]
@@ -11094,7 +11660,7 @@ mod static_compaction_hardware_tests {
                 // deterministic across drivers even for a single triangle.
                 job.info.ResultDataMaxSizeInBytes += 128 << 10;
                 let build = host.new_list().expect("build list");
-                assert!(record_jobs(rt, &build, vec![job], true, false));
+                assert!(record_jobs(rt, &build, vec![job], true, false, false));
                 build.close();
                 host.execute(&[&build]);
                 let gpu = || map_read().as_ref().unwrap()[&dest].gpu;
@@ -11157,7 +11723,7 @@ mod native_position_readback {
         let raw = std::env::var(crate::perf_flags::RT_NVAPI_ELIDE_COPIES).ok();
         assert_eq!(
             crate::perf_flags::rt_nvapi_elide_copies(),
-            crate::perf_flags::flag_on_default_on(raw.as_deref())
+            crate::perf_flags::flag_on_with_default(raw.as_deref(), !crate::host::on_wine())
         );
         crate::perf_flags::with_forced(crate::perf_flags::RT_NVAPI_ELIDE_COPIES, false, || {
             assert!(!crate::perf_flags::rt_nvapi_elide_copies());
@@ -11227,7 +11793,7 @@ mod native_position_readback {
         let host = host().unwrap();
         let ready = ready().unwrap();
         assert!(larp_shader::emit::sites::nvapi_op98());
-        let elide = crate::perf_flags::rt_nvapi_elide_copies() && crate::shader_replace::switched_off();
+        let elide = crate::perf_flags::rt_nvapi_elide_copies() && !crate::shader_replace::replacements_read_positions();
         assert_eq!(elide_native_position_copies(), elide);
         let fixture = std::fs::read("committed-readback.dxil").unwrap();
         assert!(larp_shader::emit::uses_nvapi_op98(&fixture));
@@ -11270,7 +11836,7 @@ mod native_position_readback {
                 positions: if quantized { vec![(0, (gpu, 0), 3, 8)] } else { vec![] },
                 transforms: if transformed { vec![(0, transform.as_ptr() as u64, transform.map(f32::to_bits))] } else { vec![] },
                 instances: None, array: None, info: Default::default(), block: None, span: None,
-                scratch: None, scratch_buffer: None, posts: vec![], early_refused: false,
+                scratch: None, scratch_buffer: None, posts: vec![], early_refused: false, own_compaction: false, ptlas_fallback: false, unplaced: false,
                 #[cfg(feature = "diagnostics")] described: vec![],
                 #[cfg(feature = "diagnostics")] sources: vec![Source { vertices_at: 0, indices_at: 0, transform_at: 0,
                     stride: 12, vertex_format: 6, index_format: 0, swap: false, vertices: 3, indices: 0 }],
@@ -11280,7 +11846,7 @@ mod native_position_readback {
             let size = job.info.ResultDataMaxSizeInBytes;
             let updates = C[C_UPDATES].load(Ordering::Relaxed);
             let list = host.new_list().unwrap();
-            record_jobs(ready, &list, vec![job], case != "update", false);
+            record_jobs(ready, &list, vec![job], case != "update", false, false);
             list.close();
             host.execute(&[&list]);
             if case == "update" { assert_eq!(C[C_UPDATES].load(Ordering::Relaxed), updates + 1); }

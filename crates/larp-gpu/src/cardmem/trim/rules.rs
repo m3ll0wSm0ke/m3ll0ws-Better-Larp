@@ -223,12 +223,25 @@ pub(crate) struct Candidate {
 }
 
 /// Extra idle-age protection granted to objects that previously had to be
-/// re-created after a trim (bypassed at `Tier::Over`).
+/// re-created after a trim.
 pub(crate) const PROTECT_MS: u64 = 60_000;
 pub(crate) const PROTECT_FRAMES: u64 = 1_800;
+/// Reduced (non-zero) protection floor at `Tier::Over` so emergency reclaim can
+/// still drop genuinely stale objects without thrashing active road textures every 2 s.
+pub(crate) const OVER_PROTECT_MS: u64 = 15_000;
+pub(crate) const OVER_PROTECT_FRAMES: u64 = 450;
 
 /// Minimum age floor for kept mip textures below `Tier::Over`.
 pub(crate) const KEPT_FLOOR_MS: u64 = 10_000;
+/// Reduced (non-zero) kept-mip age floor at `Tier::Over`.
+pub(crate) const OVER_KEPT_FLOOR_MS: u64 = 5_000;
+
+/// Effective thrash-backoff stretch multiplier (`1x..=STRETCH_MOST`).
+/// Preserved at `Tier::Over` too so active thrashing backs off (`2 s -> 4 s -> 8 s`)
+/// while un-thrashed emergency passes still start at `1x` (`2 s`).
+pub(crate) fn effective_stretch(_tier: Tier, stretch: u64) -> u64 {
+    stretch.clamp(1, STRETCH_MOST)
+}
 
 /// Returns whether packed `(frame << 32) | tenths` timestamp `used` is at
 /// least `ms` milliseconds and `frames` frames older than `now`.
@@ -251,23 +264,25 @@ pub(crate) fn choose(
     }
     let pass = tier.pass();
     let over = tier == Tier::Over;
-    let stretch = if over {
-        1
-    } else {
-        stretch.clamp(1, STRETCH_MOST)
-    };
+    let stretch = effective_stretch(tier, stretch);
     let (ms, frames) = (
         pass.idle_ms.saturating_mul(stretch),
         pass.idle_frames.saturating_mul(stretch),
     );
+    let (protect_ms, protect_frames) = if over {
+        (OVER_PROTECT_MS, OVER_PROTECT_FRAMES)
+    } else {
+        (PROTECT_MS, PROTECT_FRAMES)
+    };
+    let kept_floor_ms = if over { OVER_KEPT_FLOOR_MS } else { KEPT_FLOOR_MS };
     let mut eligible: Vec<Candidate> = offered
         .iter()
         .copied()
         .filter(|c| {
             !c.held
                 && idle(now, c.used, ms, frames)
-                && (over || !c.back || idle(now, c.used, PROTECT_MS, PROTECT_FRAMES))
-                && (over || c.kind != Kind::Mips || idle(now, c.used, KEPT_FLOOR_MS, 0))
+                && (!c.back || idle(now, c.used, protect_ms, protect_frames))
+                && (c.kind != Kind::Mips || idle(now, c.used, kept_floor_ms, 0))
         })
         .collect();
     eligible.sort_by(|a, b| a.used.cmp(&b.used).then(b.bytes.cmp(&a.bytes)));

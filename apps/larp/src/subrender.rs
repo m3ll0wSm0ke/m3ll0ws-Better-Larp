@@ -544,16 +544,24 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     } else {
         false
     };
+    struct RunPhasesSplitGuard;
+    impl Drop for RunPhasesSplitGuard {
+        fn drop(&mut self) {
+            SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+            SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+            SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+            P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+            light_sync_release_all();
+        }
+    }
     SPLIT_ACTIVE_THIS_FRAME.store(split, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(split_3way, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(split_4way, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
+    let _split_guard = RunPhasesSplitGuard;
     larp_core::phase::run_phases_enter();
     let result = original(list, b, c, d);
-    SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
-    SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
-    SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
-    P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    drop(_split_guard);
     lpt_flush_pending_wakes();
     larp_core::phase::parity_finish_frame();
     larp_core::phase::run_phases_exit();
@@ -645,6 +653,44 @@ fn order_lighting_producer(tasks: &mut [usize], a2: usize, b: usize) {
         && b_at < a2_at
     {
         tasks.swap(b_at, a2_at);
+    }
+}
+
+/// Pure default-ON boolean switch parser (`0`/`false`/`off`/`no`, case-insensitive, disables).
+fn parse_default_on_switch(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// `LARP_LIGHTING_4WAY_A1_FIRST` (default on; `0`/`false`/`off`/`no` disables): in a
+/// 4-way frame, Part A1 (`0x3e..0x15b511b`) is moved to the head of the queued batch.
+/// It is short (~1.8 ms), so the heavy-first order left it near the tail (~9.5 ms
+/// into `run_phases`), and Part C waits for it ([`c_after_a1_enabled`]).
+fn a1_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on_switch(std::env::var("LARP_LIGHTING_4WAY_A1_FIRST").ok().as_deref()))
+}
+
+/// `LARP_LIGHTING_4WAY_C_AFTER_A1` (default on; `0`/`false`/`off`/`no` disables): in a
+/// 4-way frame, Part C (`0x15b63ab..0x53`) waits at `0x15b63b4` until Part A1
+/// (`0x3e..0x15b511b`) has ended. Retail runs C's code after A1's; with both recorded
+/// side by side, the full-size `R8_UNORM` tiled shadow mask A1 draws came out empty in
+/// roughly one frame in eight (sun shadows on sand dropping out for single frames).
+fn c_after_a1_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_default_on_switch(std::env::var("LARP_LIGHTING_4WAY_C_AFTER_A1").ok().as_deref());
+        tracing::info!("lighting split: 4-way Part C waits for Part A1 (LARP_LIGHTING_4WAY_C_AFTER_A1) on={on}");
+        on
+    })
+}
+
+/// Moves `first` to the head of `tasks`; every other task keeps its order.
+fn order_lighting_first(tasks: &mut [usize], first: usize) {
+    if let Some(at) = tasks.iter().position(|&task| task == first) {
+        tasks[..=at].rotate_right(1);
     }
 }
 
@@ -940,6 +986,26 @@ fn segment_bound_stops_at_a_wrapped_sentinel() {
 
 #[cfg(test)]
 #[test]
+fn four_way_lighting_takes_part_a1_first_and_keeps_the_others_in_order() {
+    let mut tasks = [13, 22, 17, 12, 93];
+    order_lighting_first(&mut tasks, 12);
+    assert_eq!(tasks, [12, 13, 22, 17, 93]);
+    order_lighting_first(&mut tasks, 12);
+    assert_eq!(tasks, [12, 13, 22, 17, 93], "already first");
+    order_lighting_first(&mut tasks, 93);
+    assert_eq!(tasks, [93, 12, 13, 22, 17], "from the tail");
+    // Control: a task that is not queued moves nothing.
+    order_lighting_first(&mut tasks, 27);
+    assert_eq!(tasks, [93, 12, 13, 22, 17]);
+    // Composed with A2-before-B: A1 moves to head while A2 stays ahead of B.
+    let mut batch = [99, 20 /* B */, 30 /* A2 */, 10 /* A1 */, 40 /* C */];
+    order_lighting_producer(&mut batch, 30, 20);
+    order_lighting_first(&mut batch, 10);
+    assert_eq!(batch, [10, 99, 30, 20, 40]);
+}
+
+#[cfg(test)]
+#[test]
 fn four_way_lighting_runs_the_producer_first_when_both_tasks_are_queued() {
     let mut tasks = [13, 22, 17, 12, 93];
     order_lighting_producer(&mut tasks, 12, 22);
@@ -1127,7 +1193,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     }
 
     let mode = lpt_mode();
-    if mode != LptMode::Off && (room > 0 || a2_first_enabled()) {
+    let a1_first = a1_first_enabled() && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    if mode != LptMode::Off && (room > 0 || a2_first_enabled() || a1_first) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
@@ -1329,6 +1396,25 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     }
                     if let (Some(a2), Some(b)) = (a2, b) {
                         order_lighting_producer(&mut out[..count], a2, b);
+                    }
+                }
+                if a1_first {
+                    // Part A1 is the title's own `phase=1` task (`0x15b4aa0`); A2/B/C are ours.
+                    let lighting = base + 0x015B_4AA0;
+                    let a1 = tasks[..count].iter().map(|t| t.0).find(|&task| {
+                        if task == 0 {
+                            return false;
+                        }
+                        let phase = (task as *const usize).read();
+                        phase != 0
+                            && phase != (&raw const PART_A2_PHASE) as usize
+                            && phase != (&raw const PART_B_PHASE) as usize
+                            && phase != (&raw const PART_C_PHASE) as usize
+                            && ((phase + 0x08) as *const usize).read() == lighting
+                            && ((phase + 0x1C) as *const u32).read() == 1
+                    });
+                    if let Some(a1) = a1 {
+                        order_lighting_first(&mut out[..count], a1);
                     }
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
@@ -1590,14 +1676,24 @@ fn boost_capped(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "false" | "off" | "no"))
 }
 
+/// Pure opt-in parser for `LARP_P11_SPLIT` (default OFF; opt-in via `1`/`true`/`on`/`yes`).
+fn parse_split_opt_in(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+        None => false,
+    }
+}
+
+/// Pure parser for `LARP_LIGHTING_SPLIT` (default ON; `0`/`false`/`off`/`no` disables).
+/// 4-way frames order Part A1 first and hold Part C at `0x15b63b4` until Part A1 ends
+/// (PR #245), eliminating the sand shadow-mask dropout while preserving the kill-switch.
+fn parse_lighting_split(raw: Option<&str>) -> bool {
+    parse_default_on_switch(raw)
+}
+
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_lighting_split(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -1642,10 +1738,7 @@ fn rt_phase_boost_enabled() -> bool {
 /// (signaled at entry before `0x58..0x6c` runs), causing sky black-spec/block
 /// corruption with DLSS RR + upscaling on RTX 50-series GPUs.
 fn parse_p11_split(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
-        None => false,
-    }
+    parse_split_opt_in(raw)
 }
 
 fn p11_split_enabled() -> bool {
@@ -1778,9 +1871,11 @@ static PAST_46_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static PAST_47_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static PART_A_DONE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static PART_B_DONE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-// (epoch, past_46, past_47, part_a_done, part_b_done)
-static LIGHT_SYNC: (std::sync::Mutex<(u64, bool, bool, bool, bool)>, std::sync::Condvar) =
-    (std::sync::Mutex::new((0, true, true, true, true)), std::sync::Condvar::new());
+// 4-way: Part A1 of this frame has not ended yet. Mirror of `!LIGHT_SYNC.0.5`, written under `LIGHT_SYNC.0`'s lock.
+static PART_A1_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// (epoch, past_46, past_47, part_a_done, part_b_done, part_a1_done)
+static LIGHT_SYNC: (std::sync::Mutex<(u64, bool, bool, bool, bool, bool)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, true, true, true, true, true)), std::sync::Condvar::new());
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MARKER_369A50: AtomicUsize = AtomicUsize::new(0);
@@ -1835,20 +1930,78 @@ unsafe fn read_tls_base() -> usize {
     }
 }
 
-fn light_sync_reset() -> u64 {
+fn light_sync_reset(four_way: bool) -> u64 {
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.0 = g.0.wrapping_add(1);
     g.1 = false;
     g.2 = false;
     g.3 = false;
     g.4 = false;
+    g.5 = !four_way;
     let epoch = g.0;
     SPLIT_EPOCH.store(epoch, Ordering::Release);
     PAST_46_FAST.store(false, Ordering::Release);
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_PENDING.store(four_way, Ordering::Release);
+    // Any waiter left from an earlier frame sees the new epoch immediately.
+    LIGHT_SYNC.1.notify_all();
     epoch
+}
+
+/// Releases all lighting-split waiters when `run_phases` returns (safety net for
+/// any abnormal exit path where a producer task never ran). Fast no-op in the
+/// normal case where every producer already signaled.
+fn light_sync_release_all() {
+    if !PART_A1_PENDING.load(Ordering::Acquire)
+        && PART_A_DONE_FAST.load(Ordering::Acquire)
+        && PART_B_DONE_FAST.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 = true;
+    g.2 = true;
+    g.3 = true;
+    g.4 = true;
+    g.5 = true;
+    PAST_46_FAST.store(true, Ordering::Release);
+    PAST_47_FAST.store(true, Ordering::Release);
+    PART_A_DONE_FAST.store(true, Ordering::Release);
+    PART_B_DONE_FAST.store(true, Ordering::Release);
+    PART_A1_PENDING.store(false, Ordering::Release);
+    LIGHT_SYNC.1.notify_all();
+}
+
+/// Part A1 of a 4-way frame has ended (at `0x15b5120`, or its task returned by any
+/// path): releases a Part C that waits for it ([`light_wait_part_a1`]).
+fn light_signal_part_a1_done() {
+    if !PART_A1_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.5 = true;
+    PART_A1_PENDING.store(false, Ordering::Release);
+    LIGHT_SYNC.1.notify_all();
+}
+
+/// Waits until Part A1 of this 4-way frame has ended. Returns at once in a 2-way or
+/// 3-way frame, and when the frame's epoch has passed.
+fn light_wait_part_a1() {
+    if !PART_A1_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch && !g.5 {
+        g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    if t0 != 0 {
+        LIGHT_PROF_C_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    }
 }
 
 fn light_signal_past_46() {
@@ -2161,7 +2314,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         write_ptr.write(((write_idx + add_n) % 128) as u32);
         count_ptr.write((count + add_n) as u32);
 
-        light_sync_reset();
+        light_sync_reset(want_3way);
         (true, want_3way, want_4way)
     }
 }
@@ -2353,11 +2506,15 @@ extern "C" fn on_light_at_3f(redirect_dil: &mut u8) -> usize {
 /// depth copy + `UnlockRT(0x4fa7ab0)`, at exact RT-depth=0, crossing=0).
 /// In 4-way split mode, Part A1 (`role == 1`) jumps directly to Epilog.
 extern "C" fn on_light_at_5120() -> usize {
-    if !SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+    let is_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    if !is_4way && !SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
         return 0;
     }
     if TLS_LIGHT_ROLE.with(|c| c.get()) == 1 {
-        return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+        light_signal_part_a1_done();
+        if is_4way {
+            return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
+        }
     }
     0
 }
@@ -2424,8 +2581,9 @@ extern "C" fn on_p11_at_6d() -> usize {
 /// `LockRT(1)` + `Marker 0x4e..0x53`, at exact RT-depth=0).
 /// - In 3-way split mode, Part B (`role == 2`) signals `PART_B_DONE` and jumps
 ///   directly to Epilog (`0x15b6d84`).
-/// - Part C (`role == 3`) waits for the configured sync point before calling
-///   `0x52d22e0` (`LockRT(1)`) and executing `0x4e..0x53`.
+/// - Part C (`role == 3`) waits for Part A1's end in a 4-way frame
+///   (`LARP_LIGHTING_4WAY_C_AFTER_A1`), then for the configured sync point, before
+///   calling `0x52d22e0` (`LockRT(1)`) and executing `0x4e..0x53`.
 extern "C" fn on_light_at_63b4() -> usize {
     if !SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
         return 0;
@@ -2436,6 +2594,9 @@ extern "C" fn on_light_at_63b4() -> usize {
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     if role == 3 {
+        if c_after_a1_enabled() {
+            light_wait_part_a1();
+        }
         light_wait_part_c();
     }
     0
@@ -2722,6 +2883,36 @@ larp_p11_at_6d:
     target_63b4 = sym LIGHT_63B4_TARGET,
 );
 
+/// RAII safety net for a lighting-split task inside `lpt_exec_task`: guarantees that
+/// whether Part A/A1/A2 or Part B exits normally, early-returns before its hook site,
+/// or unwinds, all downstream waiters are unblocked and TLS role state is reset.
+struct LightingExitGuard {
+    light_kind: u8,
+    is_4way: bool,
+    parity_phase_1: bool,
+}
+
+impl Drop for LightingExitGuard {
+    fn drop(&mut self) {
+        if self.light_kind == 1 {
+            // Always release Part C waiting on A1 in both 3-way fallback and 4-way frames,
+            // even if Part A/A1 returns early before reaching `0x15b5120`.
+            light_signal_part_a1_done();
+            if !self.is_4way {
+                light_signal_part_a_done();
+            }
+        } else if self.light_kind == 5 {
+            light_signal_part_a_done();
+        } else if self.light_kind == 2 {
+            light_signal_part_b_done();
+        }
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+        if self.parity_phase_1 {
+            larp_core::phase::parity_set_role(0, 0);
+        }
+    }
+}
+
 /// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
 /// critical-path lighting phase (`Part A1/A2/B/C`) defers the ~3 ms
 /// once-per-frame `heap_buffers` sweep, runs at `TIME_CRITICAL`, tracks split
@@ -2790,7 +2981,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         None
     };
 
-    if is_lighting {
+    let lighting_guard = if is_lighting {
         let tls_role = match light_kind {
             1 => 1,
             2 => 2,
@@ -2800,7 +2991,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         };
         TLS_LIGHT_ROLE.with(|c| c.set(tls_role));
         TLS_LIGHT_EPOCH.with(|c| c.set(SPLIT_EPOCH.load(Ordering::Acquire)));
-        if parity_phase_id() == 1 {
+        let parity_phase_1 = parity_phase_id() == 1;
+        if parity_phase_1 {
             let (parity_role, parity_start_marker) = if is_4way {
                 match light_kind {
                     5 => (2, 0x46),
@@ -2817,7 +3009,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             };
             larp_core::phase::parity_set_role(parity_role, parity_start_marker);
         }
-    } else if p11_kind != 0 {
+        Some(LightingExitGuard { light_kind, is_4way, parity_phase_1 })
+    } else {
+        None
+    };
+    if !is_lighting && p11_kind != 0 {
         if p11_kind == 1 {
             // `subrender_exec_task` runs right after `0x43c42f1` cleared `dep_sem`.
             p11_signal_ready();
@@ -2861,6 +3057,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
     let res = exec(task, gctx, async_ctx);
+    // Unblock waiters and clear TLS immediately upon return (also runs on unwind).
+    drop(lighting_guard);
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if phase_log {
@@ -2878,17 +3076,6 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
 
     if is_lighting {
-        // Deadlock-proof safety net: if Part A/A2 or Part B exits by any path, always unblock waiters.
-        if (light_kind == 1 && !is_4way) || light_kind == 5 {
-            light_signal_part_a_done();
-        } else if light_kind == 2 {
-            light_signal_part_b_done();
-        }
-        TLS_LIGHT_ROLE.with(|c| c.set(0));
-        if parity_phase_id() == 1 {
-            larp_core::phase::parity_set_role(0, 0);
-        }
-
         if lighting_prof_enabled() && dt >= 1000 {
             if light_kind == 5 {
                 LIGHT_PROF_A2_US.fetch_add(dt, Ordering::Relaxed);
@@ -3831,12 +4018,141 @@ mod tests {
     }
 
     #[test]
-    fn p11_split_defaults_off_and_accepts_explicit_opt_in() {
+    fn lighting_split_defaults_on_with_kill_switch_while_p11_split_stays_opt_in() {
+        // Lighting split & 4-way A1/C switches default ON and honor 0/false/off/no kill-switches.
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("on"), Some("yes"), Some("auto")] {
+            assert!(parse_lighting_split(on), "lighting on {on:?}");
+            assert!(parse_default_on_switch(on), "default-on {on:?}");
+        }
+        for off in ["0", " 0 ", "false", "FALSE", "off", "OFF", "no", "No"] {
+            assert!(!parse_lighting_split(Some(off)), "lighting kill-switch {off}");
+            assert!(!parse_default_on_switch(Some(off)), "default-on kill-switch {off}");
+        }
+        // P11 split stays strictly opt-in (default OFF).
         for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("auto")] {
-            assert!(!parse_p11_split(off), "{off:?}");
+            assert!(!parse_split_opt_in(off), "p11 {off:?}");
+            assert!(!parse_p11_split(off), "p11 {off:?}");
         }
         for on in ["1", " 1 ", "true", "TRUE", "on", "yes"] {
-            assert!(parse_p11_split(Some(on)), "{on}");
+            assert!(parse_split_opt_in(Some(on)), "p11 {on}");
+            assert!(parse_p11_split(Some(on)), "p11 {on}");
+        }
+    }
+
+    /// One test: the cases share the lighting split's static sync primitives.
+    #[test]
+    fn four_way_part_c_waits_for_part_a1_and_never_deadlocks() {
+        fn waiter(epoch: u64) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+            let (said, heard) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+                light_wait_part_a1();
+                said.send(()).unwrap();
+            });
+            (heard, thread)
+        }
+        let soon = std::time::Duration::from_millis(80);
+        let late = std::time::Duration::from_secs(10);
+
+        // 1. 4-way: Part C is held until Part A1 ends.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err(), "Part C waits while Part A1 records");
+        light_signal_part_a1_done();
+        heard.recv_timeout(late).expect("Part C goes on when Part A1 ends");
+        thread.join().unwrap();
+
+        // 2. Part A1 first (head-of-batch order): zero wait.
+        let epoch = light_sync_reset(true);
+        light_signal_part_a1_done();
+        let (heard, thread) = waiter(epoch);
+        heard.recv_timeout(late).expect("nothing to wait for");
+        thread.join().unwrap();
+
+        // 3. Early-abort / unwind of Part A1 via LightingExitGuard unblocks Part C and resets TLS.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err());
+        let panicked = std::panic::catch_unwind(|| {
+            TLS_LIGHT_ROLE.with(|c| c.set(1));
+            let _guard = LightingExitGuard { light_kind: 1, is_4way: true, parity_phase_1: false };
+            panic!("simulated Part A1 early abort");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(TLS_LIGHT_ROLE.with(|c| c.get()), 0, "TLS role cleared on unwind");
+        heard.recv_timeout(late).expect("Part C unblocked when Part A1 aborts");
+        thread.join().unwrap();
+
+        // 4. run_phases exit safety net (`light_sync_release_all`) unblocks Part C even if Part A1 never ran.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err());
+        light_sync_release_all();
+        heard.recv_timeout(late).expect("Part C released at run_phases exit");
+        thread.join().unwrap();
+
+        // 5. Next frame's epoch reset releases a stranded waiter from the previous epoch.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err());
+        light_sync_reset(true);
+        heard.recv_timeout(late).expect("released at next frame reset");
+        thread.join().unwrap();
+        light_signal_part_a1_done();
+
+        // 6. 3-way fallback early exit: LightingExitGuard with is_4way=false must still unblock Part C.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err());
+        {
+            TLS_LIGHT_ROLE.with(|c| c.set(1));
+            let _guard = LightingExitGuard { light_kind: 1, is_4way: false, parity_phase_1: false };
+        }
+        assert_eq!(TLS_LIGHT_ROLE.with(|c| c.get()), 0, "TLS role cleared on 3-way exit");
+        heard.recv_timeout(late).expect("Part C unblocked when 3-way Part A exits early");
+        thread.join().unwrap();
+
+        // 7. Control: 2-way frames (`three_way=false`, no Part C) never wait for Part A1.
+        let epoch = light_sync_reset(false);
+        let (heard, thread) = waiter(epoch);
+        heard.recv_timeout(late).expect("no wait in 2-way");
+        thread.join().unwrap();
+        light_sync_release_all();
+    }
+
+    #[test]
+    fn four_way_a1_head_move_preserves_credit_balance_across_worker_counts() {
+        for workers in [5u32, 6, 7, 8] {
+            let active = AtomicU32::new(0);
+            let initial = AtomicU32::new(0);
+            let wave = AtomicU32::new(workers);
+            let (room, carried) = begin_wave_credits(&active, &initial, &wave, 0, workers, true);
+            assert_eq!(carried, 0);
+            assert_eq!(room, (workers - 2) as usize);
+            let limit = initial_hoist_limit(LptMode::Dynamic, 6, room);
+            let hoisted = limit.min(4);
+            // Simulate 8 queued tasks: 4 heavy tasks hoisted first, A1 at tail, rotated to index 0.
+            let mut out = [101usize, 102, 103, 104, 201, 202, 10 /* A1 */, 203];
+            order_lighting_first(&mut out, 10);
+            assert_eq!(out[0], 10, "Part A1 must be first for {workers} workers");
+            grant_initial_credits(&active, &initial, hoisted as u32, true);
+            assert_eq!(active.load(Ordering::Acquire), hoisted as u32);
+            // First `workers` pops: 0..hoisted inherit initial credit (starting with A1), rest are FIFO.
+            let mut inherited = 0u32;
+            for pop_idx in 0..workers {
+                let credit = pop_credit(pop_idx, initial.load(Ordering::Relaxed), workers, active.load(Ordering::Acquire), out.len() - pop_idx as usize);
+                if pop_idx < hoisted as u32 {
+                    assert_eq!(credit, PopCredit::InheritInitial);
+                    inherited += 1;
+                } else {
+                    assert_eq!(credit, PopCredit::Fifo);
+                }
+            }
+            assert_eq!(inherited, hoisted as u32);
+            for _ in 0..inherited {
+                release_credit(&active);
+            }
+            assert_eq!(active.load(Ordering::Acquire), 0, "credits balanced for {workers} workers");
         }
     }
 

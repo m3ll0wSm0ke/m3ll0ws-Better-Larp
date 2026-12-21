@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{
     BackBuffer, NO, PREWARM_MISSES_BEFORE_FALLBACK, Queue, Sent, TICK_ACTIVE, UNKNOWN, WANTED, YES, bench_mode, boot_settings,
-    chord_enabled, classic, classic_style, draws_prewarm, end_prewarm, finish, frame_presented, hint_disabled, install, is_open,
+    chord_enabled, draws_prewarm, end_prewarm, finish, frame_presented, hint_disabled, install, is_open,
     lock, note_screen, on_loading_screen, prewarm_drawable, prewarm_flags, prewarm_from, prewarm_presented, record,
-    report_prewarm, route, set_pause, set_style, tick, update_back_buffer, usable,
+    report_prewarm, route, set_pause, tick, update_back_buffer, usable,
 };
 use crate::host::Host;
 
@@ -52,6 +52,18 @@ fn bench_mode_is_set_by_bench_runs_only_and_the_hint_switch_only_hides_the_hint(
         vars(&[("LARP_OVERLAY_HINT", "1")]),
         vars(&[("LARP_INPUT_SCRIPT_ANCHOR", "a"), ("LARP_UPSCALER", "dlss")]),
         vars(&[("LARP_BENCHMARK", "1")]),
+        vars(&[("LARP_SETTINGS_INBOX", r"C:\larp\inbox.txt")]),
+        vars(&[("LARP_QA_REMOTE", "1")]),
+        vars(&[("LARP_BENCH_ROUTE", "route.txt")]),
+        vars(&[("LARP_QA_REMOTE", "1"), ("LARP_BENCH_ROUTE", "route.txt")]),
+        vars(&[("LARP_SETTINGS_INBOX", r"C:\larp\inbox.txt"), ("LARP_QA_REMOTE", "1"), ("LARP_BENCH_ROUTE", "route.txt")]),
+        vars(&[("LARP_ENFORCE_PIPELINE", "1")]),
+        vars(&[
+            ("LARP_MV_FLICKER", "1"),
+            ("LARP_MV_FLICKER_LOG", r"C:\larp\mv_flicker.jsonl"),
+            ("LARP_MV_FLICKER_THRESH", "0.08"),
+            ("LARP_MV_FLICKER_MIN_PX", "16"),
+        ]),
     ] {
         assert!(!bench_mode(play.clone()), "{play:?}");
     }
@@ -59,14 +71,6 @@ fn bench_mode_is_set_by_bench_runs_only_and_the_hint_switch_only_hides_the_hint(
     for keep in [vars(&[]), vars(&[("LARP_OVERLAY_HINT", "1")]), vars(&[("LARP_BENCH_PROFILE", "x")])] {
         assert!(!hint_disabled(keep.clone()), "{keep:?}");
     }
-}
-
-#[test]
-fn the_legacy_switch_beats_the_saved_style_and_quick_is_the_default() {
-    assert!(!classic_style(false, false));
-    assert!(classic_style(false, true));
-    assert!(classic_style(true, false));
-    assert!(classic_style(true, true));
 }
 
 #[test]
@@ -119,12 +123,11 @@ fn generation_uses_reported_frames_and_never_invents_an_active_single_frame() {
     assert_eq!(status(Streamline { shown: 1, asked: 2, on: true }), (FgHealth::Fallback, 1, "Streamline"));
     assert_eq!(status(Streamline { shown: 1, asked: 9, on: false }), (FgHealth::Paused, 6, "Streamline"));
     assert_eq!(status(Streamline { shown: 1, asked: 0, on: false }), off);
-    assert_eq!(status(Xe { shown: 3, on: true }), (FgHealth::Active, 3, "XeSS"));
-    assert_eq!(status(Xe { shown: 0, on: true }), (FgHealth::Paused, 2, "XeSS"));
-    assert_eq!(status(Xe { shown: 0, on: false }), off);
-    assert_eq!(status(Skodar { shown: 2, asked: 3 }), (FgHealth::Active, 2, "Skodar"));
-    assert_eq!(status(Skodar { shown: 1, asked: 2 }), (FgHealth::Paused, 3, "Skodar"));
-    assert_eq!(status(Skodar { shown: 1, asked: 0 }), off);
+    assert_eq!(status(Xe { shown: 3, asked: 2, on: true }), (FgHealth::Active, 3, "XeSS"));
+    assert_eq!(status(Xe { shown: 0, asked: 1, on: true }), (FgHealth::Paused, 2, "XeSS"));
+    assert_eq!(status(Xe { shown: 0, asked: 3, on: true }), (FgHealth::Paused, 4, "XeSS"));
+    assert_eq!(status(Xe { shown: 0, asked: 0, on: true }), off);
+    assert_eq!(status(Xe { shown: 0, asked: 1, on: false }), off);
     for g in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
         assert_eq!(status(Host(g, 0)), off);
         assert_eq!(status(Host(g, 2)), (FgHealth::Active, 3, if g == Generator::Dlss { "NGX" } else { g.name() }));
@@ -188,7 +191,7 @@ fn f9_edges_and_classic_pin_are_independent_of_f10_and_disabled_in_bench() {
     assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
     update_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM);
     for value in [value::HUD_COMPACT, value::HUD_EXPANDED, value::HUD_OFF] {
-        super::set_hud_mode(value);
+        super::set_hud_mode(value as u8);
         super::tick();
         assert_eq!(mode(), value);
     }
@@ -203,8 +206,9 @@ fn f9_edges_and_classic_pin_are_independent_of_f10_and_disabled_in_bench() {
         tap(true);
         assert_eq!(size(), Size::Medium);
         assert!(!crate::overlay::perf::ingame_owns_corner());
-        assert!(usable() && !classic());
-        assert_eq!(lock().as_ref().unwrap().shell.view().hud_vis, 0.0);
+        assert!(usable());
+        let hud_vis = lock().as_ref().unwrap().shell.view().hud_vis;
+        assert!(hud_vis.abs() < 1e-4, "the HUD has faded out: {hud_vis}");
         tap(true);
         assert_eq!(size(), Size::Off);
         assert!(crate::overlay::perf::ingame_owns_corner());
@@ -270,10 +274,10 @@ fn an_idle_tick_skips_the_lock_and_a_deferred_select_wakes_it() {
 }
 
 fn flip_pad_chord() {
-    use larp_ingame_ui::settings::Tab;
+    let home = SettingId::PadChord.spec().home;
     let shell = || lock().as_ref().map(|o| (o.shell.tab(), o.shell.focused())).expect("installed");
     for _ in 0..8 {
-        if shell().0 == Tab::Controls {
+        if shell().0 == home {
             break;
         }
         press(Key::Tab);
@@ -284,7 +288,7 @@ fn flip_pad_chord() {
         }
         press(Key::Down);
     }
-    assert_eq!(shell(), (Tab::Controls, Some(SettingId::PadChord)), "the chord row is reachable from the keyboard");
+    assert_eq!(shell(), (home, Some(SettingId::PadChord)), "the chord row is reachable from the keyboard");
     press(Key::Enter);
 }
 
@@ -551,32 +555,14 @@ fn losing_drawable_support_closes_the_sheet_and_gives_input_back() {
 }
 
 #[test]
-fn the_classic_style_and_bench_runs_leave_f10_to_the_full_menu() {
-    if run_in_child("the_classic_style_and_bench_runs_leave_f10_to_the_full_menu") {
+fn bench_runs_leave_f10_to_the_game() {
+    if run_in_child("bench_runs_leave_f10_to_the_game") {
         return;
     }
     let Some(host) = crate::host::host() else {
-        panic!("no D3D12 device: the style proof needs one");
+        panic!("no D3D12 device: the bench proof needs one");
     };
     let mut rig = Rig::new(host);
-    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
-    set_pause(GamePauseState::Playing);
-    let _ = tick();
-    open_settled(&mut rig);
-    set_style(true);
-    assert!(classic());
-    let (drew, shown) = rig.present();
-    assert!(!drew);
-    assert_eq!(rig.changed(&shown), 0, "the quick panel draws nothing while the classic menu owns F10");
-    assert!(!is_open());
-    assert!(!usable());
-    assert!(route(key(Key::F10, true)).is_none());
-    set_style(false);
-    super::open_quick(GamePauseState::Playing).unwrap();
-    assert!(is_open());
-    let _ = rig.present();
-    assert!(usable());
-
     assert!(install(Box::new(RecordingHost::default()), loud_saved(), true));
     set_pause(GamePauseState::Playing);
     let _ = tick();
@@ -584,11 +570,9 @@ fn the_classic_style_and_bench_runs_leave_f10_to_the_full_menu() {
     assert!(!drew);
     assert_eq!(rig.changed(&shown), 0);
     assert!(!usable());
-    assert!(super::open_quick(GamePauseState::Playing).is_err());
     assert!(route(key(Key::F10, true)).is_none());
     assert!(lock().as_ref().is_some_and(|o| o.text.is_none() && o.packet.is_none()), "a bench run allocates no text or packet");
 }
-
 
 #[test]
 fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
@@ -602,7 +586,8 @@ fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
     let graphics = host.with_queue(crate::queues::GRAPHICS, |q| q.clone());
     assert_ne!(graphics, *pq.queue());
     assert_eq!(unsafe { pq.queue().GetDesc().Type }, D3D12_COMMAND_LIST_TYPE_DIRECT);
-    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    let saved = quiet_saved().with(SettingId::PerfCorner, value::CORNER_TOP_RIGHT);
+    assert!(install(Box::new(RecordingHost::default()), saved, false));
     set_pause(GamePauseState::Frontend);
     crate::hdr::set_paper_white(203.0);
     let rest = D3D12_RESOURCE_STATE_PRESENT;
@@ -686,9 +671,9 @@ fn frontend_hud_and_sheet_survive_staging_and_direct_queue_changes() {
             assert!(lit > 100);
             if !is_open() {
                 let corner = img.rgba.chunks_exact(4).enumerate().filter(|(i, px)| {
-                    *i % (WIDTH as usize) < WIDTH as usize / 2 && *i / (WIDTH as usize) < HEIGHT as usize / 4 && px[..3] != [0; 3]
+                    *i % (WIDTH as usize) >= WIDTH as usize / 2 && *i / (WIDTH as usize) < HEIGHT as usize / 4 && px[..3] != [0; 3]
                 }).count();
-                assert_eq!(corner, lit, "HUD pixels must be in the top left");
+                assert_eq!(corner, lit, "HUD pixels must be in the top right corner the fixture picks");
             }
             lit
         };
@@ -888,32 +873,6 @@ fn a_second_boot_prewarm_after_the_hold_draws_the_boot_screen_with_the_hud_off_a
 }
 
 #[test]
-fn the_classic_style_still_draws_the_prewarm_screen_and_nothing_else() {
-    if run_in_child("the_classic_style_still_draws_the_prewarm_screen_and_nothing_else") {
-        return;
-    }
-    let Some(host) = crate::host::host() else {
-        panic!("no D3D12 device: the prewarm proof needs one");
-    };
-    let mut rig = Rig::new(host);
-    assert!(install(Box::new(RecordingHost::default()), loud_saved(), false));
-    set_style(true);
-    set_pause(GamePauseState::Loading);
-    let _ = tick();
-    let (drew, shown) = rig.present();
-    assert!(!drew && rig.changed(&shown) == 0, "the classic style keeps the quick HUD and hint away");
-    report_prewarm(PrewarmReport::active(58_565, 60_620, false, PrewarmLook::Boot));
-    let (drew, shown) = present_faded_in(&mut rig);
-    assert!(drew, "the classic style hid the prewarm screen");
-    assert!(rig.changed(&shown) > 1000);
-    assert_eq!(changed_outside_middle(&rig, &shown), 0, "only the centered screen draws, no HUD or hint");
-    assert!(!usable(), "F10 still belongs to the full menu");
-    end_prewarm();
-    present_until_idle(&mut rig);
-    assert!(!WANTED.load(std::sync::atomic::Ordering::Acquire));
-}
-
-#[test]
 fn an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel() {
     if run_in_child("an_undrawable_back_buffer_hands_the_progress_back_to_the_top_panel") {
         return;
@@ -1088,4 +1047,168 @@ fn achievement_wakeup_stays_dormant_in_bench_mode() {
     assert!(super::REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Relaxed));
 
     super::BENCH.store(was_bench, Relaxed);
+}
+
+#[test]
+fn perf_size_aliases_and_gib_and_fg_gpu_sample_packing_are_accurate() {
+    if run_in_child("perf_size_aliases_and_gib_and_fg_gpu_sample_packing_are_accurate") {
+        return;
+    }
+    use crate::overlay::perf::Size;
+
+    for s in ["", "0", "off", " OFF "] {
+        assert_eq!(Size::from_setting(s), Size::Off, "{s:?}");
+    }
+    for s in ["mini", "small", "compact", " Compact "] {
+        assert_eq!(Size::from_setting(s), Size::Small, "{s:?}");
+    }
+    for s in ["medium", "expanded", "detail", "detailed", "full", "1", " DETAILED "] {
+        assert_eq!(Size::from_setting(s), Size::Medium, "{s:?}");
+    }
+
+    // 32 GiB binary == 34_359_738_368 bytes (not 34.36 decimal GB).
+    let gib32 = 32u64 << 30;
+    assert!((super::bytes_to_gib(gib32) - 32.0).abs() < 1e-5);
+    let rtx5090_budget = 33_400_000_000u64;
+    let gib = super::bytes_to_gib(rtx5090_budget);
+    assert!(gib > 31.0 && gib < 31.2, "expected ~31.1 GiB, got {gib}");
+
+    // Under 4x FG, dt_ms=16.0 ms gives output frame_ms=4.0 ms and base_ms=16.0 ms for gpu_ms = base_ms * busy.
+    let packed = super::pack_present_sample(4.0, 16.0);
+    let (ms, base_ms) = super::unpack_present_sample(packed);
+    assert_eq!(ms, 4.0);
+    assert_eq!(base_ms, 16.0);
+    let busy = 0.75f32;
+    assert!((base_ms * busy - 12.0).abs() < 1e-5);
+
+    // Sample ring stores both output and base interval when shown_frames > 1.
+    let prev_head = super::PRESENT.head.load(std::sync::atomic::Ordering::Relaxed);
+    super::PRESENT.last.store(1_000_000_000, std::sync::atomic::Ordering::Relaxed);
+    super::sample_present(1_016_000_000, 4);
+    let raw = super::PRESENT.ring[(prev_head % super::SAMPLES as u64) as usize].load(std::sync::atomic::Ordering::Relaxed);
+    let (ring_ms, ring_base_ms) = super::unpack_present_sample(raw);
+    assert!((ring_ms - 4.0).abs() < 1e-4, "got {ring_ms}");
+    assert!((ring_base_ms - 16.0).abs() < 1e-4, "got {ring_base_ms}");
+}
+
+#[test]
+fn perf_set_style_while_holding_ingame_state_never_deadlocks_and_updates_hud_hidden() {
+    if run_in_child("perf_set_style_while_holding_ingame_state_never_deadlocks_and_updates_hud_hidden") {
+        return;
+    }
+    use std::sync::atomic::Ordering::Acquire;
+    use larp_ingame_ui::{HostError, Tab, ToastKind, When};
+    use crate::overlay::perf::{self, Style};
+
+    struct StyleApplyingHost;
+    impl larp_ingame_ui::OverlayHost for StyleApplyingHost {
+        fn current_display_info(&self) -> larp_ingame_ui::DisplayInfo {
+            RecordingHost::default().current_display_info()
+        }
+        fn apply_live_setting(
+            &mut self,
+            id: SettingId,
+            value: u16,
+            _when: When,
+        ) -> Result<When, HostError> {
+            if id == SettingId::PerfOverlayStyle {
+                perf::set_style(Style::from_choice(value as u8));
+            }
+            Ok(When::Now)
+        }
+        fn persist_setting(&mut self, _id: SettingId, _value: u16) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn undo_last(&mut self, _restored: &[(SettingId, u16)]) {}
+        fn trigger_toast(&mut self, _kind: ToastKind) {}
+    }
+
+    assert!(install(Box::new(StyleApplyingHost), loud_saved(), false));
+    super::DRAWABLE.store(YES, std::sync::atomic::Ordering::Relaxed);
+    set_pause(GamePauseState::Playing);
+
+    // 1. Direct re-entrant call while STATE mutex is held (mirrors F10 shell.handle -> apply_live_setting).
+    {
+        let mut guard = lock();
+        perf::set_style(Style::Classic);
+        assert!(!perf::classic_owns_corner());
+        assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), 0);
+        assert_eq!(super::REQUESTED_HUD_STYLE.load(Acquire), 1);
+        let o = guard.as_mut().expect("installed");
+        assert!(super::drain_requested_hud_hidden(o));
+        assert!(super::drain_requested_hud_style(o));
+        assert_eq!(
+            o.shell.settings().get(SettingId::PerfOverlayStyle),
+            value::PERF_STYLE_CLASSIC
+        );
+        assert!(!o.shell.is_idle());
+    }
+
+    for expected in [value::HUD_OFF, value::HUD_COMPACT, value::HUD_EXPANDED] {
+        perf::key(true, false);
+        perf::key(false, false);
+        assert_eq!(
+            lock()
+                .as_ref()
+                .unwrap()
+                .shell
+                .settings()
+                .get(SettingId::PerfHud),
+            expected
+        );
+    }
+
+    perf::toggle_classic_pinned();
+    assert!(perf::classic_owns_corner());
+    let _ = tick();
+    assert_eq!(lock().as_ref().unwrap().shell.view().hud_vis, 0.0);
+
+    // An external style change restores the in-game HUD on tick.
+    perf::set_style(Style::Modern);
+    assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), 0);
+    let _ = tick();
+    assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), u8::MAX);
+    assert!(WANTED.load(Acquire), "restoring Modern style must unhide the modern HUD pill");
+    assert!(!perf::classic_owns_corner());
+    assert_eq!(super::REQUESTED_HUD_STYLE.load(Acquire), u8::MAX);
+
+    // 3. Full route() path invoking StyleApplyingHost::apply_live_setting while STATE is locked.
+    let mut now_t = 1.0;
+    let mut tap = |key: Key| {
+        let _ = route(InputEvent { t: now_t, kind: InputKind::Key { key, down: true } });
+        now_t += 0.01;
+        let _ = route(InputEvent { t: now_t, kind: InputKind::Key { key, down: false } });
+        now_t += 0.01;
+    };
+    tap(Key::F10);
+    let home = SettingId::PerfOverlayStyle.spec().home;
+    for _ in 0..Tab::ALL.len() {
+        let on_home = {
+            let guard = lock();
+            guard.as_ref().is_some_and(|o| o.shell.tab() == home)
+        };
+        if on_home {
+            break;
+        }
+        tap(Key::Tab);
+    }
+    let mut focused_style = false;
+    for _ in 0..32 {
+        let is_target = {
+            let guard = lock();
+            guard.as_ref().is_some_and(|o| o.shell.focused() == Some(SettingId::PerfOverlayStyle))
+        };
+        if is_target {
+            focused_style = true;
+            break;
+        }
+        tap(Key::Down);
+    }
+    assert!(focused_style, "could not navigate to SettingId::PerfOverlayStyle on {home:?}");
+    tap(Key::Right);
+    assert_eq!(perf::style(), Style::Classic);
+    assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), u8::MAX);
+    tap(Key::Left);
+    assert_eq!(perf::style(), Style::Modern);
+    assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), u8::MAX);
 }

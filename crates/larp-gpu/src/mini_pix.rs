@@ -1862,8 +1862,8 @@ mod tests {
         assert_eq!(auto_dump_config(None, some("0"), some("0")), None);
         assert_eq!(auto_dump_config(some("  "), some("0"), some("0")), None);
         assert_eq!(
-            auto_dump_config(some(" C:/temp/mp "), None, None),
-            Some(AutoDumpConfig { out_dir: PathBuf::from("C:/temp/mp"), after_s: 28.0, min_draws: 500 })
+            auto_dump_config(some(" D:/larp-bench/mp "), None, None),
+            Some(AutoDumpConfig { out_dir: PathBuf::from("D:/larp-bench/mp"), after_s: 28.0, min_draws: 500 })
         );
         assert_eq!(
             auto_dump_config(some("out"), some("0"), some("0")),
