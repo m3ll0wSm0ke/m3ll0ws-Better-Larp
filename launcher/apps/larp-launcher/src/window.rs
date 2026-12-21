@@ -863,6 +863,16 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 &HSTRING::from("ms-settings:developers"),
                 "Could not open Windows Developer Mode settings",
             )?,
+            Action::CoreIsolation => shell_open(
+                hwnd,
+                &HSTRING::from("windowsdefender://coreisolation"),
+                "Could not open Windows Core Isolation settings",
+            )?,
+            Action::PowerSettings => shell_open(
+                hwnd,
+                &HSTRING::from("ms-settings:powersleep"),
+                "Could not open Windows Power settings",
+            )?,
             Action::Draft(url) => {
                 shell_open(hwnd, &HSTRING::from(url), "Could not open your browser")?
             }
