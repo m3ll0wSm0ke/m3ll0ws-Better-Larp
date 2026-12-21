@@ -942,6 +942,19 @@ pub(crate) fn play_session(
     } else if let Some(problem) = crate::multiplayer::recover(root) {
         launcher_log(root, &problem);
         warnings.push(problem);
+    } else if use_v07 && crate::multiplayer::installed(root) {
+        // Story play with the one menu: the multiplayer client offline for this game only (VIMP_SOLO). The story
+        // starts as before when it cannot be had.
+        let title = PathBuf::from(&argv[1]);
+        match crate::multiplayer::prepare_solo(root, &title) {
+            Ok(solo) if solo.keys().all(|k| !env.contains_key(k)) => vars.extend(solo),
+            Ok(_) => launcher_log(root, "story play: VIMP_SOLO is set in lmb.toml [overrides]; left as it is"),
+            Err(e) => {
+                let problem = format!("The in-game menu is not loaded in story play: {e:#}");
+                launcher_log(root, &problem);
+                warnings.push(problem);
+            }
+        }
     }
     if !use_v07 && r.legacy {
         seed_settings(root, &title_id, &r.version, &game, &vars, screen.as_deref())?;
