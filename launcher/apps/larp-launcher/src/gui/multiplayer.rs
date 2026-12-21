@@ -284,7 +284,9 @@ impl AppState {
                     std::net::Ipv4Addr::UNSPECIFIED
                 };
                 let off = self.multi.prefs.mods_off.clone();
-                let mut host = Host::start(&self.root, on, session::PORT, &session::new_password()?, &off)?;
+                // The server's password comes from this PC's join code, so the code is all a friend needs.
+                let password = session::code_password(&session::own_code(&self.root)?);
+                let mut host = Host::start(&self.root, on, session::PORT, &password, &off)?;
                 if let Err(why) = &host.mods {
                     self.log(&format!("Friends will not get this PC's mods: {why}"));
                 }
