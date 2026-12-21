@@ -194,15 +194,24 @@ fn check_component(
 fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const SHARE_READ: u32 = 1;
+    const SHARE_WRITE: u32 = 2;
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .share_mode(1)
+        .share_mode(SHARE_READ)
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
     if directory {
-        // Include FILE_LIST_DIRECTORY so the read-only share is enforced
-        // even for an ancestor whose attributes alone would need no share.
+        // Include FILE_LIST_DIRECTORY so the share is enforced even for an
+        // ancestor whose attributes alone would need no share. Without
+        // FILE_SHARE_DELETE no folder of the path can be moved, deleted or
+        // swapped for a link while it is held. FILE_SHARE_WRITE lets other
+        // files inside it be renamed: with read alone, no program (the game
+        // saving lmb.toml or settings.ini, Explorer) could rename a file in
+        // the install folder, its bin, the Desktop, the user folder or C:\
+        // for the whole run. The runtime itself stays held read-only.
         options.access_mode(0x81); // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+        options.share_mode(SHARE_READ | SHARE_WRITE);
     }
     let file = match options.open(path) {
         Ok(file) => file,
@@ -660,6 +669,24 @@ pub(super) fn open_for_test(device: &windows::Win32::Graphics::Direct3D12::ID3D1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_folder_cannot_move_but_files_in_it_can_be_renamed() {
+        let dir = std::env::temp_dir().join(format!("larp-nr-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inner = dir.join("bin");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("lmb.toml.tmp"), b"new").unwrap();
+        std::fs::write(inner.join("lmb.toml"), b"old").unwrap();
+        let held = open_component(&inner, true).unwrap().expect("the folder is there");
+        // The game saves lmb.toml by renaming a written copy over it.
+        std::fs::rename(inner.join("lmb.toml.tmp"), inner.join("lmb.toml")).expect("a file in a held folder can be renamed");
+        assert_eq!(std::fs::read(inner.join("lmb.toml")).unwrap(), b"new");
+        assert!(std::fs::rename(&inner, dir.join("moved")).is_err(), "a held folder cannot be moved or swapped");
+        drop(held);
+        std::fs::rename(&inner, dir.join("moved")).expect("once let go it can");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn every_rtx_generation_is_known_by_name() {
