@@ -1280,6 +1280,11 @@ mod tests {
         // a session's: no server, no data folder of its own.
         assert!(alone.contains("mod bin/mods/UNBOUND.asi") && alone.contains("env VIMP_SOLO=1\n"), "{alone}");
         assert!(alone.contains("mod mods/vimp.asi") && !alone.contains("VIMP_SERVER") && !alone.to_lowercase().contains("\\vimp\\"), "{alone}");
+        // The multiplayer folder's mods are the same in story play as in a session (owner, 2026-12-21).
+        let stream = vimp.join("vimp_stream.dll").is_file();
+        for want in ["mod mods/ViceHook.dll\n", "mod mods/vimp_stream.dll\n"].into_iter().filter(|w| stream || !w.contains("stream")) {
+            assert!(alone.contains(want), "story play lacks {want}: {alone}");
+        }
         let t = Instant::now();
         while root.join("multiplayer/mods-installed.txt").is_file() {
             ensure!(t.elapsed() < Duration::from_secs(20), "the client is not out after story play");
