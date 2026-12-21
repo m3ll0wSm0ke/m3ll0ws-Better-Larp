@@ -2306,6 +2306,15 @@ mod tests {
     }
 
     #[test]
+    fn the_join_code_is_shown_as_the_launcher_fields_take_it() {
+        use crate::paint::split_join_code;
+        let code = format!("MP-{}", "a".repeat(52));
+        assert_eq!(split_join_code(&format!("{code}-SECRET-WORD")), (code.as_str(), "SECRET-WORD"));
+        assert_eq!(split_join_code(&code), (code.as_str(), ""));
+        assert_eq!(split_join_code("MP-short-x"), ("MP-short-x", ""));
+    }
+
+    #[test]
     fn the_join_code_sits_at_the_top_of_the_first_page_and_its_rows_still_click() {
         let id = SettingId::Sharpening;
         let mut plain = Rig::new(Rig::quiet_boot());
