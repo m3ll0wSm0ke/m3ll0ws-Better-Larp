@@ -5,7 +5,7 @@ use larp_ingame_ui::settings::value;
 use larp_ingame_ui::{HostError, SettingId, When as Takes};
 
 use super::super::{Opt, State, file, menu, overlay_style_classic, saved_classic};
-use super::{Link, apply, boot_from, fixed, kept_text, link, persist, upscaler_index};
+use super::{Link, apply, boot_from, fixed, kept_text, link, persist, shown, upscaler_index};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("larp-overlay-host-{}-{name}", std::process::id()));
@@ -539,6 +539,38 @@ fn launcher_values_outside_the_old_native_lists_still_seed_their_rows() {
 }
 
 #[test]
+fn latency_mode_folds_reflex_and_frame_warp_into_one_row() {
+    let path = scratch("latency-mode").join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(shown(&s, SettingId::Reflex), Some(1), "Reflex on by default");
+
+    // Boost: Reflex only, no restart for Frame Warp.
+    assert_ne!(change(&mut s, SettingId::Reflex, 2), Err(HostError::Rejected));
+    assert_eq!(shown(&s, SettingId::Reflex), Some(2));
+    assert_eq!(shown(&s, SettingId::FrameWarp), Some(value::OFF));
+
+    // Frame Warp: Reflex on plus frame_warp, which waits for the restart.
+    assert_eq!(change(&mut s, SettingId::Reflex, 3), Ok(Takes::Start));
+    assert_eq!(shown(&s, SettingId::Reflex), Some(3));
+    assert_eq!(shown(&s, SettingId::FrameWarp), Some(value::ON));
+    let menu_file = kept(&path, "menu_style.ini");
+    assert!(menu_file.lines().any(|l| l.trim() == "frame_warp = on"), "{menu_file}");
+    assert!(std::fs::read_to_string(&path).unwrap_or_default().lines().any(|l| l.replace(' ', "") == "reflex=on"));
+    assert_eq!(boot_from(&fresh(path.clone())).get(SettingId::Reflex), 3, "kept across starts");
+
+    // Back to Off: Frame Warp goes too.
+    assert_eq!(change(&mut s, SettingId::Reflex, 0), Ok(Takes::Start));
+    assert_eq!(shown(&s, SettingId::Reflex), Some(0));
+    assert_eq!(shown(&s, SettingId::FrameWarp), Some(value::OFF));
+    assert!(!kept(&path, "menu_style.ini").contains("frame_warp"));
+
+    // Turning the separate Frame Warp row on shows as Frame Warp here as well.
+    assert_eq!(change(&mut s, SettingId::FrameWarp, value::ON), Ok(Takes::Start));
+    assert_eq!(shown(&s, SettingId::Reflex), Some(3));
+    assert_eq!(change(&mut s, SettingId::Reflex, 4), Err(HostError::Rejected));
+}
+
+#[test]
 fn experimental_frame_warp_and_dlss5_persist_in_menu_style_and_normalize_env_aliases() {
     let path = scratch("exp-warp-nr").join("settings.ini");
     let mut s = fresh(path.clone());
@@ -677,6 +709,10 @@ fn write_lmb(doc: &mut super::super::lmb_config::LmbDocument, id: SettingId, val
         Link::KbmEnabled | Link::KeyboardDriving => {
             let key = if id == SettingId::KbmEnabled { "enabled" } else { "keyboard_driving" };
             set_control_entry(doc, key, Some(if value == 0 { "0" } else { "1" }));
+        }
+        Link::Latency => {
+            set_game_setting(doc, super::REFLEX, if value == 3 { "on" } else { super::REFLEX_PICKS[value] });
+            set_menu_value(doc, "frame_warp", (value == 3).then_some("on"));
         }
     }
 }

@@ -16,12 +16,18 @@ enum Link {
     MenuStyle,
     KbmEnabled,
     KeyboardDriving,
+    /// Latency mode: Reflex off, on or boost, or Reflex 2 Frame Warp (Reflex on plus `frame_warp`).
+    Latency,
 }
 
 const UPSCALERS: [&str; 5] = ["dlss", "fsr", "xess", "off", "dlss-rr"];
 const DLSS: &str = "dlss";
 const DLSS_RR: &str = "dlss-rr";
 const UPSCALER: &str = "upscaler";
+const REFLEX: &str = "reflex";
+const REFLEX_PICKS: [&str; 3] = ["off", "on", "boost"];
+/// The Latency mode row's last choice: Reflex on and Frame Warp on.
+const FRAME_WARP_CHOICE: u8 = 3;
 const PAD_CHORD: &str = "overlay_pad_chord";
 const DLSS_PRESET: &str = "dlss_preset";
 const MOTION_BLUR: &str = "motion_blur";
@@ -61,7 +67,7 @@ fn link(id: SettingId) -> Link {
             values: &["", "streamline"],
             takes: Takes::Start,
         },
-        SettingId::Reflex => Link::Opt { key: "reflex", picks: &["off", "on", "boost"] },
+        SettingId::Reflex => Link::Latency,
         SettingId::Refresh => Link::Opt { key: "frame_rate", picks: &["unlimited", "30", "60", "120", "240"] },
         SettingId::TextureDetail => {
             Link::Opt { key: "texture_detail", picks: &["full", "1 level down", "2 levels down"] }
@@ -282,6 +288,7 @@ fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
             set_pick(s, o, Some(text).filter(|t| !t.is_empty()))
         }
         Link::MotionBlur => apply_blur(s, v),
+        Link::Latency => apply_latency(s, v),
         Link::Upscaler => {
             let o = opt(s, UPSCALER)?;
             let text = upscaler_text(s, v)?;
@@ -371,6 +378,10 @@ fn persist(s: &mut State, id: SettingId, v: u8) -> Result<(), HostError> {
             return super::write_overlay_style(s, v == value::STYLE_CLASSIC).map_err(|_| HostError::Io);
         }
         Link::KbmEnabled | Link::KeyboardDriving => return Ok(()),
+        Link::Latency => {
+            menu::persist_pick(s, opt(s, REFLEX)?).map_err(|_| HostError::Io)?;
+            return persist(s, SettingId::FrameWarp, u8::from(v == FRAME_WARP_CHOICE));
+        }
         Link::MotionBlur => {
             let (_, scale) = blur_choice(usize::from(v)).ok_or(HostError::Rejected)?;
             let blur = opt(s, MOTION_BLUR)?;
@@ -430,23 +441,52 @@ impl StartupSwitches {
     }
 }
 
+fn frame_warp_on(s: &State) -> bool {
+    shown(s, SettingId::FrameWarp) == Some(value::ON)
+}
+
+/// Latency mode: the Reflex pick, and Frame Warp on only for its own choice. Frame Warp
+/// is read at start, so a change to it waits for the restart.
+fn apply_latency(s: &mut State, v: u8) -> Result<Takes, HostError> {
+    let reflex = match v {
+        FRAME_WARP_CHOICE => "on",
+        _ => *REFLEX_PICKS.get(usize::from(v)).ok_or(HostError::Rejected)?,
+    };
+    let warp = v == FRAME_WARP_CHOICE;
+    let warp_changes = warp != frame_warp_on(s);
+    if warp_changes && fixed(s, SettingId::FrameWarp) {
+        return Err(HostError::Rejected);
+    }
+    let o = opt(s, REFLEX)?;
+    let takes = set_pick(s, o, Some(reflex))?;
+    if !warp_changes {
+        return Ok(takes);
+    }
+    apply(s, SettingId::FrameWarp, u8::from(warp))?;
+    Ok(Takes::Start)
+}
+
+fn shown_opt(s: &State, id: SettingId, key: &str, picks: &[&str]) -> Option<u8> {
+    let o = &s.opts[opt(s, key).ok()?];
+    if id == SettingId::Resolution && chosen(o).is_none() {
+        return Some(id.spec().default);
+    }
+    let text = effective(o).unwrap_or("");
+    let unset = chosen(o).is_none() && o.title.is_none();
+    picks
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case(text))
+        .or_else(|| picks.iter().position(|p| p.is_empty()).filter(|_| unset))
+        .or_else(|| nearest_numeric_pick(picks, text))
+        .and_then(|i| u8::try_from(i).ok())
+}
+
 fn shown(s: &State, id: SettingId) -> Option<u8> {
     let index = |i: usize| u8::try_from(i).ok();
     match link(id) {
-        Link::Opt { key, picks } => {
-            let o = &s.opts[opt(s, key).ok()?];
-            if id == SettingId::Resolution && chosen(o).is_none() {
-                return Some(id.spec().default);
-            }
-            let text = effective(o).unwrap_or("");
-            let unset = chosen(o).is_none() && o.title.is_none();
-            picks
-                .iter()
-                .position(|p| p.eq_ignore_ascii_case(text))
-                .or_else(|| picks.iter().position(|p| p.is_empty()).filter(|_| unset))
-                .or_else(|| nearest_numeric_pick(picks, text))
-                .and_then(index)
-        }
+        Link::Opt { key, picks } => shown_opt(s, id, key, picks),
+        Link::Latency if frame_warp_on(s) => Some(FRAME_WARP_CHOICE),
+        Link::Latency => shown_opt(s, id, REFLEX, &REFLEX_PICKS),
         Link::Upscaler => {
             let o = opt(s, UPSCALER).ok()?;
             // Show the user's selection in the editor. The performance panel separately
@@ -612,6 +652,7 @@ fn lock_reason(s: &State, id: SettingId) -> Option<LockReason> {
         Link::MenuStyle => larp_gpu::overlay::ingame::legacy_forced().then_some(LockReason::Launch),
         Link::KbmEnabled => (crate::modules::gameinput::mouse::controls_mode() == crate::modules::gameinput::mouse::ControlsMode::Pad).then_some(LockReason::Launch),
         Link::KeyboardDriving => None,
+        Link::Latency => by_env(REFLEX),
     }
 }
 
@@ -667,6 +708,8 @@ fn timing(s: &State, id: SettingId) -> Takes {
         Link::MenuStyle | Link::KbmEnabled | Link::KeyboardDriving => Takes::Now,
         Link::Opt { key, .. } => opt(s, key).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
         Link::MotionBlur => opt(s, MOTION_BLUR).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
+        Link::Latency if frame_warp_on(s) => Takes::Start,
+        Link::Latency => opt(s, REFLEX).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
         Link::Upscaler | Link::RayReconstruction => opt(s, UPSCALER).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
     }
 }
@@ -805,6 +848,8 @@ fn shown_preset(s: &State) -> Option<u8> {
 enum PendingLmbEdit {
     MenuValue { key: &'static str, value: Option<&'static str> },
     GameSettings(Vec<(&'static str, &'static str)>),
+    /// The Reflex game setting and the menu's `frame_warp` value, written together.
+    Latency { reflex: &'static str, frame_warp: Option<&'static str> },
 }
 
 fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>) {
@@ -816,6 +861,10 @@ fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>) {
             for (key, text) in entries {
                 lmb_config::set_game_setting(doc, key, text);
             }
+        }
+        Some(PendingLmbEdit::Latency { reflex, frame_warp }) => {
+            lmb_config::set_game_setting(doc, REFLEX, reflex);
+            lmb_config::set_menu_value(doc, "frame_warp", frame_warp);
         }
         None => {}
     }
@@ -847,6 +896,14 @@ fn stage_lmb_persist(s: &mut State, id: SettingId, v: u8) -> Result<Option<Pendi
             }));
         }
         Link::KbmEnabled | Link::KeyboardDriving => return Ok(None),
+        Link::Latency => {
+            let o = opt(s, REFLEX)?;
+            let reflex = s.opts[o].wanted.map_or("default", |i| s.opts[o].def.choices[i].text);
+            s.file.set(REFLEX, reflex, s.opts[o].def.page);
+            let frame_warp = (v == FRAME_WARP_CHOICE).then_some("on");
+            menu::set_cached_value(s, "frame_warp", frame_warp);
+            return Ok(Some(PendingLmbEdit::Latency { reflex, frame_warp }));
+        }
         Link::MotionBlur => {
             let (_, scale) = blur_choice(usize::from(v)).ok_or(HostError::Rejected)?;
             let blur = opt(s, MOTION_BLUR)?;

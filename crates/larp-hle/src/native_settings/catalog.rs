@@ -136,7 +136,7 @@ rows! {
         FrameGen => "Frame Generation",
         SharpenMode => "Sharpening Mode",
         Sharpening => "Sharpening",
-        Reflex => "NVIDIA Reflex",
+        Reflex => "Latency Mode",
         RayReconstruction => "DLSS Ray Reconstruction",
     }
     Quality {
@@ -661,7 +661,7 @@ mod tests {
         register_text().unwrap();
         let captions: usize = ROWS.iter().filter(|row| row.control() == Control::Choice)
             .map(|row| row.option_count() as usize).sum();
-        assert_eq!(seen.len(), 396 + captions);
+        assert_eq!(seen.len(), 397 + captions);
     }
 
     #[test]
@@ -750,7 +750,7 @@ mod tests {
                 "Frame Generation",
                 "Sharpening Mode",
                 "Sharpening",
-                "NVIDIA Reflex",
+                "Latency Mode",
                 "DLSS Ray Reconstruction",
             ]
         );
