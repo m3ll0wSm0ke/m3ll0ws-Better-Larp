@@ -461,14 +461,41 @@ fn mode() -> Mode {
 /// Reads the mode and registers placement for the layer's frame threads.
 /// Called once, before any title code runs.
 pub fn start() {
-    let plan = placement_plan();
-    let shield = dpc_shield_mask();
-    if plan != PlacementPlan::None || shield.is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
+    larp_gpu::on_frame_thread(frame_thread);
+    #[cfg(feature = "diagnostics")]
+    if binds_frame_threads() {
         larp_gpu::on_report(report);
     }
     boost_start();
+}
+
+fn binds_frame_threads() -> bool {
+    placement_plan() != PlacementPlan::None || dpc_shield_mask().is_some()
+}
+
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+const RAISED_FRAME_THREADS: [&str; 2] = ["larp-relay", "larp-land"];
+
+fn raised_frame_thread_priority(name: Option<&str>, current: i32) -> Option<i32> {
+    let named = name.is_some_and(|name| RAISED_FRAME_THREADS.contains(&name));
+    (named && current != THREAD_PRIORITY_ERROR_RETURN && current < THREAD_PRIORITY_ABOVE_NORMAL)
+        .then_some(THREAD_PRIORITY_ABOVE_NORMAL)
+}
+
+fn raise_relay_and_land(thread: *mut c_void) {
+    let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+    let Some(priority) = raised_frame_thread_priority(std::thread::current().name(), get(thread)) else {
+        return;
+    };
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, priority) == 0 {
+        tracing::warn!(
+            thread = std::thread::current().name(),
+            error = %std::io::Error::last_os_error(),
+            "thread placement: could not raise a submission thread to ABOVE_NORMAL"
+        );
+    }
 }
 
 /// Active placement plan for [`Mode::Auto`], [`Mode::Fast`], [`Mode::NoLpe`],
@@ -751,6 +778,10 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     let thread = current_thread();
+    raise_relay_and_land(thread);
+    if !binds_frame_threads() {
+        return;
+    }
     bind_tier(thread, Side::Layer, HybridTier::TierA);
     if let Some(mask) = dpc_shield_mask() {
         apply_dpc_shield(thread, mask);
@@ -1542,6 +1573,46 @@ fn apply_dpc_shield(thread: *mut c_void, shielded_mask: usize) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod relay_priority_tests {
+    use super::*;
+
+    #[test]
+    fn only_relay_and_land_are_raised_and_never_lowered() {
+        for name in ["larp-relay", "larp-land"] {
+            assert_eq!(raised_frame_thread_priority(Some(name), 0), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+            assert_eq!(raised_frame_thread_priority(Some(name), -2), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+            assert_eq!(raised_frame_thread_priority(Some(name), 1), None);
+            assert_eq!(raised_frame_thread_priority(Some(name), 2), None);
+            assert_eq!(raised_frame_thread_priority(Some(name), 15), None);
+            assert_eq!(raised_frame_thread_priority(Some(name), THREAD_PRIORITY_ERROR_RETURN), None);
+        }
+        for name in [None, Some("larp-late-wait"), Some("larp-relayx"), Some("larp-mip-sent"), Some("")] {
+            assert_eq!(raised_frame_thread_priority(name, 0), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_submission_threads_run_above_normal_without_mmcss() {
+        let priority_after_start = |name: &str| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(|| {
+                    let thread = current_thread();
+                    raise_relay_and_land(thread);
+                    host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32)(thread)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        assert_eq!(priority_after_start("larp-relay"), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_after_start("larp-land"), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_after_start("larp-late-wait"), 0);
     }
 }
 

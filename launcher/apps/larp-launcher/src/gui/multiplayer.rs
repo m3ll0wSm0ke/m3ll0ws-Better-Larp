@@ -6,15 +6,15 @@ use std::{
     thread::JoinHandle,
 };
 
-pub(super) const FIELD: u32 = 88; // name, address, password: 88 to 90
-pub(super) const JOIN: u32 = 91;
-pub(super) const HOST: u32 = 92;
-pub(super) const OWN: u32 = 93;
-pub(super) const INVITE: u32 = 94;
-pub(super) const INVITE_LAST: u32 = 95;
-pub(super) const CODE: u32 = 96;
-pub(super) const ACCEPT: u32 = 97;
-pub(super) const DECLINE: u32 = 98;
+pub(super) const FIELD: u32 = 940; // name, address, password: 940 to 942 (84 to 99 are the Mods tab's since 0.8)
+pub(super) const JOIN: u32 = 943;
+pub(super) const HOST: u32 = 944;
+pub(super) const OWN: u32 = 945;
+pub(super) const INVITE: u32 = 946;
+pub(super) const INVITE_LAST: u32 = 947;
+pub(super) const CODE: u32 = 948;
+pub(super) const ACCEPT: u32 = 949;
+pub(super) const DECLINE: u32 = 950;
 pub(super) const MOD: u32 = 960; // the player's mods, on or off
 pub(super) const MOD_LAST: u32 = MOD + 5;
 

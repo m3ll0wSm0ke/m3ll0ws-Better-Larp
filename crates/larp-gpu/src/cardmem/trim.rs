@@ -78,11 +78,19 @@ impl Gone {
 
 /// Abstraction over the three live VRAM trim sources, allowing deterministic
 /// unit, concurrency, and mutation tests without D3D12 hardware.
+/// Base cooldown ticks (`4 * 250 ms = 1 s`) after a speculative empty-heap check,
+/// backing off exponentially on no-op sweeps up to `120` ticks (`30 s`).
+const EMPTY_HEAP_BASE_COOLDOWN_TICKS: u64 = 4;
+const EMPTY_HEAP_MAX_COOLDOWN_TICKS: u64 = 120;
+
 pub(crate) trait Sources {
     fn now(&self) -> u64;
     fn offer(&mut self, ms: u64, frames: u64, out: &mut Vec<Candidate>);
     fn let_go(&mut self, kind: Kind, chosen: &[Candidate]) -> Gone;
-    fn release_empty_heaps(&mut self, _tier: Tier, _freed_bytes: u64) {}
+    /// Releases empty spare heaps/slabs and returns total bytes reclaimed (`0` when no-op).
+    fn release_empty_heaps(&mut self, _tier: Tier, _freed_bytes: u64) -> u64 {
+        0
+    }
 }
 
 /// State machine owned by the background trimmer (or driven directly in tests).
@@ -93,13 +101,9 @@ pub(crate) struct State {
     second: [u64; 2],
     window: VecDeque<[u64; 2]>,
     quiet_s: u64,
-    /// The tick from which a pass that freed nothing may release empty heaps again.
-    next_bare_release: u64,
+    empty_heap_next_tick: u64,
+    empty_heap_noop_streak: u32,
 }
-
-/// Ticks between two releases of empty heaps when the passes free nothing: five seconds.
-/// Each release gives heaps back that the next frames make again.
-const BARE_RELEASE_TICKS: u64 = 5_000 / rules::TICK_MS;
 
 impl Default for State {
     fn default() -> Self {
@@ -116,7 +120,8 @@ impl State {
             second: [0; 2],
             window: VecDeque::new(),
             quiet_s: 0,
-            next_bare_release: 0,
+            empty_heap_next_tick: 0,
+            empty_heap_noop_streak: 0,
         }
     }
 
@@ -190,6 +195,10 @@ pub(crate) fn step(
     let was = state.tier;
     let tier = load.map_or(Tier::Calm, |l| rules::tier(&l, was));
     state.tier = tier;
+    if tier < Tier::Critical {
+        state.empty_heap_noop_streak = 0;
+        state.empty_heap_next_tick = 0;
+    }
     let mut out = Tick {
         tier: Some(tier),
         was: Some(was),
@@ -211,7 +220,7 @@ pub(crate) fn step(
 
     out.passed = true;
     let pass = tier.pass();
-    let stretch = if tier == Tier::Over { 1 } else { state.stretch };
+    let stretch = rules::effective_stretch(tier, state.stretch);
     let mut offered = Vec::new();
     sources.offer(
         pass.idle_ms.saturating_mul(stretch),
@@ -233,10 +242,25 @@ pub(crate) fn step(
             crate::host::retire_release_many(gone.retired);
         }
     }
-    let bare = tier >= Tier::Critical && (tier > was || state.ticks >= state.next_bare_release);
-    if freed_bytes > 0 || bare {
-        state.next_bare_release = state.ticks.saturating_add(BARE_RELEASE_TICKS);
-        sources.release_empty_heaps(tier, freed_bytes);
+    let escalated = tier > was && tier >= Tier::Critical;
+    let should_release = if freed_bytes > 0 || escalated {
+        true
+    } else if tier >= Tier::Critical {
+        state.ticks >= state.empty_heap_next_tick
+    } else {
+        false
+    };
+    if should_release {
+        let reclaimed = sources.release_empty_heaps(tier, freed_bytes);
+        if freed_bytes > 0 || reclaimed > 0 {
+            state.empty_heap_noop_streak = 0;
+            state.empty_heap_next_tick = state.ticks.saturating_add(EMPTY_HEAP_BASE_COOLDOWN_TICKS);
+        } else {
+            state.empty_heap_noop_streak = state.empty_heap_noop_streak.saturating_add(1).min(5);
+            let backoff = (EMPTY_HEAP_BASE_COOLDOWN_TICKS << state.empty_heap_noop_streak)
+                .min(EMPTY_HEAP_MAX_COOLDOWN_TICKS);
+            state.empty_heap_next_tick = state.ticks.saturating_add(backoff);
+        }
     }
     out.order = chosen;
     out
@@ -416,17 +440,19 @@ impl Sources for Live {
         }
     }
 
-    fn release_empty_heaps(&mut self, tier: Tier, freed_bytes: u64) {
+    fn release_empty_heaps(&mut self, tier: Tier, freed_bytes: u64) -> u64 {
         let texheap_keep = if tier >= Tier::Warm { 0 } else { super::spare_least() };
-        let _ = crate::texheap::drain_spare(texheap_keep);
+        let mut reclaimed = crate::texheap::drain_spare(texheap_keep);
         if tier >= Tier::Warm || freed_bytes > 0 {
             let card_keep = if tier >= Tier::Warm { 0 } else { 1 };
-            let _ = crate::heaps::drain_empty_card_heaps(card_keep);
+            reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_card_heaps(card_keep));
+            reclaimed = reclaimed.saturating_add(crate::directslab::reclaim());
             crate::rt::trim_spare_slabs();
         }
         if tier >= Tier::Critical {
             crate::card_pool::trim(0);
         }
+        reclaimed
     }
 }
 
@@ -457,16 +483,25 @@ fn record_tick(tick: &Tick, stretch: u64, at_once: bool, elapsed_us: u64) {
     }
 }
 
+fn emulated_dedicated() -> Option<u64> {
+    Some(super::effective_dedicated_vram(u64::MAX)).filter(|&bytes| bytes != u64::MAX && bytes != 0)
+}
+
+fn governed_budget(budget: u64, emulated: Option<u64>) -> u64 {
+    emulated.map_or(budget, |cap| if budget == 0 { cap } else { budget.min(cap) })
+}
+
 fn live_tick(at_once: bool, said: &mut Said) {
     if !on() {
         return;
     }
     let figures = super::figures_readonly(at_once);
     let kept = crate::mips::kept_bytes_approx();
+    let emulated = emulated_dedicated();
     let load = figures.map(|f| Load {
         used: f.used,
         kept: kept.min(f.used),
-        budget: f.budget,
+        budget: governed_budget(f.budget, emulated),
     });
     let back = BACK_PENDING.swap(0, Ordering::Relaxed);
     let began = Instant::now();
@@ -499,11 +534,12 @@ pub(crate) fn trim_urgent() -> u64 {
     }
     let figures = super::figures_readonly(true);
     let kept = crate::mips::kept_bytes_approx();
-    let load = match figures {
-        Some(f) if f.budget > 0 => Load {
-            used: f.used.max(f.budget),
-            kept: kept.min(f.used.max(f.budget)),
-            budget: f.budget,
+    let emulated = emulated_dedicated();
+    let load = match figures.map(|f| (f.used, governed_budget(f.budget, emulated))) {
+        Some((used, budget)) if budget > 0 => Load {
+            used: used.max(budget),
+            kept: kept.min(used.max(budget)),
+            budget,
         },
         _ => Load {
             used: 1 << 30,
@@ -529,7 +565,7 @@ pub(crate) fn trim_urgent() -> u64 {
 fn log_periodic(tier: Tier, was: Tier, load: Option<Load>, stretch: u64, said: &mut Said) {
     let mb = |b: u64| b >> 20;
     let pass = tier.pass();
-    let eff_stretch = if tier == Tier::Over { 1 } else { stretch };
+    let eff_stretch = rules::effective_stretch(tier, stretch);
     let mut since = Vec::with_capacity(Kind::ALL.len());
     for kind in Kind::ALL {
         let t = &TOTAL[kind as usize];
@@ -610,4 +646,19 @@ pub(crate) fn summary_line() -> String {
         s.wakes,
         s.max_pass_us,
     )
+}
+
+#[cfg(test)]
+mod governed_budget_tests {
+    use super::governed_budget;
+
+    #[test]
+    fn an_emulated_dedicated_size_caps_the_governor_budget() {
+        let real = 31 << 30;
+        assert_eq!(governed_budget(real, None), real);
+        assert_eq!(governed_budget(real, Some(6144 << 20)), 6144 << 20);
+        assert_eq!(governed_budget(4 << 30, Some(6144 << 20)), 4 << 30);
+        assert_eq!(governed_budget(0, Some(6144 << 20)), 6144 << 20);
+        assert_eq!(governed_budget(0, None), 0);
+    }
 }

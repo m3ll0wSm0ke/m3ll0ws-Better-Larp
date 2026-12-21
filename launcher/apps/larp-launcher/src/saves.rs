@@ -198,6 +198,29 @@ fn discover_save_sources_in(
 
     let mut out = Vec::new();
 
+    let collect_runner_saves = |runner_root: &Path,
+                                label: String,
+                                seen: &mut BTreeSet<String>,
+                                out: &mut Vec<SaveSource>| {
+        if title_id != discover::UNSET_TITLE_ID {
+            let candidate = runner_root.join(format!("data/{title_id}/saves"));
+            if candidate.is_dir() {
+                push_candidate(candidate, label, seen, out);
+                return;
+            }
+        }
+        let data_dir = runner_root.join("data");
+        if data_dir.is_dir() {
+            for (tid, saves_dir) in titled_saves(&data_dir) {
+                if (title_id == discover::UNSET_TITLE_ID && tid != discover::UNSET_TITLE_ID)
+                    || tid.eq_ignore_ascii_case(title_id)
+                {
+                    push_candidate(saves_dir, label.clone(), seen, out);
+                }
+            }
+        }
+    };
+
     // 1. Sibling installs under root.parent()
     if let Some(parent) = root.parent()
         && let Ok(entries) = fs::read_dir(parent)
@@ -208,15 +231,12 @@ fn discover_save_sources_in(
                 continue;
             }
             let folder_name = entry.file_name().to_string_lossy().into_owned();
-            let candidate = p.join(format!("data/{title_id}/saves"));
-            if candidate.is_dir() {
-                push_candidate(
-                    candidate,
-                    format!("Sibling install ({folder_name})"),
-                    &mut seen,
-                    &mut out,
-                );
-            }
+            collect_runner_saves(
+                &p,
+                format!("Sibling install ({folder_name})"),
+                &mut seen,
+                &mut out,
+            );
         }
     }
 
@@ -227,16 +247,15 @@ fn discover_save_sources_in(
             "larp-more-better",
             "LarpMoreBetter",
             "larp-epoch3-frontier",
+            "larp-vodka",
+            "Dilih",
         ] {
-            let candidate = local.join(sub).join(format!("data/{title_id}/saves"));
-            if candidate.is_dir() {
-                push_candidate(
-                    candidate,
-                    format!("AppData ({sub})"),
-                    &mut seen,
-                    &mut out,
-                );
-            }
+            collect_runner_saves(
+                &local.join(sub),
+                format!("AppData ({sub})"),
+                &mut seen,
+                &mut out,
+            );
         }
     }
 
@@ -256,7 +275,11 @@ fn discover_save_sources_in(
         push_candidate(extra.clone(), label, &mut seen, &mut out);
     }
 
-    out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.path.cmp(&b.path)));
+    out.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     Ok(out)
 }
 
@@ -300,6 +323,15 @@ fn copy_tree_no_links(
 /// Create an automatic timestamped backup under `data/<title_id>/save-backups/<YYYYMMDD-HHMMSS>/`
 /// before any save import or merge.
 pub fn backup_saves(root: &Path, title_id: &str) -> Result<Option<PathBuf>> {
+    backup_saves_with_prefix(root, title_id, "")
+}
+
+/// Create a timestamped backup under `data/<title_id>/save-backups/<prefix><YYYYMMDD-HHMMSS>/`.
+pub fn backup_saves_with_prefix(
+    root: &Path,
+    title_id: &str,
+    prefix: &str,
+) -> Result<Option<PathBuf>> {
     ensure!(discover::valid_title_id(title_id), "Invalid title ID");
     let saves_dir = inside(root, Path::new(&format!("data/{title_id}/saves")))?;
     if !saves_dir.try_exists()? || !saves_dir.is_dir() {
@@ -311,7 +343,7 @@ pub fn backup_saves(root: &Path, title_id: &str) -> Result<Option<PathBuf>> {
     }
     let backups_root = inside(root, Path::new(&format!("data/{title_id}/save-backups")))?;
     fs::create_dir_all(&backups_root)?;
-    let slug = timestamp_slug();
+    let slug = format!("{prefix}{}", timestamp_slug());
     let mut dst = backups_root.join(&slug);
     let mut n = 1u32;
     while dst.exists() {
@@ -319,8 +351,26 @@ pub fn backup_saves(root: &Path, title_id: &str) -> Result<Option<PathBuf>> {
         n += 1;
     }
     let (mut copied, mut skipped, mut bytes) = (0, 0, 0);
-    copy_tree_no_links(&saves_dir, &dst, false, &mut copied, &mut skipped, &mut bytes)?;
+    copy_tree_no_links(
+        &saves_dir,
+        &dst,
+        false,
+        &mut copied,
+        &mut skipped,
+        &mut bytes,
+    )?;
     Ok(Some(dst))
+}
+
+/// Returns `true` if a backup directory starting with `prefix` already exists for `title_id`.
+pub fn has_backup_with_prefix(root: &Path, title_id: &str, prefix: &str) -> bool {
+    list_backups(root, title_id).is_ok_and(|dirs| {
+        dirs.iter().any(|d| {
+            d.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+    })
 }
 
 /// Safely import saves from either a directory or a `.zip` archive into `data/<title_id>/saves/`.
@@ -534,8 +584,26 @@ fn dir_layout(picked: &Path, wanted: &str) -> Result<DirLayout> {
         return Ok(DirLayout {
             from,
             keep: None,
-            title: hex_name(picked, 8),
+            title: hex_name(picked, 8).filter(|id| id != discover::UNSET_TITLE_ID),
         });
+    }
+    // Unwrap a single outer archive/backup wrapper folder (e.g., `backup/LMB-v0.6.3/data/<ID>/saves/...`)
+    // so picking an extracted archive root never double-nests `data/<ID>/saves/...`.
+    let dirs = child_dirs(picked);
+    if dirs.len() == 1
+        && fs::read_dir(picked)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .all(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+    {
+        let only = &dirs[0];
+        if child_dir(only, "data").is_some()
+            || child_dir(only, "saves").is_some()
+            || !titled_saves(only).is_empty()
+        {
+            return dir_layout(only, wanted);
+        }
     }
     let saves_above = picked.parent().filter(|parent| named(parent, "saves"));
     let holds_slots = child_dirs(picked)
@@ -568,12 +636,22 @@ fn zip_title_ids(path: &Path) -> Option<BTreeSet<String>> {
             continue;
         };
         let parts = normal_parts(&rel);
-        if parts.len() >= 4
-            && parts[0].eq_ignore_ascii_case("data")
-            && parts[2].eq_ignore_ascii_case("saves")
-            && let Some(id) = hex_name(Path::new(parts[1]), 8)
-        {
-            ids.insert(id);
+        for idx in 0..parts.len() {
+            if idx + 3 < parts.len()
+                && parts[idx].eq_ignore_ascii_case("data")
+                && parts[idx + 2].eq_ignore_ascii_case("saves")
+                && let Some(id) = hex_name(Path::new(parts[idx + 1]), 8)
+            {
+                ids.insert(id);
+                break;
+            }
+            if idx + 2 < parts.len()
+                && parts[idx + 1].eq_ignore_ascii_case("saves")
+                && let Some(id) = hex_name(Path::new(parts[idx]), 8)
+            {
+                ids.insert(id);
+                break;
+            }
         }
     }
     Some(ids)
@@ -606,17 +684,14 @@ fn normal_parts(rel: &Path) -> Vec<&OsStr> {
         .collect()
 }
 
-fn strip_save_prefix(rel: &Path, title_id: &str) -> PathBuf {
+fn strip_save_prefix(rel: &Path, _title_id: &str) -> PathBuf {
     let parts = normal_parts(rel);
-    if parts.len() >= 4
-        && parts[0].eq_ignore_ascii_case("data")
-        && parts[1].eq_ignore_ascii_case(title_id)
-        && parts[2].eq_ignore_ascii_case("saves")
-    {
-        return parts[3..].iter().collect();
-    }
-    if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("saves") {
-        return parts[1..].iter().collect();
+    // Unwrap `<optional-wrapper>/data/<8-hex>/saves/...`, `<optional-wrapper>/<8-hex>/saves/...`,
+    // or `<optional-wrapper>/saves/...` so zip imports never double-nest `data/<ID>/saves/...`.
+    for idx in (0..parts.len()).rev() {
+        if parts[idx].eq_ignore_ascii_case("saves") && idx + 1 < parts.len() {
+            return parts[idx + 1..].iter().collect();
+        }
     }
     parts.iter().collect()
 }
@@ -641,8 +716,8 @@ pub fn list_backups(root: &Path, title_id: &str) -> Result<Vec<PathBuf>> {
 
 pub fn restore_backup(root: &Path, title_id: &str, backup_dir: &Path) -> Result<ImportResult> {
     ensure!(discover::valid_title_id(title_id), "Invalid title ID");
-    let backups_root = inside(root, Path::new(&format!("data/{title_id}/save-backups")))?
-        .canonicalize()?;
+    let backups_root =
+        inside(root, Path::new(&format!("data/{title_id}/save-backups")))?.canonicalize()?;
     let canon_b = backup_dir.canonicalize()?;
     ensure!(
         canon_b.parent() == Some(backups_root.as_path()),
@@ -1105,6 +1180,52 @@ mod tests {
             fs::read_to_string(root.join("lmb.toml"))?,
             "[meta]\nprofile = \"custom\"\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_wrapper_folder_and_zip_never_double_nest_or_pick_zero_title_id() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("install");
+        // Stale bogus data/00000000 must never poison title_id or save import
+        fs::create_dir_all(root.join("data/00000000/saves"))?;
+        fs::create_dir_all(root.join("data/1234ABCD"))?;
+        assert_eq!(discover::title_id(&root, None), "1234ABCD");
+
+        // Extracted backup folder with an extra outer wrapper: wrapper/LMB-0.6.3/data/1234ABCD/saves/...
+        let wrapper = d.path().join("backup-wrapper");
+        seed(&wrapper.join("LMB-0.6.3/data/1234ABCD/saves"))?;
+        assert_eq!(infer_title_id(&wrapper).as_deref(), Some("1234ABCD"));
+        let res = import_saves(&root, "1234ABCD", &wrapper, false)?;
+        assert_eq!(res.copied_files, 2);
+        assert!(
+            root.join("data/1234ABCD/saves/0009000000000001/slot1.sav")
+                .is_file()
+        );
+        assert!(!root.join("data/1234ABCD/saves/LMB-0.6.3").exists());
+        assert!(!root.join("data/1234ABCD/saves/data").exists());
+
+        // Zip with outer wrapper prefix: my-backup/data/1234ABCD/saves/0009000000000001/slot2.sav
+        let zip_path = d.path().join("wrapped-saves.zip");
+        {
+            let f = fs::File::create(&zip_path)?;
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(
+                "my-backup/data/1234ABCD/saves/0009000000000001/slot2.sav",
+                opts,
+            )?;
+            zw.write_all(b"wrapped-zip-save")?;
+            zw.finish()?;
+        }
+        assert_eq!(infer_title_id(&zip_path).as_deref(), Some("1234ABCD"));
+        let zres = import_saves(&root, "1234ABCD", &zip_path, false)?;
+        assert_eq!(zres.copied_files, 1);
+        assert_eq!(
+            fs::read(root.join("data/1234ABCD/saves/0009000000000001/slot2.sav"))?,
+            b"wrapped-zip-save"
+        );
+        assert!(!root.join("data/1234ABCD/saves/my-backup").exists());
         Ok(())
     }
 }

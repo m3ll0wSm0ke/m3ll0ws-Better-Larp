@@ -19,6 +19,39 @@ pub enum FgHealth {
     Fallback,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HudCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    TopCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+impl HudCorner {
+    pub fn from_sides(right: bool, bottom: bool) -> Self {
+        match (right, bottom) {
+            (false, false) => Self::TopLeft,
+            (true, false) => Self::TopRight,
+            (false, true) => Self::BottomLeft,
+            (true, true) => Self::BottomRight,
+        }
+    }
+
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    pub fn is_center(self) -> bool {
+        matches!(self, Self::TopCenter)
+    }
+
+    pub fn is_bottom(self) -> bool {
+        matches!(self, Self::BottomLeft | Self::BottomRight)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PerfStatus {
     pub fg: FgHealth,
@@ -32,6 +65,7 @@ pub struct PerfStatus {
     pub vram_total_gb: f32,
     pub ram_used_gb: f32,
     pub specs: Line<128>,
+    pub hud_corner: HudCorner,
 }
 
 impl Default for PerfStatus {
@@ -48,6 +82,7 @@ impl Default for PerfStatus {
             vram_total_gb: 0.0,
             ram_used_gb: 0.0,
             specs: Line::new(),
+            hud_corner: HudCorner::TopRight,
         }
     }
 }
@@ -56,6 +91,21 @@ impl Default for PerfStatus {
 pub fn base_and_output_fps(stats: &PerfStats, status: &PerfStatus) -> Option<(f32, f32)> {
     if stats.samples > 0 && status.fg == FgHealth::Active && status.fg_factor > 1 && stats.fps.is_finite() && stats.fps > 0.0 {
         let out = stats.fps;
+        let base = out / f32::from(status.fg_factor);
+        Some((base, out))
+    } else {
+        None
+    }
+}
+
+/// Returns `Some((base_low1_fps, output_low1_fps))` when frame generation is actively multiplying frames.
+pub fn base_and_output_low1_fps(stats: &PerfStats, status: &PerfStatus) -> Option<(f32, f32)> {
+    if status.fg == FgHealth::Active
+        && status.fg_factor > 1
+        && stats.low1_fps.is_finite()
+        && stats.low1_fps > 0.0
+    {
+        let out = stats.low1_fps;
         let base = out / f32::from(status.fg_factor);
         Some((base, out))
     } else {

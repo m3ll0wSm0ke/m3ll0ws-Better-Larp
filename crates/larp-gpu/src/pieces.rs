@@ -413,6 +413,42 @@ impl Drop for RawPin {
 #[repr(align(64))]
 struct Aligned<T>(T);
 
+#[cfg(any(not(feature = "diagnostics"), test))]
+const SHADOW_CACHE_SLOTS: usize = 64;
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+enum CachedShadow<T> {
+    Permanent(std::rc::Rc<Arc<T>>),
+    Transient(std::sync::Weak<T>),
+    Empty,
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+struct CachedShadowSlot<T> {
+    slot: u32,
+    shadow: CachedShadow<T>,
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+struct PieceShadowCache<T> {
+    epoch: u64,
+    slots: [Option<CachedShadowSlot<T>>; SHADOW_CACHE_SLOTS],
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+impl<T> PieceShadowCache<T> {
+    const fn new(epoch: u64) -> Self {
+        Self { epoch, slots: [const { None }; SHADOW_CACHE_SLOTS] }
+    }
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[derive(Debug)]
+enum ShadowHit<T> {
+    Kept(std::rc::Rc<Arc<T>>),
+    Shared(Arc<T>),
+}
+
 /// Epoch-validated slot table for piece buffer host copies.
 ///
 /// Permanent sparse large arenas (`cacheable == true`) are cached per-thread
@@ -458,7 +494,7 @@ impl<T> PieceShadowTable<T> {
     fn reset(&self, count: usize) -> Vec<Option<ShadowSlot<T>>> {
         let mut slots = self.write();
         let old = std::mem::replace(&mut *slots, (0..count).map(|_| None).collect());
-        self.epoch.0.fetch_add(1, Ordering::Release);
+        invalidate_shadow_cache(&self.epoch.0);
         old
     }
 
@@ -483,7 +519,7 @@ impl<T> PieceShadowTable<T> {
                 displaced.push(old);
             }
         }
-        self.epoch.0.fetch_add(1, Ordering::Release);
+        invalidate_shadow_cache(&self.epoch.0);
         after_write();
         displaced
     }
@@ -505,22 +541,43 @@ impl<T> PieceShadowTable<T> {
     }
 
     #[cfg(any(not(feature = "diagnostics"), test))]
-    fn lookup<R>(
-        &self,
-        slot: u32,
-        tls: &std::cell::RefCell<(u64, Vec<(u32, std::rc::Rc<Arc<T>>)>)>,
-        on_kept: impl FnOnce(std::rc::Rc<Arc<T>>) -> R,
-        on_shared: impl FnOnce(Arc<T>) -> R,
-    ) -> Option<R> {
+    #[inline]
+    fn lookup(&self, slot: u32, tls: &std::cell::RefCell<PieceShadowCache<T>>) -> Option<ShadowHit<T>> {
         let epoch = self.epoch.0.load(Ordering::Acquire);
+        let index = slot as usize & (SHADOW_CACHE_SLOTS - 1);
         {
             let cache = tls.borrow();
-            if cache.0 == epoch
-                && let Some((_, rc)) = cache.1.iter().find(|(s, _)| *s == slot)
+            if epoch != u64::MAX && cache.epoch == epoch
+                && let Some(entry) = &cache.slots[index]
+                && entry.slot == slot
             {
-                return Some(on_kept(std::rc::Rc::clone(rc)));
+                match &entry.shadow {
+                    CachedShadow::Permanent(rc) => return Some(ShadowHit::Kept(std::rc::Rc::clone(rc))),
+                    CachedShadow::Transient(weak) => {
+                        let shadow = weak.upgrade();
+                        drop(cache);
+                        if let Some(shadow) = shadow
+                            && self.epoch.0.load(Ordering::Acquire) == epoch
+                        {
+                            return Some(ShadowHit::Shared(shadow));
+                        }
+                    }
+                    CachedShadow::Empty => return None,
+                }
             }
         }
+        self.lookup_miss(slot, index, tls)
+    }
+
+    #[cfg(any(not(feature = "diagnostics"), test))]
+    #[cold]
+    #[inline(never)]
+    fn lookup_miss(
+        &self,
+        slot: u32,
+        index: usize,
+        tls: &std::cell::RefCell<PieceShadowCache<T>>,
+    ) -> Option<ShadowHit<T>> {
         let (entry, read_epoch) = {
             let slots = self.read();
             let read_epoch = self.epoch.0.load(Ordering::Acquire);
@@ -530,35 +587,25 @@ impl<T> PieceShadowTable<T> {
                 .map(|entry| (Arc::clone(&entry.shadow), entry.cacheable));
             (entry, read_epoch)
         };
-        let Some((shadow, cacheable)) = entry else {
-            let mut cache = tls.borrow_mut();
-            if cache.0 != read_epoch {
-                cache.1.clear();
-                cache.0 = read_epoch;
+        let (shadow, hit) = match entry {
+            Some((shadow, true)) => {
+                let rc = std::rc::Rc::new(shadow);
+                (CachedShadow::Permanent(std::rc::Rc::clone(&rc)), Some(ShadowHit::Kept(rc)))
             }
-            return None;
+            Some((shadow, false)) => (CachedShadow::Transient(Arc::downgrade(&shadow)), Some(ShadowHit::Shared(shadow))),
+            None => (CachedShadow::Empty, None),
         };
-        if cacheable {
-            let rc = std::rc::Rc::new(shadow);
+        let (stale, displaced) = {
             let mut cache = tls.borrow_mut();
-            if cache.0 != read_epoch {
-                cache.1.clear();
-                cache.0 = read_epoch;
-            }
-            if let Some((_, existing)) = cache.1.iter_mut().find(|(s, _)| *s == slot) {
-                *existing = std::rc::Rc::clone(&rc);
-            } else {
-                cache.1.push((slot, std::rc::Rc::clone(&rc)));
-            }
-            Some(on_kept(rc))
-        } else {
-            let mut cache = tls.borrow_mut();
-            if cache.0 != read_epoch {
-                cache.1.clear();
-                cache.0 = read_epoch;
-            }
-            Some(on_shared(shadow))
-        }
+            // Release the previous generation's permanent owners on the first
+            // miss after a mutation, even if their slots are never looked up again.
+            let stale = (cache.epoch != read_epoch)
+                .then(|| std::mem::replace(&mut *cache, PieceShadowCache::new(read_epoch)));
+            let displaced = cache.slots[index].replace(CachedShadowSlot { slot, shadow });
+            (stale, displaced)
+        };
+        drop((stale, displaced));
+        hit
     }
 }
 
@@ -568,8 +615,8 @@ static SHADOWS: ShadowSlots = PieceShadowTable::new();
 
 #[cfg(not(feature = "diagnostics"))]
 thread_local! {
-    static PIECE_KEPT: std::cell::RefCell<(u64, Vec<(u32, std::rc::Rc<Arc<Shadow>>)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static PIECE_CACHE: std::cell::RefCell<PieceShadowCache<Shadow>> =
+        const { std::cell::RefCell::new(PieceShadowCache::new(0)) };
 }
 
 pub(crate) fn pin_raw(address: u64, shadow: &Arc<Shadow>) -> Option<RawPin> {
@@ -617,6 +664,12 @@ fn raw_mapped(shadows: &[Option<ShadowSlot>], slot: u32, slots: u32) -> bool {
     })
 }
 
+// Writers hold the slots write lock. At saturation, permanently bypass TLS
+// hits so that even a dormant reader can never match a recycled generation.
+fn invalidate_shadow_cache(epoch: &AtomicU64) {
+    epoch.store(epoch.load(Ordering::Relaxed).saturating_add(1), Ordering::Release);
+}
+
 fn detach_shadows<T>(
     shadows: &mut [Option<ShadowSlot<T>>],
     epoch: &AtomicU64,
@@ -624,7 +677,7 @@ fn detach_shadows<T>(
     slots: u32,
 ) -> Vec<ShadowSlot<T>> {
     let detached = (slot..slot + slots).filter_map(|s| shadows.get_mut(s as usize)?.take()).collect();
-    epoch.fetch_add(1, Ordering::Release);
+    invalidate_shadow_cache(epoch);
     let start = slot_address(slot);
     crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
     detached
@@ -651,6 +704,21 @@ impl State {
         for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
             found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) || b <= a {
+            return self.meeting(a, b);
+        }
+        let mut found = Vec::new();
+        for part in a / REACH..b / REACH {
+            if let Some(page) = self.by_system.remove(&part) {
+                found.extend(page);
+            }
         }
         found.sort_unstable();
         found.dedup();
@@ -1911,9 +1979,76 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod release_pages_tests {
+    use super::*;
+
+    fn index(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(address, Piece {
+            id: address,
+            slot: 0,
+            offset: address,
+            len: (used as u64).max(1).next_multiple_of(UNIT),
+            system,
+            used,
+            object: address as usize,
+            bind: 0,
+            kind: Kind::Placed,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        });
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order_and_leave_their_neighbours() {
+        let mut s = State::default();
+        index(&mut s, 3 * UNIT, REACH - 1, 2);
+        index(&mut s, UNIT, 2 * REACH - 1, 2);
+        index(&mut s, 2 * UNIT, 2 * REACH, 0);
+        index(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        assert_eq!(s.take_for_release(REACH, 3 * REACH), expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+    }
+
+    #[test]
+    fn a_partial_page_release_filters_like_meeting_and_keeps_the_page() {
+        let mut s = State::default();
+        index(&mut s, UNIT, 0, 4096);
+        index(&mut s, 32 * UNIT, 4096, 4096);
+        index(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        for i in (0..2048).rev() {
+            index(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert!(s.by_system.is_empty());
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 
@@ -1924,7 +2059,7 @@ pub(crate) fn released(system: usize, len: usize) {
 /// Permanent sparse large arenas return `Found::Kept(Rc<Arc<Shadow>>)` from
 /// TLS without taking `SHADOWS.read()` or bouncing the `Arc` refcount cache
 /// line. Reclaimable whole buffers and transient `Own` buffers return
-/// `Found::Shared` so VRAM reclaim is never blocked by idle thread caches.
+/// `Found::Shared` through a cached weak reference, allowing idle-thread reclaim.
 #[track_caller]
 pub(crate) fn answer_found(address: u64) -> Option<crate::shadow::Found> {
     if !holds(address, 1) {
@@ -1945,9 +2080,10 @@ pub(crate) fn answer_found(address: u64) -> Option<crate::shadow::Found> {
     #[cfg(not(feature = "diagnostics"))]
     {
         let slot = slot_of(address);
-        PIECE_KEPT
-            .try_with(|tls| {
-                SHADOWS.lookup(slot, tls, crate::shadow::Found::Kept, crate::shadow::Found::Shared)
+        PIECE_CACHE
+            .try_with(|tls| match SHADOWS.lookup(slot, tls)? {
+                ShadowHit::Kept(shadow) => Some(crate::shadow::Found::Kept(shadow)),
+                ShadowHit::Shared(shadow) => Some(crate::shadow::Found::Shared(shadow)),
             })
             .unwrap_or_else(|_| SHADOWS.get_shared(slot).map(crate::shadow::Found::Shared))
     }
@@ -2559,17 +2695,11 @@ mod shadow_table_tests {
     use super::*;
     use std::cell::RefCell;
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum Kind<T> {
-        Kept(std::rc::Rc<Arc<T>>),
-        Shared(Arc<T>),
-    }
-
     #[test]
     fn sparse_large_slots_hit_tls_while_reclaimable_and_own_slots_never_pin() {
         let table: PieceShadowTable<u64> = PieceShadowTable::new();
         let _ = table.reset(4);
-        let tls: RefCell<(u64, Vec<(u32, std::rc::Rc<Arc<u64>>)>)> = RefCell::new((0, Vec::new()));
+        let tls = RefCell::new(PieceShadowCache::new(0));
 
         let sparse_large = Arc::new(111u64);
         let reclaimable_or_own = Arc::new(222u64);
@@ -2579,23 +2709,28 @@ mod shadow_table_tests {
         assert!(displaced.is_empty());
 
         // First lookup of sparse large slot populates TLS (table + local + TLS = 3 refs).
-        let first = table.lookup(0, &tls, Kind::Kept, Kind::Shared).unwrap();
-        assert!(matches!(first, Kind::Kept(_)));
+        let first = table.lookup(0, &tls).unwrap();
+        assert!(matches!(first, ShadowHit::Kept(_)));
         assert_eq!(Arc::strong_count(&sparse_large), 3);
 
         // Subsequent lookups hit TLS without touching RwLock or bumping Arc strong count.
         {
             let _hold_write = table.write();
-            let second = table.lookup(0, &tls, Kind::Kept, Kind::Shared).unwrap();
-            assert!(matches!(second, Kind::Kept(_)));
+            let second = table.lookup(0, &tls).unwrap();
+            assert!(matches!(second, ShadowHit::Kept(_)));
             assert_eq!(Arc::strong_count(&sparse_large), 3);
         }
 
-        // Reclaimable whole / Own slot returns Shared and NEVER pins in TLS.
-        {
-            let got = table.lookup(2, &tls, Kind::Kept, Kind::Shared).unwrap();
-            assert!(matches!(got, Kind::Shared(_)));
+        // Transient slots hit without the read lock and hold only a weak reference in TLS.
+        for _ in 0..2 {
+            let got = table.lookup(2, &tls).unwrap();
+            assert!(matches!(got, ShadowHit::Shared(ref shadow) if Arc::ptr_eq(shadow, &reclaimable_or_own)));
             assert_eq!(Arc::strong_count(&reclaimable_or_own), 4);
+        }
+        {
+            let _hold_write = table.write();
+            assert!(matches!(table.lookup(2, &tls), Some(ShadowHit::Shared(shadow))
+                if Arc::ptr_eq(&shadow, &reclaimable_or_own)));
         }
         assert_eq!(Arc::strong_count(&reclaimable_or_own), 3);
 
@@ -2608,19 +2743,109 @@ mod shadow_table_tests {
         assert_eq!(detached.len(), 2);
         drop(detached);
         assert_eq!(Arc::strong_count(&reclaimable_or_own), 1);
+        let reclaimed = Arc::downgrade(&reclaimable_or_own);
+        drop(reclaimable_or_own);
+        assert!(reclaimed.upgrade().is_none());
 
         // Epoch bump from detach_locked invalidated TLS; next lookup reloads sparse large slot cleanly.
         drop(first);
-        let reloaded = table.lookup(0, &tls, Kind::Kept, Kind::Shared).unwrap();
-        assert!(matches!(reloaded, Kind::Kept(_)));
+        let reloaded = table.lookup(0, &tls).unwrap();
+        assert!(matches!(reloaded, ShadowHit::Kept(_)));
         assert_eq!(Arc::strong_count(&sparse_large), 3);
 
         // Reset invalidates TLS and releases the cached Arc on next lookup.
         let old = table.reset(4);
         drop(old);
         drop(reloaded);
-        assert!(table.lookup(0, &tls, Kind::Kept, Kind::Shared).is_none());
+        assert!(table.lookup(0, &tls).is_none());
         assert_eq!(Arc::strong_count(&sparse_large), 1);
+    }
+
+    #[test]
+    fn direct_mapped_collisions_check_the_full_slot_tag() {
+        let table = PieceShadowTable::new();
+        let alias = SHADOW_CACHE_SLOTS as u32;
+        let _ = table.reset(alias as usize + 1);
+        let _ = table.set_range_with(0, 1, Arc::new(10), true, || {});
+        let _ = table.set_range_with(alias, 1, Arc::new(20), false, || {});
+        let tls = RefCell::new(PieceShadowCache::new(0));
+
+        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Kept(shadow)) if **shadow == 10));
+        assert!(matches!(table.lookup(alias, &tls), Some(ShadowHit::Shared(shadow)) if *shadow == 20));
+        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Kept(shadow)) if **shadow == 10));
+
+        let empty_alias = 2 * alias;
+        assert!(table.lookup(empty_alias, &tls).is_none());
+        {
+            let _hold_write = table.write();
+            assert!(table.lookup(empty_alias, &tls).is_none());
+        }
+        assert!(matches!(table.lookup(alias, &tls), Some(ShadowHit::Shared(shadow)) if *shadow == 20));
+    }
+
+    #[test]
+    fn detached_transient_is_never_used_for_a_recycled_slot() {
+        let table = PieceShadowTable::new();
+        let _ = table.reset(1);
+        let old = Arc::new(10);
+        let _ = table.set_range_with(0, 1, Arc::clone(&old), false, || {});
+        let tls = RefCell::new(PieceShadowCache::new(0));
+        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Shared(shadow)) if Arc::ptr_eq(&shadow, &old)));
+
+        let detached = {
+            let mut guard = table.write();
+            table.detach_locked(&mut guard, 0, 1)
+        };
+        drop(detached);
+        assert!(table.lookup(0, &tls).is_none());
+
+        let new = Arc::new(20);
+        let _ = table.set_range_with(0, 1, Arc::clone(&new), false, || {});
+        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Shared(shadow)) if Arc::ptr_eq(&shadow, &new)));
+    }
+
+    #[test]
+    fn replacement_invalidates_another_threads_live_weak_and_empty_hits() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(2));
+        let tls = RefCell::new(PieceShadowCache::new(0));
+        let old = Arc::new(11);
+        drop(table.set_range_with(0, 1, old.clone(), false, || {}));
+        drop(table.lookup(0, &tls).unwrap());
+        assert!(table.lookup(1, &tls).is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(table.set_range_with(0, 2, Arc::new(22), false, || {})));
+        });
+        for slot in 0..2 {
+            assert!(matches!(table.lookup(slot, &tls), Some(ShadowHit::Shared(s)) if *s == 22));
+        }
+        assert_eq!(Arc::strong_count(&old), 1);
+    }
+
+    #[test]
+    fn exhausted_generation_cannot_reuse_a_cached_answer() {
+        let table = PieceShadowTable::new();
+        drop(table.reset(1));
+        let tls = RefCell::new(PieceShadowCache::new(0));
+        table.epoch.0.store(u64::MAX - 1, Ordering::Relaxed);
+        drop(table.set_range_with(0, 1, Arc::new(11), true, || {}));
+        drop(table.lookup(0, &tls).unwrap());
+        drop(table.reset(1));
+        assert_eq!(table.epoch.0.load(Ordering::Acquire), u64::MAX);
+        assert!(table.lookup(0, &tls).is_none());
+    }
+
+    #[test]
+    fn expired_weak_cache_hit_falls_back_to_the_table() {
+        let table = PieceShadowTable::new();
+        let _ = table.reset(1);
+        let _ = table.set_range_with(0, 1, Arc::new(20), false, || {});
+        let mut cache = PieceShadowCache::new(table.epoch.0.load(Ordering::Acquire));
+        let expired = Arc::downgrade(&Arc::new(10));
+        cache.slots[0] = Some(CachedShadowSlot { slot: 0, shadow: CachedShadow::Transient(expired) });
+        let tls = RefCell::new(cache);
+
+        assert!(matches!(table.lookup(0, &tls), Some(ShadowHit::Shared(shadow)) if *shadow == 20));
     }
 
     #[test]

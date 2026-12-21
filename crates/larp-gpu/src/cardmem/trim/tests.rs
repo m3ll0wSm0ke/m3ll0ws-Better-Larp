@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::rules::{
-    self, Candidate, EASE_S, GAP, KEPT_FLOOR_MS, Kind, Load, PROTECT_FRAMES, PROTECT_MS,
-    STRETCH_MOST, TICK_MS, Tier, WINDOW_S,
+    self, Candidate, EASE_S, GAP, KEPT_FLOOR_MS, Kind, Load, OVER_KEPT_FLOOR_MS,
+    OVER_PROTECT_FRAMES, OVER_PROTECT_MS, PROTECT_FRAMES, PROTECT_MS, STRETCH_MOST, TICK_MS, Tier,
+    WINDOW_S,
 };
 use super::{Gone, Sources, State, made_again_at, parse_trim_enabled, step};
 use crate::cardmem::commit::{self, is_oom_hresult, parse_give_back_enabled, retry_once_with};
@@ -83,9 +84,10 @@ impl Sources for FakeSources {
         gone
     }
 
-    fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) {
+    fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) -> u64 {
         self.release_heap_calls += 1;
         self.last_release_tier = Some(tier);
+        0
     }
 }
 
@@ -128,38 +130,6 @@ fn calm_below_target_has_zero_goal_and_zero_eviction_work() {
         assert_eq!(sources.offer_calls, 0, "Calm below target must incur zero candidate scans");
         assert_eq!(sources.release_heap_calls, 0);
     }
-}
-
-#[test]
-fn critical_passes_that_free_nothing_release_empty_heaps_once_in_five_seconds() {
-    let budget = 8 * GIB;
-    let critical = Load { used: 90 * budget / 100, kept: 0, budget };
-    let over = Load { used: 110 * budget / 100, kept: 0, budget };
-    let now = moment(50_000, 100_000);
-    let mut sources = FakeSources::with_candidates(now, vec![]);
-    let mut state = State::new();
-    let wait = 5_000 / TICK_MS;
-    for _ in 0..wait {
-        step(&mut state, Some(critical), &mut sources, true, 0);
-    }
-    assert_eq!(sources.release_heap_calls, 1, "nothing was freed: one release is enough");
-    step(&mut state, Some(critical), &mut sources, true, 0);
-    assert_eq!(sources.release_heap_calls, 2, "the cooldown ends");
-    step(&mut state, Some(over), &mut sources, true, 0);
-    assert_eq!(sources.release_heap_calls, 3, "a higher tier does not wait");
-
-    let cold = Candidate {
-        kind: Kind::Texture,
-        key: [7, 0],
-        used: moment(1, 1),
-        bytes: 32 * MIB,
-        held: false,
-        back: false,
-    };
-    let mut sources = FakeSources::with_candidates(now, vec![cold]);
-    let tick = step(&mut state, Some(over), &mut sources, true, 0);
-    assert_eq!(tick.total_objects(), 1);
-    assert_eq!(sources.release_heap_calls, 1, "freed memory is given back at once");
 }
 
 #[test]
@@ -354,9 +324,93 @@ fn tier_over_bypasses_stretch_and_back_protection() {
     assert!(PROTECT_MS == 60_000 && PROTECT_FRAMES == 1_800 && KEPT_FLOOR_MS == 10_000);
     assert!(rules::choose(&[back_30s], now, Tier::Critical, 1, 128 * MIB).is_empty());
 
-    // At Tier::Over (2s / 60f): stretch is forced to 1x, back & KEPT_FLOOR bypassed -> both evicted!
-    let over_chosen = rules::choose(&[recent_back_tex, recent_mip], now, Tier::Over, STRETCH_MOST, 128 * MIB);
-    assert_eq!(over_chosen.len(), 2, "Tier::Over must bypass stretch and protection to relieve WDDM spill");
+    // At Tier::Over: recently thrashing (`back = true`, 3 s) and fresh kept mip (3 s) stay protected
+    // (15 s / 450 f and 5 s floors) and respect stretch backoff, preventing 2 s grainy-road thrash loops.
+    assert!(
+        rules::choose(&[recent_back_tex, recent_mip], now, Tier::Over, STRETCH_MOST, 128 * MIB).is_empty(),
+        "Tier::Over must not re-evict freshly thrashed textures or <5 s kept mips every 2 s"
+    );
+    assert!(
+        rules::choose(&[recent_back_tex, recent_mip], now, Tier::Over, 1, 128 * MIB).is_empty(),
+        "Tier::Over must still honor OVER_PROTECT_MS and OVER_KEPT_FLOOR_MS floors"
+    );
+
+    // Genuinely idle objects ARE still reclaimed at Tier::Over:
+    // - non-thrashing 3 s texture at stretch=1
+    // - kept mip past OVER_KEPT_FLOOR_MS (6 s) at stretch=1
+    // - previously-evicted texture past OVER_PROTECT_MS / OVER_PROTECT_FRAMES (20 s / 600 f) at stretch=1
+    let idle_tex_3s = Candidate { back: false, ..recent_back_tex };
+    let stale_mip_6s = Candidate {
+        used: moment(5_000 - 180, 5_000 - 60),
+        ..recent_mip
+    };
+    let stale_back_20s = Candidate {
+        used: moment(5_000 - 600, 5_000 - 200),
+        ..recent_back_tex
+    };
+    assert_eq!(OVER_PROTECT_MS, 15_000);
+    assert_eq!(OVER_PROTECT_FRAMES, 450);
+    assert_eq!(OVER_KEPT_FLOOR_MS, 5_000);
+    let over_chosen = rules::choose(
+        &[idle_tex_3s, stale_mip_6s, stale_back_20s],
+        now,
+        Tier::Over,
+        1,
+        128 * MIB,
+    );
+    assert_eq!(over_chosen.len(), 3, "Tier::Over must still reclaim genuinely idle over-budget memory");
+    // Under max thrash backoff (stretch=4x -> 8 s / 240 f), 3 s / 6 s items wait while 20 s item still yields.
+    let backed_off = rules::choose(
+        &[idle_tex_3s, stale_mip_6s, stale_back_20s],
+        now,
+        Tier::Over,
+        STRETCH_MOST,
+        128 * MIB,
+    );
+    assert_eq!(backed_off.len(), 1);
+    assert_eq!(backed_off[0].key, stale_back_20s.key);
+}
+
+#[test]
+fn noop_empty_heap_sweep_backs_off_exponentially_and_resets_on_progress() {
+    let mut state = State::new();
+    let budget = 10 * GIB;
+    let over = Load { used: budget + 64 * MIB, kept: 0, budget };
+    let now = moment(10_000, 10_000);
+    let mut sources = FakeSources::with_candidates(now, Vec::new());
+
+    // First escalation tick into Over runs release_empty_heaps once (no-op -> cooldown 8 ticks).
+    let _ = step(&mut state, Some(over), &mut sources, false, 0);
+    assert_eq!(sources.release_heap_calls, 1);
+
+    // Next 7 ticks (1.75 s) at Over with freed_bytes == 0 must NOT hammer release_empty_heaps.
+    for _ in 0..7 {
+        let _ = step(&mut state, Some(over), &mut sources, false, 0);
+    }
+    assert_eq!(sources.release_heap_calls, 1, "no-op empty-heap sweeps must back off instead of firing every 250 ms");
+
+    // Tick 9 (after 8-tick backoff) retries once -> still no-op -> backs off to 16 ticks.
+    let _ = step(&mut state, Some(over), &mut sources, false, 0);
+    assert_eq!(sources.release_heap_calls, 2);
+    for _ in 0..15 {
+        let _ = step(&mut state, Some(over), &mut sources, false, 0);
+    }
+    assert_eq!(sources.release_heap_calls, 2, "second no-op must double cooldown to 16 ticks");
+
+    // Actually evicting an object (freed_bytes > 0) resets cooldown and runs release_empty_heaps immediately.
+    let evictable = Candidate {
+        kind: Kind::Texture,
+        key: [99, 0],
+        used: moment(1_000, 1_000),
+        bytes: 32 * MIB,
+        held: false,
+        back: false,
+    };
+    sources.candidates.push(evictable);
+    sources.live_used.insert(evictable.key, evictable.used);
+    let tick = step(&mut state, Some(over), &mut sources, false, 0);
+    assert_eq!(tick.total_bytes(), 32 * MIB);
+    assert_eq!(sources.release_heap_calls, 3, "real eviction must trigger empty-heap release immediately");
 }
 
 // =========================================================================
@@ -1057,15 +1111,18 @@ mod hw_d3d12_tests {
                 }
                 gone
             }
-            fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) {
+            fn release_empty_heaps(&mut self, tier: Tier, _freed_bytes: u64) -> u64 {
+                let mut reclaimed = 0u64;
                 if tier >= Tier::Warm {
                     for s in &mut self.slabs {
                         if s.resource.is_none() && s.heap.is_some() {
                             drop(s.heap.take());
                             self.released_heaps += 1;
+                            reclaimed = reclaimed.saturating_add(s.bytes);
                         }
                     }
                 }
+                reclaimed
             }
         }
 

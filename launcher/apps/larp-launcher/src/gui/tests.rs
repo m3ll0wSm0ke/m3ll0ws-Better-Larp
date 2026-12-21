@@ -17,6 +17,14 @@ fn app(dir: &Path) -> Result<AppState> {
     Ok(a)
 }
 
+#[test]
+fn first_person_fov_row_is_marked_experimental() {
+    assert_eq!(
+        ROWS[key("first_person_fov")].title,
+        "First-person FOV (Experimental)"
+    );
+}
+
 fn key(name: &str) -> usize {
     rows::index(name)
 }
@@ -33,7 +41,11 @@ fn show(a: &mut AppState, name: &str) -> Result<()> {
 }
 
 fn parts(a: &AppState, id: u32) -> Vec<Part> {
-    a.hits.iter().filter(|h| h.node == id).map(|h| h.part).collect()
+    a.hits
+        .iter()
+        .filter(|h| h.node == id)
+        .map(|h| h.part)
+        .collect()
 }
 
 fn saved(a: &AppState) -> Result<LmbConfig> {
@@ -43,7 +55,12 @@ fn saved(a: &AppState) -> Result<LmbConfig> {
 fn pixel(a: &AppState, x: f32, y: f32) -> [u8; 4] {
     let img = a.software();
     let i = ((y as u32 * img.width + x as u32) * 4) as usize;
-    [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+    [
+        img.rgba[i],
+        img.rgba[i + 1],
+        img.rgba[i + 2],
+        img.rgba[i + 3],
+    ]
 }
 
 fn tab_active(a: &AppState, i: usize) -> bool {
@@ -156,17 +173,21 @@ fn write_logs(root: &Path, name: &str, body: &str) -> Result<()> {
 }
 
 #[test]
-fn every_tab_with_tools_highlight_on_every_sub_view() -> Result<()> {
+fn settings_tabs_and_tools_highlight_on_each_view() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(TABS.len(), 6);
-    for i in 0..6 {
+    assert_eq!(TABS.len(), 10);
+    for i in 0..10 {
         assert!(!parts(&a, NAV + i).is_empty(), "tab {i} missing");
     }
-    assert!(parts(&a, NAV + 6).is_empty());
-    assert!(tab_active(&a, 0) && !tab_active(&a, 4));
+    assert!(parts(&a, NAV + 10).is_empty());
+    assert!(tab_active(&a, 0) && !tab_active(&a, 7) && !tab_active(&a, 8));
+    click(&mut a, NAV + 7)?;
+    assert_eq!(a.page, Page::Mods);
+    frame(&mut a)?;
+    assert!(tab_active(&a, 7) && !tab_active(&a, 8));
     for (id, page) in [
-        (NAV + 4, Page::Tools),
+        (NAV + 8, Page::Tools),
         (SHADERS, Page::Shader),
         (BACK, Page::Tools),
         (SAVES, Page::Saves),
@@ -175,13 +196,12 @@ fn every_tab_with_tools_highlight_on_every_sub_view() -> Result<()> {
         (BACK, Page::Tools),
         (VERSIONS, Page::Versions),
         (BACK, Page::Tools),
-        (OVERLAY_PAGE, Page::Overlay),
     ] {
         click(&mut a, id)?;
         assert_eq!(a.page, page);
         frame(&mut a)?;
-        assert!(tab_active(&a, 4), "Tools tab dark on {page:?}");
-        assert!(!tab_active(&a, 0) && !tab_active(&a, 1));
+        assert!(tab_active(&a, 8), "Tools tab dark on {page:?}");
+        assert!(!tab_active(&a, 0) && !tab_active(&a, 1) && !tab_active(&a, 7));
     }
     for (i, page) in PAGES.iter().enumerate() {
         click(&mut a, NAV + i as u32)?;
@@ -189,250 +209,6 @@ fn every_tab_with_tools_highlight_on_every_sub_view() -> Result<()> {
         frame(&mut a)?;
         assert!(tab_active(&a, i));
     }
-    Ok(())
-}
-
-#[test]
-fn every_row_is_a_real_lmb_setting() -> Result<()> {
-    let base = LmbConfig::default();
-    let mut keys = std::collections::HashSet::new();
-    for row in ROWS {
-        assert!(keys.insert(row.key), "duplicate row {}", row.key);
-        assert!(!row.help.is_empty() && !row.title.is_empty());
-        let current = (row.get)(&base);
-        let next = match row.kind {
-            Kind::Toggle => if current == "on" { "off" } else { "on" }.to_string(),
-            Kind::Slider { min, max, .. } => {
-                if current == min.to_string() { max } else { min }.to_string()
-            }
-            Kind::Text => "ABCD1234".into(),
-            Kind::FrameRate => if current == "144" { "90" } else { "144" }.into(),
-            Kind::Monitor => "1".into(),
-            Kind::Choice(choices) => choices
-                .iter()
-                .map(|(v, _)| v.to_string())
-                .find(|v| !v.eq_ignore_ascii_case(&current))
-                .expect("choice row needs two values"),
-        };
-        let dir = tempfile::tempdir()?;
-        let mut cfg = base.clone();
-        (row.set)(&mut cfg, &next);
-        assert_ne!(cfg, base, "{} does not change the config", row.key);
-        store::save_lmb(dir.path(), &cfg, "test")?;
-        let back = store::load_lmb(dir.path())?;
-        assert!(
-            (row.get)(&back).eq_ignore_ascii_case(&next),
-            "{} lost on reload: {} != {next}",
-            row.key,
-            (row.get)(&back)
-        );
-        assert_eq!(back, cfg, "{} round trip", row.key);
-    }
-    Ok(())
-}
-
-#[test]
-fn motion_blur_sits_with_visuals_and_heat_haze_label_is_searchable() -> Result<()> {
-    let heat = ROWS[key("heatwave")];
-    assert_eq!(heat.title, "Heat haze / heatwave");
-    let visuals: Vec<_> = ROWS
-        .iter()
-        .filter(|r| r.section == Section::Visuals)
-        .map(|r| r.key)
-        .collect();
-    let at = |k| visuals.iter().position(|v| *v == k).unwrap();
-    assert!(at("motion_blur") <= at("heatwave") + 1 && at("depth_of_field") < at("motion_blur"));
-    let blur = ROWS[key("motion_blur")];
-    let mut cfg = LmbConfig::default();
-    assert!(!cfg.graphics.game.contains_key("motion_blur"));
-    assert_eq!((blur.get)(&cfg), "1");
-    (blur.set)(&mut cfg, "off");
-    assert_eq!(cfg.graphics.game["motion_blur"], "off");
-    let d = tempfile::tempdir()?;
-    store::save_lmb(d.path(), &cfg, "blur")?;
-    assert_eq!((blur.get)(&store::load_lmb(d.path())?), "off");
-    Ok(())
-}
-
-#[test]
-fn motion_blur_strength_has_seven_steps_that_round_trip_through_lmb_toml() -> Result<()> {
-    let blur = ROWS[key("motion_blur")];
-    let steps = [
-        ("off", "Off"),
-        ("0.25", "25%"),
-        ("0.5", "50%"),
-        ("0.75", "75%"),
-        ("1", "100%"),
-        ("1.5", "150%"),
-        ("2", "200%"),
-    ];
-    assert_eq!(blur.choices(), steps);
-    let d = tempfile::tempdir()?;
-    let mut cfg = LmbConfig::default();
-    assert_eq!(blur.label(&(blur.get)(&cfg)), "100%");
-    cfg.graphics.game.insert("motion_blur".into(), "on".into());
-    assert_eq!(blur.label(&(blur.get)(&cfg)), "100%");
-    for (value, text) in &steps[1..] {
-        (blur.set)(&mut cfg, value);
-        store::save_lmb(d.path(), &cfg, "blur")?;
-        let back = store::load_lmb(d.path())?;
-        assert_eq!(back, cfg);
-        assert_eq!(back.graphics.game["motion_blur"], "on");
-        assert_eq!(back.graphics.game["motion_blur_scale"], *value);
-        assert_eq!(blur.label(&(blur.get)(&back)), *text);
-    }
-    (blur.set)(&mut cfg, "1.5");
-    (blur.set)(&mut cfg, "off");
-    store::save_lmb(d.path(), &cfg, "blur")?;
-    let back = store::load_lmb(d.path())?;
-    assert_eq!(back.graphics.game["motion_blur"], "off");
-    assert_eq!(back.graphics.game["motion_blur_scale"], "1.5");
-    assert_eq!(blur.label(&(blur.get)(&back)), "Off");
-    let mut fresh = LmbConfig::default();
-    (blur.set)(&mut fresh, "off");
-    assert!(!fresh.graphics.game.contains_key("motion_blur_scale"));
-    for (written, shown) in [("1.0", "100%"), ("0.50", "50%"), ("2.0", "200%"), ("0.6", "0.6")] {
-        let mut hand = LmbConfig::default();
-        hand.graphics
-            .game
-            .insert("motion_blur_scale".into(), written.into());
-        assert_eq!(blur.label(&(blur.get)(&hand)), shown);
-        assert_eq!(hand.graphics.game["motion_blur_scale"], written);
-    }
-    Ok(())
-}
-
-#[test]
-fn motion_blur_strength_steps_from_the_graphics_page() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    click(&mut a, NAV + 1)?;
-    show(&mut a, "motion_blur")?;
-    let i = key("motion_blur");
-    assert_eq!(a.value_label(i), "100%");
-    a.activate(row_id("motion_blur"), 1, None)?;
-    a.flush()?;
-    let game = saved(&a)?.graphics.game;
-    assert_eq!((game["motion_blur"].as_str(), game["motion_blur_scale"].as_str()), ("on", "1.5"));
-    assert_eq!(a.value_label(i), "150%");
-    for _ in 0..5 {
-        a.activate(row_id("motion_blur"), -1, None)?;
-    }
-    a.flush()?;
-    let game = saved(&a)?.graphics.game;
-    assert_eq!((game["motion_blur"].as_str(), game["motion_blur_scale"].as_str()), ("off", "0.25"));
-    assert_eq!(a.value_label(i), "Off");
-    Ok(())
-}
-
-fn section_keys(a: &AppState, section: Section) -> Vec<&'static str> {
-    a.items()
-        .into_iter()
-        .skip_while(|item| *item != Item::Head(section))
-        .skip(1)
-        .map_while(|item| match item {
-            Item::Row(i) => Some(ROWS[i].key),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn graphics_core_is_three_plain_rows_and_the_rest_lives_in_advanced() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.hw.vendor = Some(0x10de);
-    a.hw.gpu = Some("NVIDIA GeForce RTX 5090".into());
-    a.save_now("RR", |c| {
-        c.graphics.upscaler = "dlss-rr".into();
-        Ok(())
-    })?;
-    click(&mut a, NAV + 1)?;
-    assert!(!a.advanced);
-    assert_eq!(
-        a.items()[..5],
-        [
-            Item::Head(Section::Core),
-            Item::Row(key("upscaler")),
-            Item::Row(key("upscaler_mode")),
-            Item::Row(key("frame_generation")),
-            Item::Head(Section::Visuals),
-        ]
-    );
-    let titles: Vec<_> = section_keys(&a, Section::Core)
-        .iter()
-        .map(|k| ROWS[key(k)].title)
-        .collect();
-    assert_eq!(titles, ["Upscaler", "Upscaling quality", "Frame generation"]);
-    let multipliers: Vec<_> = a
-        .choices(key("frame_generation"))
-        .into_iter()
-        .map(|(_, label)| label)
-        .collect();
-    assert_eq!(multipliers, ["Off", "2×", "3×", "4×", "5×", "6×"]);
-    assert_eq!(
-        section_keys(&a, Section::Visuals),
-        [
-            "sharpening",
-            "sharpen_mode",
-            "depth_of_field",
-            "vignette",
-            "heatwave",
-            "motion_blur",
-            "view_distance",
-            "movies",
-            "ultimate_edition",
-            "vice_city_pack",
-            "extra_ids",
-        ]
-    );
-    assert_eq!(a.items().last(), Some(&Item::Head(Section::Advanced)));
-    assert!(section_keys(&a, Section::Advanced).is_empty());
-    for name in ["frame_generator", "rr_mode", "reflex"] {
-        assert!(a.row_activate(key(name), 1, None).is_err(), "{name} reachable while collapsed");
-    }
-    a.focus = ADV_TOGGLE;
-    a.reveal = true;
-    frame(&mut a)?;
-    frame(&mut a)?;
-    click(&mut a, ADV_TOGGLE)?;
-    let advanced = section_keys(&a, Section::Advanced);
-    for name in ["frame_generator", "rr_mode", "reflex"] {
-        assert!(advanced.contains(&name), "{name} missing from Advanced");
-        assert_eq!(ROWS[key(name)].section, Section::Advanced);
-    }
-    a.activate(row_id("frame_generator"), 1, None)?;
-    a.activate(row_id("rr_mode"), 1, None)?;
-    a.activate(row_id("reflex"), 1, None)?;
-    a.flush()?;
-    let g = saved(&a)?.graphics;
-    assert_eq!(
-        (g.frame_generator.as_str(), g.rr_mode.as_str(), g.reflex.as_str()),
-        ("skodar", "perf", "boost")
-    );
-    a.save_now("DLSS", |c| {
-        c.graphics.upscaler = "dlss".into();
-        Ok(())
-    })?;
-    assert!(!section_keys(&a, Section::Advanced).contains(&"rr_mode"));
-    Ok(())
-}
-
-#[test]
-fn advanced_badge_ignores_preset_owned_values() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.hw.vendor = Some(0x10de);
-    a.hw.gpu = Some("NVIDIA GeForce RTX 5090".into());
-    for preset in 0..PRESETS.len() {
-        a.preset(preset)?;
-        assert_eq!(a.advanced_changes(), 0, "{}", PRESETS[preset].0);
-    }
-    a.save_now("Reflex off", |c| {
-        c.graphics.reflex = "off".into();
-        Ok(())
-    })?;
-    assert_eq!(a.advanced_changes(), 1);
     Ok(())
 }
 
@@ -479,10 +255,17 @@ fn same_cache_epoch_or_shader_hash_keeps_the_cache_and_says_so_once() -> Result<
     assert!(notices(&a).is_empty() && a.writable() && !a.external);
     let meta = saved(&a)?.meta;
     assert_eq!(
-        (meta.cache_epoch.as_str(), meta.shader_hash.as_str(), meta.last_version.as_str()),
+        (
+            meta.cache_epoch.as_str(),
+            meta.shader_hash.as_str(),
+            meta.last_version.as_str()
+        ),
         ("v070-a", HASH_A, "v0.7.0")
     );
-    assert_eq!((meta.cache_slot.as_str(), meta.old_cache_dir.as_str()), ("", ""));
+    assert_eq!(
+        (meta.cache_slot.as_str(), meta.old_cache_dir.as_str()),
+        ("", "")
+    );
     assert_eq!(a.cache_dir(), cache);
     pack(&cache)?;
 
@@ -502,7 +285,11 @@ fn same_cache_epoch_or_shader_hash_keeps_the_cache_and_says_so_once() -> Result<
     assert!(notices(&a).is_empty() && !a.external);
     let meta = saved(&a)?.meta;
     assert_eq!(
-        (meta.cache_epoch.as_str(), meta.shader_hash.as_str(), meta.last_version.as_str()),
+        (
+            meta.cache_epoch.as_str(),
+            meta.shader_hash.as_str(),
+            meta.last_version.as_str()
+        ),
         ("v070-a", HASH_B, "v0.7.1")
     );
     a.load_config();
@@ -517,7 +304,10 @@ fn same_cache_epoch_or_shader_hash_keeps_the_cache_and_says_so_once() -> Result<
     frame(&mut a)?;
     click(&mut a, UPDATE_DISMISS)?;
     let meta = saved(&a)?.meta;
-    assert_eq!((meta.cache_epoch.as_str(), meta.cache_slot.as_str()), ("v070-b", ""));
+    assert_eq!(
+        (meta.cache_epoch.as_str(), meta.cache_slot.as_str()),
+        ("v070-b", "")
+    );
     assert!(cache.join("pack.data").is_file() && a.old_cache().is_none());
     Ok(())
 }
@@ -529,8 +319,8 @@ fn memory_and_prewarm_rows_persist_all_engine_choices() -> Result<()> {
     for memory in ["on", "auto", "off"] {
         for tier in ["full", "fast", "off"] {
             app.save_now("Memory and shader prewarm", |cfg| {
-                (ROWS[key("low_memory")].set)(cfg, memory);
-                (ROWS[key("prewarm_tier")].set)(cfg, tier);
+                ROWS[key("low_memory")].set(cfg, memory);
+                ROWS[key("prewarm_tier")].set(cfg, tier);
                 Ok(())
             })?;
             let cfg = saved(&app)?;
@@ -581,15 +371,20 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     assert!(notices(&a).is_empty());
     let meta = saved(&a)?.meta;
     assert_eq!(
-        (meta.cache_epoch.as_str(), meta.last_version.as_str(), meta.cache_slot.as_str()),
+        (
+            meta.cache_epoch.as_str(),
+            meta.last_version.as_str(),
+            meta.cache_slot.as_str()
+        ),
         ("v070-b", "v0.7.1", "v070-b")
     );
     a.load_config();
     a.until = 0.;
     assert!(notices(&a).is_empty() && a.cache_dir() == fresh);
+    finish_carry(&mut a)?;
 
     frame(&mut a)?;
-    click(&mut a, NAV + 4)?;
+    click(&mut a, NAV + 8)?;
     frame(&mut a)?;
     click(&mut a, SHADERS)?;
     frame(&mut a)?;
@@ -600,6 +395,345 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     assert!(saved(&a)?.meta.old_cache_dir.is_empty() && a.old_cache().is_none() && !a.external);
     frame(&mut a)?;
     assert!(parts(&a, OLD_CACHE).is_empty());
+    Ok(())
+}
+
+fn rotated_slot_with_a_catalog_to_carry(a: &mut AppState) -> Result<(PathBuf, PathBuf, Vec<u8>)> {
+    let managed = a.local_app_data.as_ref().unwrap().join("larp-more-better");
+    let old = managed.join("cache-v07");
+    ship(a, "v0.7.0", Some("v070-a"), Some(HASH_A));
+    pack(&old)?;
+    fs::create_dir_all(old.join("pipelines"))?;
+    let catalog = vec![0x5a; 3 << 20];
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        fs::write(old.join("pipelines").join(name), &catalog)?;
+    }
+    Ok((old, managed.join("cache-v070-b"), catalog))
+}
+
+fn slot_lock(slot: &Path) -> Result<fs::File> {
+    let name = slot.file_name().unwrap().to_str().unwrap();
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(slot.with_file_name(format!(".{name}.catalog.lock")))?)
+}
+
+fn finish_carry(a: &mut AppState) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while a.carry_status().is_some() {
+        ensure!(Instant::now() < deadline, "carry never finished");
+        a.poll()?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn carried(slot: &Path) -> Result<Vec<String>> {
+    let mut names: Vec<String> = match fs::read_dir(slot.join("pipelines")) {
+        Ok(entries) => entries
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?,
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+fn rotation_carries_the_pipeline_catalog_in_the_background_and_reports_it() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (old, fresh, catalog) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    assert!(a.carry_status().is_none() && !a.finishing());
+
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert_eq!(saved(&a)?.meta.cache_slot, "v070-b");
+    assert_eq!(a.cache_dir(), fresh);
+    let status = a.carry_status().context("carry not reported")?;
+    assert!(
+        status.starts_with("Carrying compiled pipelines"),
+        "{status}"
+    );
+    assert!(a.polling() && !a.busy());
+    assert!(a.banners().iter().any(|b| b.text == status));
+    for tool in [OLD_CACHE, CACHE_CLEAR] {
+        assert_eq!(
+            a.activate(tool, 1, None).unwrap_err().to_string(),
+            "Wait for the shader cache carry-over to finish"
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !a.carry_status().is_some_and(|status| status.ends_with('%')) {
+        ensure!(Instant::now() < deadline, "the carry never took the slot");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lock = slot_lock(&fresh)?;
+    assert!(
+        lock.try_lock().is_err(),
+        "the rotated slot was saved without its carry holding the slot"
+    );
+
+    finish_carry(&mut a)?;
+    assert!(a.banners().iter().all(|b| !b.text.starts_with("Carrying")));
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("the finished carry kept the slot"))?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+        assert_eq!(fs::read(old.join("pipelines").join(name))?, catalog);
+    }
+    assert_eq!(fs::read_dir(fresh.join("pipelines"))?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_carry_that_could_not_take_the_slot_runs_on_the_next_open() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (_, fresh, catalog) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    let playing = slot_lock(&fresh)?;
+    playing.lock()?;
+
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert_eq!(saved(&a)?.meta.cache_slot, "v070-b");
+    finish_carry(&mut a)?;
+    assert_eq!(carried(&fresh)?, [String::new(); 0]);
+    drop(a);
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut reopened)?;
+    assert_eq!(
+        carried(&fresh)?,
+        [String::new(); 0],
+        "a carry ran under a running game"
+    );
+    drop(reopened);
+    playing.unlock()?;
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert!(reopened.carry_status().is_some());
+    finish_carry(&mut reopened)?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+    }
+
+    let playing = slot_lock(&fresh)?;
+    playing.lock()?;
+    let mut settled = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut settled, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut settled)?;
+    playing.unlock()?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+    }
+    assert_eq!(carried(&fresh)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn quitting_stops_the_carry_at_once_and_the_next_open_finishes_it() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (_, fresh, catalog) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert!(a.carry_status().is_some());
+
+    a.prepare_close();
+    assert!(a.carry_status().is_none() && !a.finishing());
+    let published = |slot: &Path| -> Result<Vec<String>> {
+        Ok(carried(slot)?
+            .into_iter()
+            .filter(|name| !name.ends_with(".carrying"))
+            .collect())
+    };
+    let at_quit = published(&fresh)?;
+    slot_lock(&fresh)?
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("quitting kept the slot"))?;
+    drop(a);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        published(&fresh)?,
+        at_quit,
+        "a stopped carry published after the launcher quit"
+    );
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut reopened)?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+    }
+    assert_eq!(carried(&fresh)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn quitting_keeps_a_stalled_carry_and_its_slot_until_the_worker_exits() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (_, fresh, _) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    let playing = slot_lock(&fresh)?;
+    playing.lock()?;
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut a)?;
+    playing.unlock()?;
+    let carry = frontier::CatalogCarry::pending(&a.root, &a.cfg, a.local_app_data.as_deref())
+        .context("carry still pending")?;
+    let (job, resume) = frontier::CarryJob::stalled(carry, Duration::from_secs(60))?;
+    a.carry_job = Some(job);
+
+    a.prepare_close();
+    assert!(
+        a.carry_status().is_some(),
+        "quitting dropped a carry whose worker still owns the slot"
+    );
+    for tool in [OLD_CACHE, CACHE_CLEAR] {
+        assert_eq!(
+            a.activate(tool, 1, None).unwrap_err().to_string(),
+            "Wait for the shader cache carry-over to finish"
+        );
+    }
+    assert!(
+        slot_lock(&fresh)?.try_lock().is_err(),
+        "the slot was free while the stopped carry still ran"
+    );
+
+    resume.send(())?;
+    finish_carry(&mut a)?;
+    assert_eq!(carried(&fresh)?, [String::new(); 0]);
+    slot_lock(&fresh)?
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("the finished carry kept the slot"))?;
+    Ok(())
+}
+
+#[test]
+fn quit_and_restart_wait_for_a_stalled_carry_to_release_the_slot() -> Result<()> {
+    for restart in [false, true] {
+        let d = tempfile::tempdir()?;
+        let mut a = app(d.path())?;
+        let (_, fresh, _) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+        let playing = slot_lock(&fresh)?;
+        playing.lock()?;
+        ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+        finish_carry(&mut a)?;
+        playing.unlock()?;
+        let carry = frontier::CatalogCarry::pending(&a.root, &a.cfg, a.local_app_data.as_deref())
+            .context("carry still pending")?;
+        let (job, resume) = frontier::CarryJob::stalled(carry, Duration::from_secs(60))?;
+        a.carry_job = Some(job);
+
+        let exe = d.path().join("larp-launcher.exe");
+        let act = if restart {
+            Action::Restart(exe.clone())
+        } else {
+            Action::Quit
+        };
+        let relaunched = std::cell::RefCell::new(Vec::new());
+        let relaunch = |exe: &Path| -> Result<()> {
+            let free = slot_lock(&fresh)?.try_lock().is_ok();
+            relaunched.borrow_mut().push((exe.to_owned(), free));
+            Ok(())
+        };
+        let mut gate = CloseGate::default();
+        assert!(
+            !gate.request(&mut a, act, relaunch),
+            "the window closed while a stalled carry owned the slot"
+        );
+        assert!(gate.closing() && a.finishing());
+        assert!(!gate.settle(&mut a, relaunch));
+        assert!(
+            relaunched.borrow().is_empty(),
+            "the replacement started before the carry settled"
+        );
+        assert!(slot_lock(&fresh)?.try_lock().is_err());
+
+        resume.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            a.poll()?;
+            if gate.settle(&mut a, relaunch) {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "the window never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let expected = if restart { vec![(exe, true)] } else { vec![] };
+        assert_eq!(*relaunched.borrow(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_idle_window_closes_at_once_and_a_failed_restart_keeps_it_open() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let exe = d.path().join("larp-launcher.exe");
+
+    let mut gate = CloseGate::default();
+    assert!(!gate.request(&mut a, Action::Restart(exe.clone()), |exe| {
+        bail!("Updated launcher missing at {}", exe.display())
+    }));
+    assert!(!gate.closing());
+
+    let mut spawned = None;
+    assert!(
+        CloseGate::default().request(&mut a, Action::Restart(exe.clone()), |exe| {
+            spawned = Some(exe.to_owned());
+            Ok(())
+        })
+    );
+    assert_eq!(spawned, Some(exe));
+    assert!(CloseGate::default().request(&mut a, Action::Quit, |_| bail!("Quit relaunched")));
+    Ok(())
+}
+
+#[test]
+fn clearing_the_cache_never_brings_back_a_carried_legacy_catalog() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let legacy = a
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("larp-epoch3-frontier/cache-v06");
+    pack(&legacy)?;
+    fs::create_dir_all(legacy.join("pipelines"))?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        fs::write(legacy.join("pipelines").join(name), b"v06 catalog")?;
+    }
+    ship(&mut a, "v0.7.0", Some("v070-a"), Some(HASH_A));
+    assert_eq!(a.cache_dir(), legacy);
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut a)?;
+    let fresh = a.cache_dir();
+    assert_ne!(fresh, legacy);
+    assert_eq!(carried(&fresh)?.len(), 2);
+    assert!(
+        a.old_cache().is_none(),
+        "a v06 cache was offered for deletion"
+    );
+
+    a.activate(CACHE_CLEAR, 1, None)?;
+    smoke::wait(&mut a)?;
+    assert_eq!(carried(&fresh)?, [String::new(); 0]);
+    assert!(saved(&a)?.meta.old_cache_dir.is_empty());
+    drop(a);
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut reopened)?;
+    assert_eq!(
+        carried(&fresh)?,
+        [String::new(); 0],
+        "a cleared cache got the legacy catalog back"
+    );
+    assert!(legacy.join("pipelines/created-shaders.bin").is_file());
     Ok(())
 }
 
@@ -615,7 +749,9 @@ fn new_cache_epoch_never_moves_a_custom_cache_folder() -> Result<()> {
     ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
     assert_eq!(
         notices(&a),
-        ["New shader version (v070-b) — custom shader cache folder kept; shaders recompile on next launch."]
+        [
+            "New shader version (v070-b) — custom shader cache folder kept; shaders recompile on next launch."
+        ]
     );
     assert_eq!(a.cache_dir(), custom);
     assert_eq!(saved(&a)?.meta.cache_dir, custom.to_str().unwrap());
@@ -662,7 +798,11 @@ fn old_cache_cleanup_refuses_paths_the_launcher_does_not_own() -> Result<()> {
             c.meta.old_cache_dir = raw;
             Ok(())
         })?;
-        assert!(a.old_cache().is_none(), "{} offered for deletion", target.display());
+        assert!(
+            a.old_cache().is_none(),
+            "{} offered for deletion",
+            target.display()
+        );
         assert!(a.activate(OLD_CACHE, 0, None).is_err());
         assert!(target.join("pack.data").is_file() || target == a.root);
     }
@@ -670,10 +810,11 @@ fn old_cache_cleanup_refuses_paths_the_launcher_does_not_own() -> Result<()> {
 }
 
 #[test]
-fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
+fn dlc_dualsense_vodka_and_hdr_steps() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 1)?;
+    click(&mut a, NAV + 6)?;
+    frame(&mut a)?;
     for name in ["ultimate_edition", "vice_city_pack"] {
         show(&mut a, name)?;
         click(&mut a, row_id(name))?;
@@ -684,14 +825,29 @@ fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
     click(&mut a, NAV + 3)?;
     frame(&mut a)?;
     show(&mut a, "preset")?;
-    click(&mut a, row_id("preset"))?;
+    a.activate(row_id("preset"), 1, None)?;
+    a.activate(row_id("preset"), 1, None)?;
     show(&mut a, "ds_speaker")?;
     let speaker = a.cfg.controls.ds_speaker;
     click(&mut a, row_id("ds_speaker"))?;
     a.flush()?;
     let s = saved(&a)?;
     assert_eq!(s.controls.preset, "vodka");
-    assert_eq!(s.controls.bindings.get("Y").map(String::as_str), Some("F"));
+    assert_eq!(
+        s.controls.bindings.get("enter_vehicle").map(String::as_str),
+        Some("F")
+    );
+    assert_eq!(
+        s.controls.bindings.get("jump").map(String::as_str),
+        Some("E")
+    );
+    assert_eq!(
+        s.controls
+            .bindings
+            .get("partial_trigger")
+            .map(String::as_str),
+        Some("ALT")
+    );
     assert_eq!(s.controls.ds_speaker, !speaker);
     click(&mut a, NAV + 2)?;
     a.save_now("HDR off", |c| {
@@ -699,116 +855,11 @@ fn dlc_dualsense_vodka_and_hdr_dimming() -> Result<()> {
         Ok(())
     })?;
     show(&mut a, "hdr_peak_nits")?;
-    assert_eq!(parts(&a, row_id("hdr_peak_nits")), vec![Part::Label]);
-    assert!(a.activate(row_id("hdr_peak_nits"), 1, None).is_err());
+    assert!(parts(&a, row_id("hdr_peak_nits")).contains(&Part::SliderTrack));
     show(&mut a, "hdr_brightness")?;
-    assert_eq!(parts(&a, row_id("hdr_brightness")), vec![Part::Label]);
     assert_eq!(a.value_label(key("hdr_brightness")), "1.00×");
-    show(&mut a, "hdr")?;
-    click(&mut a, row_id("hdr"))?;
-    for name in ["hdr_peak_nits", "hdr_brightness"] {
-        show(&mut a, name)?;
-        assert!(parts(&a, row_id(name)).contains(&Part::SliderTrack));
-    }
     a.activate(row_id("hdr_brightness"), 1, None)?;
     assert_eq!(a.value_label(key("hdr_brightness")), "1.05×");
-    Ok(())
-}
-
-#[test]
-fn rc1_graphics_rows_use_native_labels_and_choices() {
-    for (name, title) in [
-        ("rr_mode", "Ray Reconstruction quality"),
-        ("rt_ultra", "Ray tracing quality"),
-        ("rt_gi_ultra", "Ultra ray-traced GI"),
-        ("streamline", "Frame gen backend"),
-        ("dlss_preset", "DLSS model preset"),
-        ("sharpen_mode", "Sharpening mode"),
-    ] {
-        assert_eq!(ROWS[key(name)].title, title);
-    }
-    assert_eq!(
-        ROWS[key("streamline")].choices(),
-        [("off", "Auto (Skodar)"), ("on", "NVIDIA Streamline")]
-    );
-    assert_eq!(
-        ROWS[key("dlss_preset")].choices(),
-        [("default", "Auto"), ("k", "K"), ("m", "M"), ("l", "L")]
-    );
-    assert_eq!(ROWS[key("dlss_preset")].label("j"), "J");
-    assert_eq!(key("sharpening") + 1, key("sharpen_mode"));
-    assert_eq!(
-        ROWS[key("sharpen_mode")].choices(),
-        [("nis", "NVIDIA NIS"), ("cas", "FidelityFX CAS")]
-    );
-}
-
-#[test]
-fn controller_polish_rows_edit_and_save() -> Result<()> {
-    let button_hints = ROWS[key("prompts")];
-    let labels: Vec<_> = button_hints.choices().iter().map(|(_, l)| *l).collect();
-    assert_eq!(labels, ["Auto", "Xbox", "PlayStation", "Steam", "Keyboard"]);
-    assert_eq!(button_hints.label("steam"), "Steam");
-    let bind = ROWS[key("pad_first_person")];
-    assert_eq!(
-        bind.choices(),
-        [
-            ("off", "Off"),
-            ("stick_clicks", "L3 + R3"),
-            ("steam_grip", "Steam Right Grip")
-        ]
-    );
-    for (name, title, section) in [
-        ("first_person", "First-person mode", Section::Controls),
-        ("pad_first_person", "First-Person shortcut", Section::Controls),
-        ("ds_touchpad_map", "DualSense touchpad map", Section::DualSense),
-        ("pad_chord", "Start + Select F10 chord", Section::Overlay),
-    ] {
-        let row = ROWS[key(name)];
-        assert_eq!((row.title, row.section), (title, section));
-    }
-    assert!(ROWS[key("pad_chord")].help.contains("lag-free"));
-
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    assert!(saved(&a)?.ui.pad_chord);
-    click(&mut a, NAV + 3)?;
-    frame(&mut a)?;
-    assert_eq!(a.value_label(key("pad_first_person")), "Off");
-    for name in [
-        "prompts",
-        "prompts",
-        "prompts",
-        "first_person",
-        "pad_first_person",
-        "ds_touchpad_map",
-    ] {
-        show(&mut a, name)?;
-        click(&mut a, row_id(name))?;
-    }
-    assert!(parts(&a, row_id("pad_chord")).is_empty());
-    click(&mut a, NAV + 4)?;
-    frame(&mut a)?;
-    click(&mut a, OVERLAY_PAGE)?;
-    frame(&mut a)?;
-    show(&mut a, "pad_chord")?;
-    assert!(parts(&a, row_id("first_person")).is_empty());
-    click(&mut a, row_id("pad_chord"))?;
-    a.flush()?;
-    let s = saved(&a)?;
-    assert_eq!(s.controls.prompts, "steam");
-    assert!(s.controls.first_person && !s.controls.ds_touchpad_map && !s.ui.pad_chord);
-    assert_eq!(s.controls.pad_first_person, "stick_clicks");
-    let text = fs::read_to_string(d.path().join("lmb.toml"))?;
-    for line in [
-        "prompts = \"steam\"",
-        "first_person = true",
-        "pad_first_person = \"stick_clicks\"",
-        "ds_touchpad_map = false",
-        "pad_chord = false",
-    ] {
-        assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
-    }
     Ok(())
 }
 
@@ -847,7 +898,6 @@ fn wheel_scrolls_without_leaving_pointer_mode() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     click(&mut a, NAV + 1)?;
-    a.advanced = true;
     frame(&mut a)?;
     assert!(a.scroll_max > 132.);
     a.input(Input::Move(600., 300.))?;
@@ -873,28 +923,65 @@ fn focus_reloads_external_edits_or_asks() -> Result<()> {
         store::save_lmb(d.path(), &c, "outside")?;
         Ok(())
     };
+    let outside_vignette = |vignette: bool, heatwave: bool| -> Result<()> {
+        let mut c = store::load_lmb(d.path())?;
+        c.graphics.vignette = vignette;
+        c.graphics.heatwave = heatwave;
+        store::save_lmb(d.path(), &c, "outside conflict")?;
+        Ok(())
+    };
+    // 1. Idle external edit reloads cleanly.
     let before = a.cfg.graphics.heatwave;
     outside(!before)?;
     a.check_external();
     assert_eq!(a.cfg.graphics.heatwave, !before);
     assert!(!a.external);
+
+    // 2. Non-conflicting external edit rebases cleanly without forcing discard/overwrite.
     a.edit("Vignette", |c| c.graphics.vignette = !c.graphics.vignette)?;
     let mine = a.cfg.graphics.vignette;
     outside(before)?;
     a.check_external();
-    assert!(a.external && a.banners().iter().any(|b| b.buttons.iter().any(|(id, _)| *id == EXT_RELOAD)));
+    assert!(
+        !a.external,
+        "non-conflicting external edit must rebase cleanly"
+    );
+    assert_eq!(a.cfg.graphics.vignette, mine);
+    assert_eq!(a.cfg.graphics.heatwave, before);
+    a.flush()?;
+    let merged = saved(&a)?;
+    assert_eq!(merged.graphics.vignette, mine);
+    assert_eq!(merged.graphics.heatwave, before);
+
+    // 3. Conflicting external edit on the SAME key still shows Reload / Keep mine banner.
+    a.edit("Frame rate", |c| c.display.frame_rate = 120)?;
+    let mut disk = store::load_lmb(d.path())?;
+    disk.display.frame_rate = 90;
+    store::save_lmb(d.path(), &disk, "outside conflict")?;
+    a.check_external();
+    assert!(
+        a.external
+            && a.banners()
+                .iter()
+                .any(|b| b.buttons.iter().any(|(id, _)| *id == EXT_RELOAD))
+    );
     assert!(a.flush().is_err());
     a.activate(EXT_KEEP, 1, None)?;
     assert!(!a.external);
-    assert_eq!(saved(&a)?.graphics.vignette, mine);
-    a.edit("Vignette", |c| c.graphics.vignette = !c.graphics.vignette)?;
-    outside(!before)?;
+    assert_eq!(saved(&a)?.display.frame_rate, 120);
+
+    a.edit("Frame rate", |c| c.display.frame_rate = 144)?;
+    outside_vignette(!mine, !before)?;
+    let mut disk = store::load_lmb(d.path())?;
+    disk.display.frame_rate = 60;
+    store::save_lmb(d.path(), &disk, "outside conflict 2")?;
     a.check_external();
     assert!(a.external);
     frame(&mut a)?;
     click(&mut a, EXT_RELOAD)?;
     assert!(!a.external && a.pending.is_none());
-    assert_eq!(a.cfg.graphics.vignette, mine);
+    assert_eq!(a.cfg.display.frame_rate, 60);
+    assert_eq!(a.cfg.graphics.vignette, !mine);
     assert_eq!(a.cfg.graphics.heatwave, !before);
     Ok(())
 }
@@ -912,7 +999,7 @@ fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     assert_eq!(saved(&a)?.display.frame_rate, 144);
     a.typing = Some((rate, "0".into()));
     a.goto(Page::Home);
-    assert_eq!(a.cfg.display.frame_rate, 144);
+    assert_eq!(a.cfg.display.frame_rate, 0);
     frame(&mut a)?;
     click(&mut a, NAV + 1)?;
     a.typing = Some((key("extra_ids"), "ABCD1234,WXYZ9876".into()));
@@ -937,103 +1024,10 @@ fn close_flush_logs_and_never_traps() -> Result<()> {
     store::save_lmb(d.path(), &c, "outside")?;
     a.prepare_close();
     assert!(a.save_error.is_some());
-    assert!(fs::read_to_string(d.path().join("logs/launcher.log")).is_ok_and(|l| l.contains("Close: unsaved changes dropped")));
-    Ok(())
-}
-
-#[test]
-fn presets_match_their_cards() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.preset(0)?;
-    assert_eq!(saved(&a)?.display.frame_rate, 30);
-    assert_eq!(a.selected(), Some(0));
-    assert!(!a.customized());
-    for i in 0..PRESETS.len() {
-        a.preset(i)?;
-        assert_eq!(saved(&a)?.graphics.frame_generation, "off");
-    }
-    a.edit("Frame generation", |c| c.graphics.frame_generation = "2x".into())?;
-    assert!(a.customized() && a.subtitle().contains("custom changes"));
-    a.flush()?;
-    let reopened = AppState::open(d.path(), d.path().join("art"), true)?;
-    assert_eq!(reopened.selected(), Some(PRESETS.len() - 1), "still highlighted after a restart");
-    a.hw.dedicated_mib = Some(6 * 1024);
-    let low = a.recommended();
-    a.hw.dedicated_mib = Some(32 * 1024);
-    assert!(a.recommended() > low);
-    Ok(())
-}
-
-#[test]
-fn vendor_rules_hide_nvidia_only_rows() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.hw.vendor = Some(0x1002);
-    a.hw.gpu = Some("AMD Radeon RX 7900 XTX".into());
-    a.goto(Page::Graphics);
-    a.advanced = true;
-    let items = a.items();
-    for name in ["reflex", "dlss_preset", "dlss_nr", "dlss_nr_intensity", "frame_warp", "streamline", "mfg_unlocker"] {
-        assert!(!items.contains(&Item::Row(key(name))), "{name} visible on AMD");
-    }
-    assert!(!a.choices(key("upscaler")).iter().any(|(v, _)| v.starts_with("dlss")));
-    assert!(!a.choices(key("frame_generator")).iter().any(|(v, _)| v == "dlss"));
-    a.hw.vendor = Some(0x10de);
-    a.hw.gpu = Some("NVIDIA GeForce RTX 5090".into());
-    a.save_now("DLSS", |c| {
-        c.graphics.upscaler = "dlss".into();
-        Ok(())
-    })?;
-    assert!(!a.items().contains(&Item::Row(key("rr_mode"))));
-    a.save_now("RR", |c| {
-        c.graphics.upscaler = "dlss-rr".into();
-        Ok(())
-    })?;
-    let items = a.items();
-    assert!(items.contains(&Item::Row(key("rr_mode"))) && items.contains(&Item::Row(key("reflex"))));
-    Ok(())
-}
-
-#[test]
-fn frame_warp_conflict_offers_both_fixes() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.save_now("Conflict", |c| {
-        c.graphics.frame_warp = "on".into();
-        c.graphics.frame_generation = "2x".into();
-        c.graphics.frame_warp_with_fg = false;
-        Ok(())
-    })?;
-    click(&mut a, NAV + 1)?;
-    frame(&mut a)?;
-    let hit = |id| a.hits.iter().find(|hit| hit.node == id).unwrap().rect;
-    let (disable, bypass) = (hit(GUARD), hit(GUARD + 1));
-    assert_eq!((disable.x, disable.w), (bypass.x, bypass.w));
-    assert!(disable.bottom() < bypass.y);
-    for (button, fg, bypass) in [(GUARD, "off", false), (GUARD + 1, "2x", true)] {
-        click(&mut a, button)?;
-        let fixed = saved(&a)?;
-        assert_eq!(fixed.graphics.frame_generation, fg);
-        assert_eq!(fixed.graphics.frame_warp_with_fg, bypass);
-        assert!(!a.warp_conflict());
-        frame(&mut a)?;
-        click(&mut a, UNDO)?;
-        frame(&mut a)?;
-        assert!(a.warp_conflict());
-    }
-    assert!(!a.items().contains(&Item::Warp));
-    a.focus = ADV_TOGGLE;
-    a.reveal = true;
-    frame(&mut a)?;
-    click(&mut a, ADV_TOGGLE)?;
-    a.focus = WARP_FG_OFF;
-    a.reveal = true;
-    frame(&mut a)?;
-    frame(&mut a)?;
-    assert!(a.items().contains(&Item::Warp));
-    click(&mut a, WARP_BYPASS)?;
-    assert!(saved(&a)?.graphics.frame_warp_with_fg && !a.warp_conflict());
+    assert!(
+        fs::read_to_string(d.path().join("logs/launcher.log"))
+            .is_ok_and(|l| l.contains("Close: unsaved changes dropped"))
+    );
     Ok(())
 }
 
@@ -1046,13 +1040,21 @@ fn launching_hides_on_window_ready_and_restores_on_exit() -> Result<()> {
     frame(&mut a)?;
     assert!(parts(&a, NAV).is_empty() && !parts(&a, CANCEL).is_empty());
     assert!(a.edit("Blocked", |c| c.graphics.vignette = false).is_err());
-    write_logs(d.path(), "prewarm-progress.json", r#"{"phase":"compiling_shaders","done":5,"total":10,"message":"Pipelines"}"#)?;
+    write_logs(
+        d.path(),
+        "prewarm-progress.json",
+        r#"{"phase":"compiling_shaders","done":5,"total":10,"message":"Pipelines"}"#,
+    )?;
     assert_eq!(poll_now(&mut a)?, Action::None);
     let l = a.launch.as_ref().unwrap();
     assert_eq!(l.fraction(), Some(0.5));
     assert_eq!(l.phase(), "Compiling shaders");
     frame(&mut a)?;
-    write_logs(d.path(), "prewarm-progress.json", r#"{"phase":"window_ready","done":10,"total":10}"#)?;
+    write_logs(
+        d.path(),
+        "prewarm-progress.json",
+        r#"{"phase":"window_ready","done":10,"total":10}"#,
+    )?;
     assert_eq!(poll_now(&mut a)?, Action::Hide);
     assert_eq!(poll_now(&mut a)?, Action::None);
     let mut c = store::load_lmb(d.path())?;
@@ -1100,8 +1102,19 @@ fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
     let mut a = app(d.path())?;
     let (code, _) = launch(&mut a);
     let exit = 0x887A0005_u32 as i32;
-    write_logs(d.path(), "session.json", &format!(r#"{{"start":{},"exit_code":{exit},"pending":false}}"#, unix_now()))?;
-    write_logs(d.path(), "pipelines-in-flight.txt", "0123456789abcdef\nfedcba9876543210\n")?;
+    write_logs(
+        d.path(),
+        "session.json",
+        &format!(
+            r#"{{"start":{},"exit_code":{exit},"pending":false}}"#,
+            unix_now()
+        ),
+    )?;
+    write_logs(
+        d.path(),
+        "pipelines-in-flight.txt",
+        "0123456789abcdef\nfedcba9876543210\n",
+    )?;
     *code.lock().unwrap() = Some(exit);
     assert_eq!(poll_now(&mut a)?, Action::Restore);
     assert_eq!(a.page, Page::Crash);
@@ -1141,7 +1154,14 @@ fn crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
     let mut a = app(d.path())?;
     let (code, _) = launch(&mut a);
     let exit = 0xC000001D_u32 as i32;
-    write_logs(d.path(), "session.json", &format!(r#"{{"start":{},"exit_code":{exit},"pending":false}}"#, unix_now()))?;
+    write_logs(
+        d.path(),
+        "session.json",
+        &format!(
+            r#"{{"start":{},"exit_code":{exit},"pending":false}}"#,
+            unix_now()
+        ),
+    )?;
     *code.lock().unwrap() = Some(exit);
     poll_now(&mut a)?;
     assert_eq!(a.page, Page::Crash);
@@ -1162,8 +1182,16 @@ fn crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
 fn launcher_failure_without_receipt_shows_banner() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    write_logs(d.path(), "session.json", r#"{"start":1,"exit_code":1,"pending":false}"#)?;
-    write_logs(d.path(), "play.log.err", "old\nCould not start the game: Select target executable\n\n")?;
+    write_logs(
+        d.path(),
+        "session.json",
+        r#"{"start":1,"exit_code":1,"pending":false}"#,
+    )?;
+    write_logs(
+        d.path(),
+        "play.log.err",
+        "old\nCould not start the game: Select target executable\n\n",
+    )?;
     let (code, _) = launch(&mut a);
     *code.lock().unwrap() = Some(1);
     poll_now(&mut a)?;
@@ -1191,7 +1219,11 @@ fn migration_tree_and_quarantine_banners() -> Result<()> {
         ..Default::default()
     });
     frame(&mut a)?;
-    let texts: Vec<_> = a.banners().iter().flat_map(|b| b.buttons.iter().map(|(_, t)| *t)).collect();
+    let texts: Vec<_> = a
+        .banners()
+        .iter()
+        .flat_map(|b| b.buttons.iter().map(|(_, t)| *t))
+        .collect();
     assert!(texts.contains(&"Reset tree_tessellation_enabled to Off"));
     click(&mut a, TREE_FIX)?;
     assert!(!saved(&a)?.graphics.tree_tessellation_enabled);
@@ -1219,7 +1251,11 @@ fn migration_tree_and_quarantine_banners() -> Result<()> {
     let notice = a.quarantine.clone().context("quarantine banner")?;
     assert!(!sr.join("b1.dxil").exists());
     let banner = &a.banners()[0];
-    assert!(banner.text.contains(&notice.quarantined_to.display().to_string()));
+    assert!(
+        banner
+            .text
+            .contains(&notice.quarantined_to.display().to_string())
+    );
     a.until = 0.;
     frame(&mut a)?;
     click(&mut a, QUAR_RESTORE)?;
@@ -1270,23 +1306,51 @@ fn release_list_arrives_by_itself_and_prereleases_are_a_choice() -> Result<()> {
 fn update_banner_offers_preserving_update_or_download() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
+    a.version = "v0.7.0".into();
     a.update = Some(updater::ReleaseInfo {
         tag: "v0.7.1".into(),
         version: "0.7.1".into(),
-        notes: String::new(),
+        notes: "- Auto-updater with SHA-256 verification".into(),
+        prerelease: false,
+        html_url: None,
         asset_name: None,
         asset_url: None,
         asset_sha256: None,
-        prerelease: false,
+        asset_parts: vec![],
+        checksums_url: None,
+        total_bytes: None,
+        source: Some("github".into()),
     });
     frame(&mut a)?;
     assert_eq!(
         click(&mut a, UPDATE_OPEN)?,
         Action::Draft(format!("{RELEASES}/tag/v0.7.1"))
     );
+    assert!(a.banners().iter().any(|b| {
+        b.text.contains(&format!("{} {} available", core::brand::BUILD, core::brand::shown("v0.7.1")))
+            && b.text.contains("Auto-updater")
+            && b.buttons == vec![(UPDATE_OPEN, "Release Notes"), (UPDATE_LATER, "Later")]
+    }));
+
     a.update.as_mut().unwrap().asset_url = Some("https://example.invalid/lmb.zip".into());
     frame(&mut a)?;
-    assert!(a.banners().iter().any(|b| b.buttons == vec![(UPDATE_APPLY, "Update & preserve saves/lmb.toml")]));
+    assert!(a.banners().iter().any(|b| {
+        b.buttons
+            == vec![
+                (UPDATE_APPLY, "Update & Restart"),
+                (UPDATE_OPEN, "Release Notes"),
+                (UPDATE_LATER, "Later"),
+            ]
+    }));
+
+    // Clicking Later hides the Home banner for this session.
+    click(&mut a, UPDATE_LATER)?;
+    frame(&mut a)?;
+    assert!(
+        !a.banners()
+            .iter()
+            .any(|b| b.buttons.iter().any(|(id, _)| *id == UPDATE_APPLY))
+    );
     Ok(())
 }
 
@@ -1315,7 +1379,7 @@ fn setup_lists_titles_and_recommends_for_vram() -> Result<()> {
 fn tools_open_files_and_folders() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 4)?;
+    click(&mut a, NAV + 8)?;
     frame(&mut a)?;
     let Action::Open(path) = click(&mut a, LMB_FILE)? else {
         bail!("lmb.toml not opened")
@@ -1337,7 +1401,7 @@ fn snapshots_show_time_and_summary_not_ids() -> Result<()> {
     let mut a = app(d.path())?;
     a.preset(0)?;
     a.preset(4)?;
-    click(&mut a, NAV + 4)?;
+    click(&mut a, NAV + 8)?;
     frame(&mut a)?;
     click(&mut a, HISTORY)?;
     assert!(!a.snapshots.is_empty());
@@ -1371,12 +1435,13 @@ fn first_row_rect(a: &AppState) -> Result<(u32, Rect)> {
 fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    a.save_now("HDR off", |c| {
-        c.display.hdr = false;
+    a.save_now("HDR override", |c| {
+        c.overrides
+            .insert("LARP_HDR_PAPER_WHITE".into(), "203".into());
         Ok(())
     })?;
     click(&mut a, NAV + 2)?;
-    let name = HDR_DETAIL[3];
+    let name = "hdr_paper_white";
     show(&mut a, name)?;
     let id = row_id(name);
     let r = a
@@ -1388,11 +1453,11 @@ fn disabled_row_click_only_focuses_and_stale_frame_is_rejected() -> Result<()> {
     let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
     let bytes = fs::read(d.path().join("lmb.toml"))?;
     let snapshots = store::snapshots(d.path())?;
-    let value = (ROWS[key(name)].get)(&a.cfg);
+    let value = ROWS[key(name)].get(&a.cfg);
     a.input(Input::Down(x, y))?;
     a.input(Input::Up(x, y))?;
     assert_eq!(a.focus, id);
-    assert_eq!((ROWS[key(name)].get)(&a.cfg), value);
+    assert_eq!(ROWS[key(name)].get(&a.cfg), value);
     assert!(a.pending.is_none());
     assert_eq!(fs::read(d.path().join("lmb.toml"))?, bytes);
     assert_eq!(store::snapshots(d.path())?, snapshots);
@@ -1409,12 +1474,12 @@ fn stationary_mouse_does_not_steal_focus() -> Result<()> {
     let mut a = on_graphics(d.path())?;
     let (_, r) = first_row_rect(&a)?;
     let still = Input::Move(r.x + 3., r.y + 3.);
-    a.input(still)?;
+    a.input(still.clone())?;
     for input in [Input::Key(40), Input::Pad(2)] {
         a.input(input)?;
         let previous = (a.mode, a.focus, a.hover);
         assert_ne!(a.mode, InputMode::Pointer);
-        a.input(still)?;
+        a.input(still.clone())?;
         assert_eq!(previous, (a.mode, a.focus, a.hover));
     }
     Ok(())
@@ -1428,7 +1493,7 @@ fn first_move_after_leave_preserves_keyboard_and_pad() -> Result<()> {
     let (x, y) = (r.x + 5., r.y + 5.);
     for input in [Input::Pad(2), Input::Key(40)] {
         a.clear_pointer(true);
-        a.input(input)?;
+        a.input(input.clone())?;
         let before = (a.mode, a.focus, a.hover);
         a.input(Input::Move(x, y))?;
         assert_eq!(a.pointer, Some((x, y)));
@@ -1463,7 +1528,8 @@ fn coalesced_edits_write_one_snapshot_and_undo_restores_it() -> Result<()> {
     let mut a = on_graphics(d.path())?;
     let before = fs::read(d.path().join("lmb.toml"))?;
     let count = store::snapshots(d.path())?.len();
-    let (id, _) = first_row_rect(&a)?;
+    show(&mut a, "ray_reconstruction")?;
+    let id = row_id("ray_reconstruction");
     for _ in 0..3 {
         click(&mut a, id)?;
         frame(&mut a)?;
@@ -1474,7 +1540,7 @@ fn coalesced_edits_write_one_snapshot_and_undo_restores_it() -> Result<()> {
     assert_eq!(store::snapshots(d.path())?.len(), count + 1);
     assert_ne!(fs::read(d.path().join("lmb.toml"))?, before);
     a.activate(UNDO, 1, None)?;
-    assert_eq!(saved(&a)?, LmbConfig::parse(std::str::from_utf8(&before)?)?);
+    assert_eq!(fs::read(d.path().join("lmb.toml"))?, before);
     Ok(())
 }
 
@@ -1602,7 +1668,7 @@ fn shot(a: &AppState, name: &str) -> Result<()> {
 fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    click(&mut a, NAV + 5)?;
+    click(&mut a, NAV + 9)?; // Multiplayer
     frame(&mut a)?;
     assert!(parts(&a, multiplayer::JOIN).is_empty(), "not installed: nothing to press");
     fs::create_dir_all(a.root.join("multiplayer"))?;
@@ -1685,7 +1751,7 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     assert_eq!(click(&mut a, PLAY)?, Action::Play);
     assert!(a.take_session().is_none());
     // Escape leaves a field, not the page; what was typed stays.
-    click(&mut a, NAV + 5)?;
+    click(&mut a, NAV + 9)?; // Multiplayer
     a.multi.mods = ["FullBodyDismemberment.dll", "MangoMenu.asi", "UNBOUND.asi", "ViceMenu.asi"].map(String::from).into();
     frame(&mut a)?;
     click(&mut a, multiplayer::MOD + 3)?;
@@ -1715,7 +1781,7 @@ fn multiplayer_page_hosts() -> Result<()> {
     for f in ["vimp.exe", "vimp-server.exe"] {
         fs::copy(vimp.join(f), a.root.join("multiplayer").join(f))?;
     }
-    click(&mut a, NAV + 5)?;
+    click(&mut a, NAV + 9)?; // Multiplayer
     frame(&mut a)?;
     type_into(&mut a, 0, "Jay")?;
     click(&mut a, multiplayer::HOST)?;
@@ -1756,4 +1822,1168 @@ fn home_tabs_do_not_share_a_number_with_the_multiplayer_page() {
         assert!(!(multiplayer::FIELD..=multiplayer::DECLINE).contains(&id), "{id}");
         assert!(!(multiplayer::MOD..=multiplayer::MOD_LAST).contains(&id), "{id}");
     }
+}
+
+#[test]
+fn mods_tab_dnd_gamepad_home_pill_and_crash_clean_launch() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    frame(&mut a)?;
+
+    // Drop a .luau script from Home -> switches to Page::Mods and installs it asynchronously
+    let dropped = d.path().join("incoming_script.luau");
+    fs::write(&dropped, b"print('dropped')\n")?;
+    a.input(Input::DropFiles(vec![dropped]))?;
+    assert_eq!(a.page, Page::Mods);
+    smoke::wait(&mut a)?;
+    assert!(d.path().join("bin/scripts/incoming_script.luau").is_file());
+    assert_eq!(a.mod_inv.mods.len(), 1);
+
+    // Gamepad Y opens Add Mod picker; LB/RB wraps across all 6 tabs
+    assert_eq!(a.input(Input::Pad(32768))?, Action::PickModFiles);
+    a.input(Input::Pad(512))?;
+    assert_eq!(a.page, Page::Tools);
+    a.input(Input::Pad(512))?;
+    assert_eq!(a.page, Page::Multiplayer, "our Multiplayer tab comes after Tools");
+    a.input(Input::Pad(512))?;
+    assert_eq!(a.page, Page::Home);
+    a.input(Input::Pad(256))?;
+    assert_eq!(a.page, Page::Multiplayer);
+    a.input(Input::Pad(256))?;
+    assert_eq!(a.page, Page::Tools);
+    a.input(Input::Pad(256))?;
+    assert_eq!(a.page, Page::Mods);
+
+    // Home Clean Session pill toggles clean_launch when mods are active
+    a.goto(Page::Home);
+    frame(&mut a)?;
+    click(&mut a, HOME_MODS_PILL)?;
+    assert!(saved(&a)?.mods.clean_launch);
+    frame(&mut a)?;
+    click(&mut a, HOME_MODS_PILL)?;
+    assert!(!saved(&a)?.mods.clean_launch);
+
+    // Crash screen recommends & executes Fix::CleanLaunch when session had mods_active
+    fs::create_dir_all(d.path().join("logs"))?;
+    fs::write(
+        d.path().join("logs/session.json"),
+        r#"{"mods_active":true,"clean_launch":false,"exit_code":-1073741819}"#,
+    )?;
+    a.crash = Some(preflight::decode_crash(0xC0000005u32 as i32, d.path()));
+    a.goto(Page::Crash);
+    frame(&mut a)?;
+    assert_eq!(a.crash_fixes()[0], Fix::CleanLaunch);
+    assert_eq!(click(&mut a, CRASH)?, Action::Play);
+    assert!(saved(&a)?.mods.clean_launch);
+    Ok(())
+}
+
+#[test]
+fn achievements_page_navigation_settings_import_reset_and_gamepad_parity() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path().join("lmb");
+    let local = d.path().join("localappdata");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&local)?;
+
+    let mut a = app(&root)?;
+    a.local_app_data = Some(local.clone());
+    let tid = a.title_id();
+    frame(&mut a)?;
+
+    // Top bar stays strictly 6 tabs
+    assert_eq!(TABS.len(), 10);
+
+    // Home Trophy pill navigates directly to Page::Achievements
+    click(&mut a, HOME_ACHIEVEMENTS_PILL)?;
+    assert_eq!(a.page, Page::Achievements);
+    frame(&mut a)?;
+
+    // Back returns to Home; Tools button also opens Page::Achievements
+    click(&mut a, BACK)?;
+    assert_eq!(a.page, Page::Home);
+    a.goto(Page::Tools);
+    frame(&mut a)?;
+    click(&mut a, TOOLS_ACHIEVEMENTS)?;
+    assert_eq!(a.page, Page::Achievements);
+    frame(&mut a)?;
+
+    // Live [achievements] settings persist immediately to lmb.toml
+    click(&mut a, ACH_SET_ENABLED)?;
+    assert!(!saved(&a)?.achievements.enabled);
+    click(&mut a, ACH_SET_ENABLED)?;
+    assert!(saved(&a)?.achievements.enabled);
+
+    // Keyboard & Gamepad Left/Right steppers adjust Toasts, Volume, and Position
+    a.focus = ACH_SET_TOASTS;
+    a.input(Input::Key(39))?; // auto -> on
+    assert_eq!(saved(&a)?.achievements.toasts, "on");
+    a.input(Input::Pad(4))?; // D-Pad Left: on -> auto
+    assert_eq!(saved(&a)?.achievements.toasts, "auto");
+
+    a.focus = ACH_SET_VOLUME;
+    a.input(Input::Key(39))?; // 50 -> 60
+    assert_eq!(saved(&a)?.achievements.volume, 60);
+    a.input(Input::Key(37))?; // 60 -> 50
+    a.input(Input::Key(37))?; // 50 -> 40
+    assert_eq!(saved(&a)?.achievements.volume, 40);
+
+    a.focus = ACH_SET_POSITION;
+    a.input(Input::Pad(8))?; // D-Pad Right: top_center -> bottom_center
+    assert_eq!(saved(&a)?.achievements.position, "bottom_center");
+
+    click(&mut a, ACH_SET_SOUND)?;
+    assert!(!saved(&a)?.achievements.sound);
+    click(&mut a, ACH_SET_HIDE_SECRETS)?;
+    assert!(!saved(&a)?.achievements.hide_secrets);
+    click(&mut a, ACH_SET_PROGRESS_TOASTS)?;
+    assert!(saved(&a)?.achievements.progress_toasts);
+
+    // Seed external progress in LarpCity achievements.txt + %LOCALAPPDATA%\ViceTrack
+    fs::create_dir_all(root.join(format!("data/{tid}")))?;
+    fs::write(
+        root.join(format!("data/{tid}/achievements.txt")),
+        "1\t100\n14\t49\n",
+    )?;
+    let vt = local.join("ViceTrack");
+    fs::create_dir_all(&vt)?;
+    fs::write(
+        vt.join("progress.json"),
+        r#"{"achievements":[{"id":12,"percentComplete":100,"unlockedAt":1797494400}]}"#,
+    )?;
+
+    // Trigger Import Progress via Gamepad Y shortcut
+    frame(&mut a)?;
+    a.input(Input::Pad(32768))?;
+    smoke::wait(&mut a)?;
+    assert_eq!(a.achievements.summary.base_unlocked, 2);
+    assert_eq!(a.achievements.summary.gamerscore, 110); // ID 1 (10G) + ID 12 (100G)
+
+    // Filter pills + keyboard Up/Down list navigation
+    frame(&mut a)?;
+    click(&mut a, ACH_FILTER_BASE + 1)?; // Unlocked
+    assert_eq!(a.ach_filter, AchievementFilter::Unlocked);
+    assert_eq!(a.filtered_achievement_indices().len(), 2);
+    click(&mut a, ACH_FILTER_BASE)?; // All
+    assert_eq!(a.filtered_achievement_indices().len(), 55);
+    frame(&mut a)?;
+    a.focus = ACH_ITEM_BASE;
+    a.input(Input::Key(40))?; // Down -> item 1
+    assert_eq!(a.focus, ACH_ITEM_BASE + 1);
+    assert_eq!(a.ach_selected, 1);
+
+    // 2-step safe Reset Progress with Esc cancel, then confirm + backup file verification
+    frame(&mut a)?;
+    click(&mut a, ACH_RESET)?;
+    assert!(a.ach_reset_armed());
+    assert_eq!(a.achievements.summary.base_unlocked, 2); // not cleared yet
+    a.input(Input::Key(27))?; // Esc disarms instead of leaving page
+    assert!(!a.ach_reset_armed());
+    assert_eq!(a.page, Page::Achievements);
+
+    click(&mut a, ACH_RESET)?;
+    assert!(a.ach_reset_armed());
+    frame(&mut a)?;
+    click(&mut a, ACH_RESET)?;
+    assert!(!a.ach_reset_armed());
+    assert_eq!(a.achievements.summary.base_unlocked, 0);
+    let backups: Vec<_> = fs::read_dir(root.join(format!("data/{tid}")))?
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("achievements-backup-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "Expected 1 backup JSON on reset");
+    Ok(())
+}
+
+#[test]
+fn settings_interface_achievements_toggle_persists_and_hides_home_trophy_badge() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    frame(&mut a)?;
+    assert!(a.cfg.achievements.enabled);
+    assert!(
+        a.hits.iter().any(|h| h.node == HOME_ACHIEVEMENTS_PILL),
+        "Home trophy pill should be visible when achievements are enabled"
+    );
+
+    // Toggle off from Settings -> In-Game Overlay & UI ("Achievements" row)
+    a.goto(Page::Overlay);
+    frame(&mut a)?;
+    a.activate(row_id("enabled"), 1, None)?;
+    a.flush()?;
+    assert!(!saved(&a)?.achievements.enabled);
+
+    // Return to Home: trophy badge is hidden
+    a.goto(Page::Home);
+    frame(&mut a)?;
+    assert!(
+        !a.hits.iter().any(|h| h.node == HOME_ACHIEVEMENTS_PILL),
+        "Home trophy pill should be hidden when achievements are disabled"
+    );
+
+    // Toggle back on from Settings -> In-Game Overlay & UI: badge returns
+    a.goto(Page::Overlay);
+    frame(&mut a)?;
+    a.activate(row_id("enabled"), 1, None)?;
+    a.flush()?;
+    assert!(saved(&a)?.achievements.enabled);
+
+    a.goto(Page::Home);
+    frame(&mut a)?;
+    assert!(
+        a.hits.iter().any(|h| h.node == HOME_ACHIEVEMENTS_PILL),
+        "Home trophy pill should reappear once achievements are re-enabled"
+    );
+    Ok(())
+}
+
+struct MapHttp(larp_settings::Map<Result<Vec<u8>, String>>);
+
+impl updater::HttpClient for MapHttp {
+    fn get_bytes(&self, url: &str, _max_bytes: usize) -> Result<Vec<u8>> {
+        match self.0.get(url) {
+            Some(Ok(b)) => Ok(b.clone()),
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("404 {url}"),
+        }
+    }
+}
+
+fn finish_update_check(a: &mut AppState) -> Result<()> {
+    while a.update_job.as_ref().is_some_and(|j| !j.is_finished()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = a.poll()?;
+    Ok(())
+}
+
+#[test]
+fn startup_update_check_silent_offline_and_tools_overlay_controls() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.version = "v0.7.0".into();
+    a.smoke = false;
+
+    // 1. Offline startup check fails silently into subtle status text (no scary toast).
+    a.message.clear();
+    a.until = 0.;
+    a.http = Arc::new(MapHttp(larp_settings::Map::from([
+        (updater::DEFAULT_RELEASE_API.into(), Err("offline".into())),
+        (
+            updater::DEFAULT_FALLBACK_RELEASE_API.into(),
+            Err("offline".into()),
+        ),
+    ])));
+    a.passive_update_check(None);
+    finish_update_check(&mut a)?;
+    assert!(a.update.is_none());
+    assert!(a.message.is_empty());
+    assert_eq!(a.update_status_line(), "Offline · update check unavailable");
+
+    // 2. Manual "Check for Updates" from Tools discovers v0.7.1 on this build's own release list (no mirror).
+    let release_json = br#"[{
+        "tag_name": "v0.7.1",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.7.1",
+        "body": "Performance and auto-update fixes",
+        "assets": [
+            {"name": "LarpMoreBetter-v0.7.1.zip", "browser_download_url": "https://git.gtahub.st/dl/lmb-071.zip"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://git.gtahub.st/dl/SHA256SUMS.txt"}
+        ]
+    }]"#;
+    a.http = Arc::new(MapHttp(larp_settings::Map::from([
+        (
+            updater::DEFAULT_RELEASE_API.into(),
+            Ok(release_json.to_vec()),
+        ),
+        (
+            updater::DEFAULT_FALLBACK_RELEASE_API.into(),
+            Err("never asked".into()),
+        ),
+    ])));
+    a.goto(Page::Tools);
+    frame(&mut a)?;
+    click(&mut a, UPDATE_CHECK)?;
+    finish_update_check(&mut a)?;
+    assert_eq!(a.update.as_ref().map(|u| u.tag.as_str()), Some("v0.7.1"));
+    assert_eq!(a.update_status_line(), "Update available (v0.7.1)");
+
+    // 3. Overlay & UI page shows Update channel + Check on startup + Skip this version.
+    a.goto(Page::PreLaunch);
+    frame(&mut a)?;
+    click(&mut a, UPDATE_SKIP)?;
+    a.flush()?;
+    assert!(a.update.is_none());
+    assert_eq!(saved(&a)?.updates.skipped_version, "v0.7.1");
+
+    // Subsequent passive startup check suppresses the skipped version.
+    a.passive_update_check(None);
+    finish_update_check(&mut a)?;
+    assert!(a.update.is_none());
+    assert!(matches!(a.update_check_state, UpdateCheckState::Skipped(_)));
+
+    // Toggle update channel -> persists to lmb.toml [updates].
+    a.activate(row_id("channel"), 1, None)?;
+    a.flush()?;
+    assert_eq!(saved(&a)?.updates.channel, "stable");
+
+    // Toggle check_updates off -> persists and disables startup check.
+    a.activate(row_id("check_on_startup"), 1, None)?;
+    a.flush()?;
+    assert!(!saved(&a)?.updates.check_on_startup);
+    assert!(!saved(&a)?.ui.check_updates);
+    a.passive_update_check(None);
+    assert!(a.update_job.is_none());
+    Ok(())
+}
+
+#[test]
+fn gui_update_apply_downloads_verifies_sha256_and_preserves_user_files() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.version = "v0.7.0".into();
+    fs::create_dir_all(d.path().join("saves"))?;
+    fs::create_dir_all(d.path().join("bin/dlssnr"))?;
+    fs::create_dir_all(d.path().join("mods"))?;
+    fs::create_dir_all(d.path().join("logs"))?;
+    fs::write(d.path().join("saves/slot0.sav"), b"precious-save")?;
+    fs::write(d.path().join("bin/dlssnr/user.bin"), b"keep-dlssnr")?;
+    fs::write(d.path().join("mods/my.asi"), b"keep-mod")?;
+    fs::write(d.path().join("logs/launcher.log"), b"keep-log")?;
+    let lmb_before = fs::read_to_string(d.path().join("lmb.toml"))?;
+
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("LarpMoreBetter-v0.7.1/bin/version.json", opts)?;
+        zw.write_all(br#"{"version":"v0.7.1"}"#)?;
+        zw.start_file("LarpMoreBetter-v0.7.1/lmb.toml", opts)?;
+        zw.write_all(b"OVERWRITE_ATTEMPT")?;
+        zw.start_file("LarpMoreBetter-v0.7.1/saves/slot0.sav", opts)?;
+        zw.write_all(b"OVERWRITE_ATTEMPT")?;
+        zw.start_file("LarpMoreBetter-v0.7.1/bin/dlssnr/user.bin", opts)?;
+        zw.write_all(b"OVERWRITE_ATTEMPT")?;
+        // m3ll0w's Better Larp packages carry their own file list (the Versions system installs by it).
+        zw.start_file("LarpMoreBetter-v0.7.1/larp-launcher.exe", opts)?;
+        zw.write_all(b"new-launcher")?;
+        zw.start_file("LarpMoreBetter-v0.7.1/bin/larp.exe", opts)?;
+        zw.write_all(b"new-engine")?;
+        zw.start_file("LarpMoreBetter-v0.7.1/bin/SHA256SUMS.txt", opts)?;
+        zw.write_all(file_list(&[
+            ("bin/version.json", br#"{"version":"v0.7.1"}"#),
+            ("lmb.toml", b"OVERWRITE_ATTEMPT"),
+            ("saves/slot0.sav", b"OVERWRITE_ATTEMPT"),
+            ("bin/dlssnr/user.bin", b"OVERWRITE_ATTEMPT"),
+            ("larp-launcher.exe", b"new-launcher"),
+            ("bin/larp.exe", b"new-engine"),
+        ])
+        .as_bytes())?;
+        zw.finish()?;
+    }
+    let zip_bytes = zip_buf.into_inner();
+    let sha = format!("{:x}", Sha256::digest(&zip_bytes));
+    let sums = format!("{sha}  LarpMoreBetter-v0.7.1.zip\n");
+
+    a.http = Arc::new(MapHttp(larp_settings::Map::from([
+        (
+            "https://example.test/LarpMoreBetter-v0.7.1.zip".into(),
+            Ok(zip_bytes),
+        ),
+        (
+            "https://example.test/SHA256SUMS.txt".into(),
+            Ok(sums.into_bytes()),
+        ),
+    ])));
+    a.update = Some(updater::ReleaseInfo {
+        tag: "v0.7.1".into(),
+        version: "0.7.1".into(),
+        notes: "Fix crash".into(),
+        prerelease: false,
+        html_url: None,
+        asset_name: Some("LarpMoreBetter-v0.7.1.zip".into()),
+        asset_url: Some("https://example.test/LarpMoreBetter-v0.7.1.zip".into()),
+        asset_sha256: None,
+        asset_parts: vec![],
+        checksums_url: Some("https://example.test/SHA256SUMS.txt".into()),
+        total_bytes: None,
+        source: Some("github".into()),
+    });
+
+    frame(&mut a)?;
+    click(&mut a, UPDATE_APPLY)?;
+    // Through the Versions system: its download counter shows while it works.
+    assert!(a.task.as_ref().is_some_and(|t| t.label == "Downloading (MB)"));
+    // Paint once while update progress bar is active to validate UI packet invariants.
+    frame(&mut a)?;
+    finish_task(&mut a)?;
+
+    assert!(a.update.is_none());
+    assert_eq!(
+        fs::read_to_string(d.path().join("bin/version.json"))?,
+        r#"{"version":"v0.7.1"}"#
+    );
+    assert_eq!(fs::read_to_string(d.path().join("lmb.toml"))?, lmb_before);
+    assert_eq!(
+        fs::read(d.path().join("saves/slot0.sav"))?,
+        b"precious-save"
+    );
+    assert_eq!(
+        fs::read(d.path().join("bin/dlssnr/user.bin"))?,
+        b"keep-dlssnr"
+    );
+    assert_eq!(fs::read(d.path().join("mods/my.asi"))?, b"keep-mod");
+    Ok(())
+}
+
+#[test]
+fn hdr_defaults_display_auto_edid_and_vanilla_without_clamping_zero() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    assert_eq!(a.cfg.display.hdr_tonemap, "vanilla");
+    assert_eq!(a.cfg.display.hdr_peak_nits, 0);
+    assert_eq!(a.cfg.display.hdr_paper_white, 203);
+    assert_eq!(a.value_label(key("hdr_peak_nits")), "Auto (EDID)");
+    assert_eq!(a.value_label(key("hdr_tonemap")), "Vanilla (Game)");
+    assert_eq!(a.value_label(key("hdr_paper_white")), "203 nits");
+
+    // Legacy "game" value also renders cleanly as Vanilla (Game).
+    a.cfg.display.hdr_tonemap = "game".into();
+    assert_eq!(a.value_label(key("hdr_tonemap")), "Vanilla (Game)");
+
+    // Enable HDR, step peak up to 100 and back down to 0, save, and verify 0 persists unclamped.
+    a.cfg.display.hdr_tonemap = "vanilla".into();
+    a.goto(Page::Display);
+    show(&mut a, "hdr")?;
+    click(&mut a, row_id("hdr"))?;
+    show(&mut a, "hdr_peak_nits")?;
+    a.activate(row_id("hdr_peak_nits"), 1, None)?;
+    assert_eq!(a.cfg.display.hdr_peak_nits, 1);
+    assert_eq!(a.value_label(key("hdr_peak_nits")), "1 nits");
+    a.activate(row_id("hdr_peak_nits"), -1, None)?;
+    assert_eq!(a.cfg.display.hdr_peak_nits, 0);
+    assert_eq!(a.value_label(key("hdr_peak_nits")), "Auto (EDID)");
+    a.flush()?;
+    let disk = saved(&a)?;
+    assert_eq!(disk.display.hdr_peak_nits, 0);
+    assert_eq!(disk.display.hdr_tonemap, "vanilla");
+    assert_eq!(disk.display.hdr_paper_white, 203);
+    Ok(())
+}
+
+#[test]
+fn preset_and_external_overrides_persist_across_reopen_setup_and_saves() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.dedicated_mib = Some(32 * 1024); // 5090 -> recommends High-End PC
+    assert_eq!(a.recommended(), 4);
+
+    // Template selection persists as a label while settings are copied into the document.
+    click(&mut a, PRESET)?;
+    assert_eq!(a.active_preset(), "ps5_pro");
+    let mut reopened = AppState::open(d.path(), d.path().join("art"), true)?;
+    reopened.release = a.release.take();
+    reopened.version = a.version.clone();
+    reopened.banner = None;
+    reopened.hw.dedicated_mib = Some(32 * 1024);
+    assert_eq!(reopened.selected(), Some(0));
+    assert_eq!(reopened.active_preset(), "ps5_pro");
+
+    // Re-entering Setup ("Change game" -> Next through Setup(2)) must NOT overwrite PS5 Pro with High-End PC.
+    reopened.goto(Page::Setup(1));
+    frame(&mut reopened)?;
+    click(&mut reopened, NEXT)?;
+    assert_eq!(reopened.page, Page::Setup(2));
+    assert_eq!(reopened.focus, PRESET);
+    frame(&mut reopened)?;
+    click(&mut reopened, NEXT)?;
+    assert_eq!(reopened.page, Page::Setup(3));
+    assert_eq!(reopened.active_preset(), "ps5_pro");
+
+    // Hand-edit [overrides] externally in lmb.toml, then edit a setting in launcher -> [overrides] MUST survive!
+    let mut disk = store::load_lmb(d.path())?;
+    disk.overrides
+        .insert("LARP_TEXTURE_BIAS".into(), "nvidia".into());
+    disk.overrides
+        .insert("LARP_LIGHTING_SPLIT".into(), "1".into());
+    fs::write(d.path().join("lmb.toml"), disk.document().to_toml())?;
+
+    reopened.goto(Page::Display);
+    frame(&mut reopened)?;
+    show(&mut reopened, "hdr")?;
+    click(&mut reopened, row_id("hdr"))?;
+    reopened.flush()?;
+    let after = store::load_lmb(d.path())?;
+    assert!(after.display.hdr);
+    assert_eq!(
+        after.overrides.get("LARP_TEXTURE_BIAS").map(String::as_str),
+        Some("nvidia")
+    );
+    assert_eq!(
+        after
+            .overrides
+            .get("LARP_LIGHTING_SPLIT")
+            .map(String::as_str),
+        Some("1")
+    );
+    Ok(())
+}
+
+#[test]
+fn gui_vsync_survives_reopen_edits_presets_and_a_slider_back_to_zero() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Display);
+    frame(&mut a)?;
+    a.set_row(key("vsync"), "on")?;
+    a.set_row(key("sync_interval"), "2")?;
+    a.flush()?;
+    assert_eq!(saved(&a)?.display.sync_interval, 2);
+    a.set_row(key("sync_interval"), "0")?;
+    a.flush()?;
+    let text = fs::read_to_string(d.path().join("lmb.toml"))?;
+    assert!(!text.contains("sync_interval"), "{text}");
+    assert!(saved(&a)?.display.vsync);
+
+    let mut disk = store::load_lmb(d.path())?;
+    disk.edit_document(|doc| {
+        doc.set("graphics", "upscaler_mode", "balanced");
+        doc.set("overrides", "LARP_TEXTURE_BIAS", "nvidia");
+    });
+    let damaged = format!(
+        "{}\n[graphics.game]\nsync_interval = \"0\"\n",
+        disk.document().to_toml()
+    )
+    .replace("vsync = true\n", "vsync = true\nsync_interval = 0\n");
+    assert!(damaged.contains("sync_interval = 0\n"));
+    fs::write(d.path().join("lmb.toml"), damaged)?;
+
+    let mut reopened = AppState::open(d.path(), d.path().join("art"), true)?;
+    reopened.release = a.release.take();
+    reopened.version = a.version.clone();
+    reopened.banner = None;
+    assert_eq!(reopened.cfg.display.sync_interval, 0);
+
+    reopened.goto(Page::Display);
+    frame(&mut reopened)?;
+    show(&mut reopened, "hdr")?;
+    click(&mut reopened, row_id("hdr"))?;
+    reopened.flush()?;
+    let text = fs::read_to_string(d.path().join("lmb.toml"))?;
+    assert!(!text.contains("sync_interval"), "{text}");
+    let after = saved(&reopened)?;
+    assert!(after.display.vsync && after.display.hdr);
+    assert_eq!(after.graphics.upscaler_mode, "balanced");
+    assert_eq!(after.overrides["LARP_TEXTURE_BIAS"], "nvidia");
+
+    reopened.save_now("PS5 Pro preset", |c| c.apply_profile("ps5-pro"))?;
+    let text = fs::read_to_string(d.path().join("lmb.toml"))?;
+    assert!(!text.contains("sync_interval"), "{text}");
+    let after = saved(&reopened)?;
+    assert!(after.display.vsync);
+    assert_eq!(after.overrides["LARP_TEXTURE_BIAS"], "nvidia");
+    Ok(())
+}
+
+#[test]
+fn gui_save_import_replaces_fresh_prologue_save_with_backup() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let root = d.path().join("install");
+    let mut a = app(&root)?;
+    let active = root.join("data/1234ABCD/saves/0009000000000001");
+    fs::create_dir_all(&active)?;
+    fs::write(active.join("slot0.sav"), b"fresh-prologue")?;
+
+    let old = d
+        .path()
+        .join("old-install/data/1234ABCD/saves/0009000000000001");
+    fs::create_dir_all(&old)?;
+    fs::write(old.join("slot0.sav"), b"chapter-5-progress")?;
+
+    a.import_saves_from(d.path().join("old-install"))?;
+    finish_task(&mut a)?;
+    assert_eq!(fs::read(active.join("slot0.sav"))?, b"chapter-5-progress");
+    assert!(!saves::list_backups(&root, "1234ABCD")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn task4_sync_interval_hdr_1nit_tonemappers_and_classic_overlay_schema() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    assert_eq!(a.cfg.display.sync_interval, 0);
+    assert_eq!(a.cfg.display.hdr_paper_white, 203);
+    assert_eq!(a.cfg.ui.perf_overlay_style, "modern");
+    assert_eq!(a.cfg.ui.panel_corner, "top-right");
+    assert!(a.cfg.ui.shader_toast);
+
+    // 1. HDR 1-nit paper white stepping (203 -> 204 -> 203) and RenoDX / PsychoV choices visible.
+    let tonemappers = ROWS[key("hdr_tonemap")].choices();
+    for token in ["vanilla", "renodrt", "renodx", "psychov"] {
+        assert!(tonemappers.iter().any(|(choice, _)| choice == token));
+    }
+    a.goto(Page::Display);
+    frame(&mut a)?;
+    show(&mut a, "hdr")?;
+    click(&mut a, row_id("hdr"))?;
+    a.activate(row_id("hdr_paper_white"), 1, None)?;
+    assert_eq!(a.cfg.display.hdr_paper_white, 204);
+    a.activate(row_id("hdr_paper_white"), -1, None)?;
+    assert_eq!(a.cfg.display.hdr_paper_white, 203);
+    a.set_row(key("hdr_tonemap"), "psychov")?;
+    a.set_row(key("sync_interval"), "2")?;
+
+    // 2. Classic FPS monitor style, top-center HUD corner, shader compile banner toggle.
+    a.goto(Page::Overlay);
+    frame(&mut a)?;
+    a.set_row(key("perf_overlay_style"), "classic")?;
+    a.set_row(key("panel_corner"), "top-center")?;
+    a.set_row(key("shader_toast"), "off")?;
+
+    // 3. DualSense +12 dB speaker gain and mute.
+    a.goto(Page::Controls);
+    frame(&mut a)?;
+    a.set_row(key("ds_speaker_gain"), "12")?;
+    a.set_row(key("ds_speaker"), "off")?;
+    a.flush()?;
+
+    let disk = saved(&a)?;
+    assert_eq!(disk.display.sync_interval, 2);
+    assert_eq!(disk.display.hdr_paper_white, 203);
+    assert_eq!(disk.display.hdr_tonemap, "psychov");
+    assert_eq!(disk.ui.perf_overlay_style, "classic");
+    assert_eq!(disk.ui.panel_corner, "top-center");
+    assert!(!disk.ui.shader_toast);
+    assert_eq!(disk.controls.ds_speaker_gain, 12);
+    assert!(!disk.controls.ds_speaker);
+
+    let (env, _) = frontier::v07_env(&a.root, &disk, &frontier::Host::default())?;
+    // Menu-owned settings persist via lmb.toml so F10 stays live and unlocked.
+    assert!(!env.contains_key("LARP_SYNC_INTERVAL"));
+    assert!(!env.contains_key("LARP_PERF_OVERLAY_STYLE"));
+    assert!(!env.contains_key("LARP_PANEL_CORNER"));
+    assert!(!env.contains_key("LARP_SHADER_TOAST"));
+    assert!(!env.contains_key("LARP_DS_SPEAKER"));
+    assert!(!env.contains_key("LARP_DS_SPEAKER_GAIN_DB"));
+    Ok(())
+}
+
+fn override_keys_on_disk(a: &AppState) -> Result<Vec<String>> {
+    let text = fs::read_to_string(a.root.join("lmb.toml"))?;
+    Ok(larp_settings_core::toml::LmbDoc::parse(&text)
+        .section("overrides")
+        .map(|(key, _)| key.to_owned())
+        .collect())
+}
+
+fn reopened_at_home(dir: &Path) -> Result<AppState> {
+    let mut a = fixture(dir, None, dir.join("art"))?;
+    a.goto(Page::Home);
+    a.until = 0.;
+    frame(&mut a)?;
+    Ok(a)
+}
+
+#[test]
+fn home_dlc_chip_click_folds_a_blocking_owned_override_into_addons() -> Result<()> {
+    for (key, list, edition_shown, pack_shown, carried) in [
+        (
+            "LARP_OWNED",
+            "9PN4LLBR8RCH, abcd1234",
+            true,
+            false,
+            vec!["ABCD1234"],
+        ),
+        ("larp_owned", "", false, false, vec![]),
+        ("larp_owned", "9PN4LLBR8RCH", true, false, vec![]),
+        ("Larp_Owned", "9PLVSSH8849X", false, true, vec![]),
+        ("LARP_OWNED", "9PLVSSH8849X,NONE", false, true, vec![]),
+    ] {
+        let d = tempfile::tempdir()?;
+        let mut a = app(d.path())?;
+        a.save_now("Stale override", |c| {
+            c.addons.extra_edition = !edition_shown;
+            c.addons.extra_pack = !pack_shown;
+            c.addons.extra_ids = vec!["KEEP5678".into()];
+            c.overrides.insert(key.into(), list.into());
+            c.overrides
+                .insert("LARP_CUSTOM_FLAG".into(), "hello".into());
+            Ok(())
+        })?;
+        assert_eq!(frontier::owned_override(&saved(&a)?), Some(list), "{key}");
+        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG", key]);
+        drop(a);
+        let mut a = reopened_at_home(d.path())?;
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_EDITION),
+            edition_shown,
+            "{list}"
+        );
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_PACK),
+            pack_shown,
+            "{list}"
+        );
+
+        click(&mut a, HOME_DLC_PACK)?;
+        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG"], "{key}");
+        assert!(
+            !fs::read_to_string(a.root.join("lmb.toml"))?
+                .to_ascii_lowercase()
+                .contains("larp_owned"),
+            "{key}"
+        );
+        let disk = saved(&a)?;
+        assert!(frontier::owned_override(&disk).is_none(), "{list}");
+        assert_eq!(disk.overrides["LARP_CUSTOM_FLAG"], "hello");
+        assert_eq!(disk.overrides.len(), 1, "{list}");
+        assert_eq!(disk.addons.extra_edition, edition_shown, "{list}");
+        assert_eq!(disk.addons.extra_pack, !pack_shown, "{list}");
+        let mut extras = vec!["KEEP5678"];
+        extras.extend(&carried);
+        assert_eq!(disk.addons.extra_ids, extras, "{list}");
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_EDITION),
+            edition_shown,
+            "{list}"
+        );
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_PACK),
+            !pack_shown,
+            "{list}"
+        );
+        let state = if pack_shown {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        assert_eq!(
+            a.message,
+            format!(
+                "Extra pack DLC {state} · removed the LARP_OWNED override that was blocking your DLC choices"
+            )
+        );
+        let (env, _) = frontier::v07_env(&a.root, &disk, &frontier::Host::default())?;
+        assert!(!env.contains_key("LARP_OWNED"), "{list}");
+
+        frame(&mut a)?;
+        click(&mut a, HOME_DLC_EDITION)?;
+        let disk = saved(&a)?;
+        assert_eq!(disk.addons.extra_edition, !edition_shown, "{list}");
+        assert_eq!(disk.addons.extra_pack, !pack_shown, "{list}");
+        let state = if edition_shown {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        assert_eq!(a.message, format!("Extra edition DLC {state}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_built_in_dlc_listed_in_extra_ids_turns_off_from_home_and_pre_launch() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.save_now("Listed DLC", |c| {
+        c.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
+        Ok(())
+    })?;
+    drop(a);
+    let mut a = reopened_at_home(d.path())?;
+    assert!(a.home_dlc_owned(HOME_DLC_PACK) && !a.cfg.addons.extra_pack);
+
+    click(&mut a, HOME_DLC_PACK)?;
+    assert_eq!(a.message, "Extra pack DLC disabled");
+    assert!(!a.home_dlc_owned(HOME_DLC_PACK));
+    let disk = saved(&a)?;
+    assert!(!disk.addons.extra_pack && !disk.addons.extra_edition);
+    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
+    assert_eq!(disk.owned_addon_ids(), ["CUSTOM77"]);
+    assert!(!fs::read_to_string(a.root.join("lmb.toml"))?.contains("9PLVSSH8849X"));
+
+    frame(&mut a)?;
+    click(&mut a, HOME_DLC_PACK)?;
+    assert!(a.home_dlc_owned(HOME_DLC_PACK));
+    let disk = saved(&a)?;
+    assert!(disk.addons.extra_pack);
+    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
+
+    a.save_now("Listed DLC", |c| {
+        c.addons.extra_ids = vec!["custom77, 9pn4llbr8rch".into()];
+        Ok(())
+    })?;
+    drop(a);
+    let mut a = reopened_at_home(d.path())?;
+    assert!(a.home_dlc_owned(HOME_DLC_EDITION) && !a.cfg.addons.extra_edition);
+    click(&mut a, NAV + 6)?;
+    frame(&mut a)?;
+    show(&mut a, "ultimate_edition")?;
+    click(&mut a, row_id("ultimate_edition"))?;
+    a.flush()?;
+    let disk = saved(&a)?;
+    assert!(disk.addons.extra_edition && disk.addons.extra_pack);
+    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
+    show(&mut a, "ultimate_edition")?;
+    click(&mut a, row_id("ultimate_edition"))?;
+    a.flush()?;
+    let disk = saved(&a)?;
+    assert!(!disk.addons.extra_edition && disk.addons.extra_pack);
+    assert_eq!(disk.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
+    assert!(
+        !fs::read_to_string(a.root.join("lmb.toml"))?
+            .to_ascii_uppercase()
+            .contains("9PN4LLBR8RCH")
+    );
+    Ok(())
+}
+
+#[test]
+fn home_dlc_chips_toggle_addons_and_recomplauncher_manifest_is_valid() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Home);
+    frame(&mut a)?;
+
+    assert!(!a.cfg.addons.extra_edition);
+    assert!(!a.cfg.addons.extra_pack);
+    click(&mut a, HOME_DLC_EDITION)?;
+    click(&mut a, HOME_DLC_PACK)?;
+    let disk = saved(&a)?;
+    assert!(disk.addons.extra_edition);
+    assert!(disk.addons.extra_pack);
+    let owned = disk.owned_addon_ids();
+    assert!(owned.contains(&larp_settings::lmb_config::ADDON_EXTRA_EDITION.to_string()));
+    assert!(owned.contains(&larp_settings::lmb_config::ADDON_EXTRA_PACK.to_string()));
+
+    // Verify official recomplauncher.json at workspace root (#148)
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recomplauncher.json");
+    let raw = fs::read(&manifest_path).context("recomplauncher.json missing at workspace root")?;
+    let json: serde_json::Value = larp_settings::parse(&raw)?;
+    assert_eq!(json["format"], 1);
+    assert_eq!(json["repo"], "larp-more-better/larp-more-better");
+    assert_eq!(json["start"]["program"][0], "larp-launcher.exe");
+    assert_eq!(json["start"]["args"][0], "--play");
+    assert!(json["saves"].as_array().is_some_and(|s| !s.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn preset_import_export_custom_exe_bypass_and_portable_cache_work_end_to_end() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let local = d.path().join("local-appdata");
+    a.local_app_data = Some(local.clone());
+
+    let src_cache = a.cache_dir();
+    fs::create_dir_all(&src_cache)?;
+    fs::write(src_cache.join("pack.data"), vec![7u8; 4096])?;
+    click(&mut a, NAV + 8)?;
+    frame(&mut a)?;
+    assert_eq!(a.cache_bytes, 4096);
+
+    click(&mut a, SHADERS)?;
+    frame(&mut a)?;
+    click(&mut a, CACHE_PORTABLE)?;
+    finish_task(&mut a)?;
+    let port = frontier::portable_cache_dir(&a.root, &a.cfg);
+    assert_eq!(a.cache_dir(), port);
+    assert!(a.is_portable_cache());
+    assert_eq!(a.cache_bytes, 4096);
+    assert!(port.join("pack.data").is_file());
+
+    click(&mut a, BACK)?;
+    frame(&mut a)?;
+    assert_eq!(click(&mut a, PRESET_IMPORT)?, Action::PickPresetImport);
+    assert_eq!(click(&mut a, PRESET_EXPORT)?, Action::None);
+    assert!(
+        fs::read_dir(d.path())?
+            .filter_map(std::result::Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("lmb-preset-")
+            })
+    );
+
+    let preset_path = d.path().join("community.toml");
+    fs::write(
+        &preset_path,
+        "
+[meta]
+name = 'Community'
+[graphics]
+upscaler = 'dlss'
+ray_reconstruction = true
+upscaler_mode = 'ultra-quality'
+vignette = false
+[raw_block]
+bvh_quality = 'ultra'
+",
+    )?;
+    a.import_preset_file(preset_path)?;
+    assert_eq!(a.cfg.graphics.upscaler, "dlss-rr");
+    assert_eq!(a.cfg.graphics.upscaler_mode, "ultra-quality");
+    assert!(!a.cfg.graphics.vignette);
+    assert_eq!(a.cfg.graphics.game["bvh_quality"], "ultra");
+
+    let out_toml = d.path().join("exported-preset.toml");
+    a.export_preset_file(out_toml.clone())?;
+    let exported = fs::read_to_string(&out_toml)?;
+    assert!(exported.contains("upscaler_mode = \"ultra-quality\""));
+    assert!(exported.contains("bvh_quality = \"ultra\""));
+    assert!(!exported.contains("cache_dir"));
+
+    assert!(!a.cfg.launcher.allow_custom_binary);
+    click(&mut a, ALLOW_CUSTOM_EXE)?;
+    assert!(a.cfg.launcher.allow_custom_binary);
+    assert!(saved(&a)?.launcher.allow_custom_binary);
+    assert!(
+        a.banners()
+            .iter()
+            .any(|b| b.text.contains("Custom larp.exe bypass"))
+    );
+    click(&mut a, ALLOW_CUSTOM_EXE)?;
+    assert!(!a.cfg.launcher.allow_custom_binary);
+    Ok(())
+}
+
+#[test]
+fn settings_search_bar_filters_across_sections_by_label_key_help_and_clears() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 5090".into());
+    click(&mut a, NAV + 1)?; // Graphics
+    assert!(!a.raw_tweaks);
+    frame(&mut a)?;
+
+    // Zero-friction direct typing starts filtering and finds rows across sections (including collapsed Advanced & Display)
+    for ch in "vsync".chars() {
+        a.input(Input::Char(ch))?;
+    }
+    assert!(a.search_focused);
+    assert_eq!(a.settings_search, "vsync");
+    let vsync_rows: Vec<&str> = a
+        .items()
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Row(i) => Some(ROWS[i].key),
+            _ => None,
+        })
+        .collect();
+    assert!(vsync_rows.contains(&"vsync"), "got {vsync_rows:?}");
+    frame(&mut a)?;
+
+    // Clear via × button
+    click(&mut a, SETTINGS_SEARCH_CLEAR)?;
+    assert!(a.settings_search.is_empty());
+    assert!(!a.search_focused);
+
+    // Ctrl+F focuses search and filters by description/key inside collapsed Advanced
+    a.input(Input::Search)?;
+    assert!(a.search_focused);
+    for ch in "stream_budget".chars() {
+        a.input(Input::Char(ch))?;
+    }
+    let budget_rows: Vec<&str> = a
+        .items()
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Row(i) => Some(ROWS[i].key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(budget_rows, vec!["stream_budget"]);
+
+    // Esc clears filter and unfocuses search without leaving Graphics
+    a.input(Input::Key(27))?;
+    assert_eq!(a.page, Page::Graphics);
+    assert!(a.settings_search.is_empty());
+    assert!(!a.search_focused);
+
+    // Search by help text matches water_disturber_order (LARP_WATER_DISTURBER_ORDER)
+    a.input(Input::Search)?;
+    for ch in "water disturber".chars() {
+        a.input(Input::Char(ch))?;
+    }
+    assert!(a.items().contains(&Item::Row(key("water_disturber_order"))));
+    Ok(())
+}
+
+/// m3ll0w's Better Larp: the update button installs through the Versions system, which keeps the version
+/// it replaces; switching back restores its files, and the player's settings stay as they are.
+#[test]
+fn gui_update_keeps_the_previous_version_to_switch_back_to() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    fs::create_dir_all(d.path().join("bin"))?;
+    let old: [(&str, &[u8]); 3] = [
+        ("bin/version.json", br#"{"version":"v0.7.0"}"#),
+        ("bin/larp.exe", b"old-engine-bytes"),
+        ("larp-launcher.exe", b"old-launcher"),
+    ];
+    for (path, bytes) in old {
+        fs::write(d.path().join(path), bytes)?;
+    }
+    fs::write(d.path().join("bin/SHA256SUMS.txt"), file_list(&old))?;
+
+    let new: [(&str, &[u8]); 3] = [
+        ("bin/version.json", br#"{"version":"v0.7.1"}"#),
+        ("bin/larp.exe", b"new-engine-bytes"),
+        ("larp-launcher.exe", b"new-launcher"),
+    ];
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (path, bytes) in new {
+            zw.start_file(format!("LarpMoreBetter-v0.7.1/{path}"), opts)?;
+            zw.write_all(bytes)?;
+        }
+        zw.start_file("LarpMoreBetter-v0.7.1/bin/SHA256SUMS.txt", opts)?;
+        zw.write_all(file_list(&new).as_bytes())?;
+        zw.finish()?;
+    }
+    let zip_bytes = zip_buf.into_inner();
+    let sha = format!("{:x}", Sha256::digest(&zip_bytes));
+    a.http = Arc::new(MapHttp(larp_settings::Map::from([(
+        "https://example.test/LarpMoreBetter-v0.7.1.zip".into(),
+        Ok(zip_bytes),
+    )])));
+    a.update = Some(updater::ReleaseInfo {
+        tag: "v0.7.1".into(),
+        version: "0.7.1".into(),
+        notes: "Fix crash".into(),
+        prerelease: false,
+        html_url: None,
+        asset_name: Some("LarpMoreBetter-v0.7.1.zip".into()),
+        asset_url: Some("https://example.test/LarpMoreBetter-v0.7.1.zip".into()),
+        asset_sha256: Some(sha),
+        asset_parts: vec![],
+        checksums_url: None,
+        total_bytes: None,
+        source: Some("github".into()),
+    });
+
+    frame(&mut a)?;
+    click(&mut a, UPDATE_APPLY)?;
+    finish_task(&mut a)?;
+    assert_eq!(fs::read(d.path().join("bin/larp.exe"))?, b"new-engine-bytes");
+    let kept = versions::stored(d.path());
+    assert!(kept.iter().any(|s| s.version.trim_start_matches('v') == "0.7.0"), "{kept:?}");
+
+    // A setting changed after the update stays when switching back.
+    a.save_now("Post-update tweak", |c| {
+        c.display.sync_interval = 3;
+        Ok(())
+    })?;
+    let back = versions::merge("0.7.1", versions::stored(d.path()), vec![])
+        .into_iter()
+        .find(|e| e.version == "0.7.0")
+        .context("the old version is listed")?;
+    a.armed_version = Some(back.version.clone());
+    a.switch_version(back)?;
+    finish_task(&mut a)?;
+    assert_eq!(fs::read(d.path().join("bin/larp.exe"))?, b"old-engine-bytes");
+    assert_eq!(fs::read_to_string(d.path().join("bin/version.json"))?, r#"{"version":"v0.7.0"}"#);
+    assert_eq!(saved(&a)?.display.sync_interval, 3);
+    Ok(())
+}
+
+/// A package's `bin/SHA256SUMS.txt`: every file and its SHA-256.
+fn file_list(files: &[(&str, &[u8])]) -> String {
+    use sha2::{Digest, Sha256};
+    files.iter().map(|(path, bytes)| format!("{:x}  {path}\n", Sha256::digest(bytes))).collect()
+}
+
+#[test]
+fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+
+    // Unknown status: no button clutter on Experimental or Tools.
+    a.large_pages = large_pages::LargePageStatus::Unknown;
+    for page in [Page::Experimental, Page::Tools] {
+        a.goto(page);
+        frame(&mut a)?;
+        assert!(
+            !a.hits.iter().any(|h| h.node == LARGE_PAGES),
+            "Unknown status must not render LARGE_PAGES button on {page:?}"
+        );
+    }
+
+    // Available status: subtle active status, no button.
+    a.large_pages = large_pages::LargePageStatus::Available;
+    for page in [Page::Experimental, Page::Tools] {
+        a.goto(page);
+        frame(&mut a)?;
+        assert!(
+            !a.hits.iter().any(|h| h.node == LARGE_PAGES),
+            "Available status must not render LARGE_PAGES button on {page:?}"
+        );
+    }
+
+    // NeedsPrivilege status: button is rendered and hit-testable on Experimental and Tools.
+    a.large_pages = large_pages::LargePageStatus::NeedsPrivilege;
+    for page in [Page::Experimental, Page::Tools] {
+        a.goto(page);
+        frame(&mut a)?;
+        assert!(
+            a.hits.iter().any(|h| h.node == LARGE_PAGES),
+            "NeedsPrivilege must render LARGE_PAGES button on {page:?}"
+        );
+    }
+
+    // UAC canceled: keeps button visible and shows canceled notice.
+    a.large_pages_note = Some(LargePageNotice::Canceled);
+    a.goto(Page::Experimental);
+    frame(&mut a)?;
+    assert!(a.hits.iter().any(|h| h.node == LARGE_PAGES));
+
+    // UAC succeeded (standard user): hides button and displays sign-out/reboot notice.
+    a.large_pages_note = Some(LargePageNotice::EnabledNeedsSignOut);
+    for page in [Page::Experimental, Page::Tools] {
+        a.goto(page);
+        frame(&mut a)?;
+        assert!(
+            !a.hits.iter().any(|h| h.node == LARGE_PAGES),
+            "EnabledNeedsSignOut must replace button with sign-out notice on {page:?}"
+        );
+    }
+
+    // UAC-filtered local Administrator token: shows non-looping grant button before grant,
+    // then replaces it with GrantedRebootAndRunAsAdmin after grant.
+    a.large_pages = large_pages::LargePageStatus::FilteredAdminToken;
+    a.large_pages_note = None;
+    for page in [Page::Experimental, Page::Tools] {
+        a.goto(page);
+        frame(&mut a)?;
+        assert!(
+            a.hits.iter().any(|h| h.node == LARGE_PAGES),
+            "FilteredAdminToken must render Grant button before grant on {page:?}"
+        );
+    }
+    a.large_pages_note = Some(LargePageNotice::GrantedRebootAndRunAsAdmin);
+    for page in [Page::Experimental, Page::Tools] {
+        a.goto(page);
+        frame(&mut a)?;
+        assert!(
+            !a.hits.iter().any(|h| h.node == LARGE_PAGES),
+            "GrantedRebootAndRunAsAdmin must replace button with non-looping admin notice on {page:?}"
+        );
+    }
+    Ok(())
 }

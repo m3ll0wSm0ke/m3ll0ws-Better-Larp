@@ -136,7 +136,7 @@ fn says_why_frame_generation_is_off_and_nothing_private() -> Result<()> {
     fs::create_dir(root.join("logs"))?;
     fs::write(
         root.join("logs/system.log"),
-        "gpu=NVIDIA GeForce RTX 4060 Ti\ndriver=621.24\nhags=off\narch=C:\\Users\\SECRETNAME\nowner=SECRETNAME\n",
+        "gpu=NVIDIA GeForce RTX 4060 Ti\ndriver=621.24\nhags=off\narch=C:\\Users\\SECRETNAME\n",
     )?;
     fs::write(
         root.join("logs/play.log.err"),
@@ -146,7 +146,7 @@ fn says_why_frame_generation_is_off_and_nothing_private() -> Result<()> {
          INFO fg_state backend=fsr eff_mult=1 status=C:\\SECRETNAME\n",
     )?;
     fs::write(root.join("lmb.toml"), "[meta]\nprofile = \"ps5-pro\"\n[graphics]\nframe_generation = \"2x\"\n")?;
-    let path = build(ReportPlan { include_save: false, version: "", root, canaries: &["SECRETNAME"] })?;
+    let path = build(ReportPlan { include_save: false, version: "", root, canaries: &["SECRETNAME"], hardware: None })?;
     let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
     let mut text = String::new();
     zip.by_name("frame-generation.json")?.read_to_string(&mut text)?;

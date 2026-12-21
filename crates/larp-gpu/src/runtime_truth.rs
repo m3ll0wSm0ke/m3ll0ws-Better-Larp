@@ -270,7 +270,6 @@ pub(crate) fn build_json(
 
     // 3. Live upscaler / FG / Reflex status & counters
     let sl_counts = crate::slfg::driving_counts();
-    let sk_counts = crate::skodar::driving_counts();
     let dlssfg_running = crate::dlssfg::running().map(|g| g.name());
     let xefg_status = crate::xefg::status();
     let _ = writeln!(out, "  \"upscaler_and_fg\": {{");
@@ -284,16 +283,9 @@ pub(crate) fn build_json(
     let _ = writeln!(out, "    \"dlssfg\": {{\"running\": {}, \"generated_each\": {}, \"skodar_asked\": {}, \"status\": \"{}\", \"counters\": {}}},",
         dlssfg_running.map_or_else(|| "null".to_owned(), |n| format!("\"{n}\"")),
         crate::dlssfg::generated_each(),
-        crate::dlssfg::skodar_asked(),
+        false,
         json_escape(&crate::dlssfg::status()),
         crate::dlssfg::counters_json(),
-    );
-    let _ = writeln!(out, "    \"skodar\": {{\"wanted\": {}, \"ready\": {}, \"generating\": {}, \"shown_each\": {}, \"driving_counts\": [{}, {}, {}, {}, {}]}},",
-        crate::skodar::wanted(),
-        crate::skodar::ready(),
-        crate::skodar::generating(),
-        crate::skodar::shown_each(),
-        sk_counts[0], sk_counts[1], sk_counts[2], sk_counts[3], sk_counts[4],
     );
     let _ = writeln!(out, "    \"slfg\": {{\"live\": {}, \"ready\": {}, \"is_on\": {}, \"shown_per_frame\": {}, \"status\": {}, \"driving_counts\": [{}, {}, {}, {}, {}]}},",
         crate::slfg::live(),

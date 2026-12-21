@@ -149,15 +149,88 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
+/// The multiplier asked for at startup (`LARP_XESS_FG`: 2 to 4; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        asked_from(
+            var("LARP_XESS_FG").as_deref(),
+            var("LARP_FRAME_GENERATOR").as_deref(),
+            var("LARP_FG_BACKEND").as_deref(),
+            var("LARP_FRAME_GENERATION").as_deref(),
+        )
+    })
+}
+
+fn asked_from(xess_fg: Option<&str>, generator: Option<&str>, backend: Option<&str>, generation: Option<&str>) -> u32 {
+    if names_another_generator(named(generator).or(named(backend))) {
+        return 0;
+    }
+    if let Some(xess_fg) = named(xess_fg) {
+        return parse_asked_multiplier(Some(xess_fg));
+    }
+    let xess_named = match named(generator) {
+        Some(generator) => generator.eq_ignore_ascii_case("xess"),
+        None => named(backend).is_some_and(|backend| backend.eq_ignore_ascii_case("xess")),
+    };
+    if xess_named { multiplier_of_generation(named(generation)) } else { 0 }
+}
+
+fn names_another_generator(value: Option<&str>) -> bool {
+    named(value).is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "fsr" | "dlss" | "dlss_ngx" | "ngx" | "native" | "dlss_streamline" | "streamline" | "sl" | "skodar" | "on" | "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+fn named(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn multiplier_of_generation(generation: Option<&str>) -> u32 {
+    let Some(generation) = generation else { return 2 };
+    match generation.to_ascii_lowercase().as_str() {
+        "0" | "1x" | "off" | "false" | "no" => 0,
+        "3" | "3x" => 3,
+        "4" | "4x" | "5" | "5x" | "6" | "6x" => 4,
+        _ => 2,
+    }
+}
+
+fn parse_asked_multiplier(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse::<u32>().ok())
+        .filter(|n| (2..=4).contains(n))
+        .unwrap_or(0)
+}
+
+const LIVE_UNSET: u32 = u32::MAX;
+static LIVE_ASKED: AtomicU32 = AtomicU32::new(LIVE_UNSET);
+
+fn live_asked_multiplier(boot: u32, live: u32) -> u32 {
+    if live == LIVE_UNSET { boot } else { live }
+}
+
+fn live_multiplier() -> u32 {
+    live_asked_multiplier(asked(), LIVE_ASKED.load(Relaxed))
+}
+
+/// Updates live XeSS FG multiplier (`generated`: 0 = off, 1..=3 = 2x..=4x) when XeSS owns the swap chain.
+pub(crate) fn ask_live(generated: u32) {
+    let mult = if generated == 0 { 0 } else { generated.saturating_add(1).clamp(2, 4) };
+    LIVE_ASKED.store(mult, Relaxed);
+}
+
+/// Requested generated frames per real frame (`1..=3`, or `0` when toggled off live).
+pub(crate) fn requested_generated() -> u32 {
+    live_multiplier().saturating_sub(1)
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
-    asked() > 0
+    asked() > 0 && crate::dlss::wanted()
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -204,7 +277,11 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        for candidate in [parent.join("xess"), parent.to_path_buf()] {
+        let mut candidates = vec![parent.join("xess"), parent.to_path_buf()];
+        if let Some(root) = parent.parent() {
+            candidates.push(root.join("xess"));
+        }
+        for candidate in candidates {
             if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
                 return Ok(candidate);
             }
@@ -302,6 +379,8 @@ struct Running {
     contexts: Contexts,
     id: u32,
     flags: u32,
+    interpolated: u32,
+    max_interpolated: u32,
     enabled: bool,
     tagged: bool,
     /// The frame id last given to `xellSleep`.
@@ -630,6 +709,15 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
+    if asked() > 0 && !crate::dlss::wanted() {
+        static SAID_NO_UPSCALER: AtomicBool = AtomicBool::new(false);
+        if !SAID_NO_UPSCALER.swap(true, Relaxed) {
+            tracing::warn!(
+                "XeSS frame generation: disabled because upscaler is Off (the title only exposes motion vectors and depth through DLSS/FSR/XeSS upscaling; Quality mode matches console Off 0.67x render scale)"
+            );
+        }
+        return None;
+    }
     if !on() {
         return None;
     }
@@ -662,7 +750,7 @@ pub(crate) fn swap_chain(
         multiplier = actual,
         "XeSS frame generation: its swap chain presents"
     );
-    let Made { swap_chain, contexts, .. } = made;
+    let Made { swap_chain, contexts, interpolated, supported } = made;
     install(
         &RUNNING,
         &PRESENTS,
@@ -670,6 +758,8 @@ pub(crate) fn swap_chain(
             contexts,
             id: 0,
             flags: MADE_FLAGS,
+            interpolated,
+            max_interpolated: supported.max(1),
             enabled: false,
             tagged: false,
             slept: None,
@@ -731,6 +821,24 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    let wanted_mult = live_multiplier();
+    if wanted_mult < 2 {
+        if let Some(input) = crate::dlssfg::take_for_xefg() {
+            crate::host::retire(input.keep);
+        }
+        set_enabled(api, r, false);
+        return None;
+    }
+    let want_interp = wanted_mult.saturating_sub(1).min(r.max_interpolated);
+    if want_interp != r.interpolated {
+        // SAFETY: live context; update multiplier before tagging this frame.
+        let code = unsafe { (api.set_interpolated)(r.contexts.fg, want_interp) };
+        if succeeded(code) {
+            r.interpolated = want_interp;
+            let actual = want_interp.saturating_add(1);
+            CAPPED_TO.store(if wanted_mult > actual { actual } else { 0 }, Relaxed);
+        }
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
@@ -772,7 +880,7 @@ pub(crate) fn tag(
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
         in_turn(&mut [
-            &mut || (api.tag_resource)(fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest)),
+            &mut || (api.tag_resource)(fg, raw, id, &tag(RES_DEPTH, &input.depth, input.render, rest)),
             &mut || (api.tag_resource)(fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest)),
             &mut || (api.tag_resource)(fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state)),
             &mut || (api.tag_constants)(fg, id, &constants),
@@ -1120,7 +1228,7 @@ mod context_tests {
     }
 
     fn running(contexts: Contexts) -> Running {
-        Running { contexts, id: 0, flags: MADE_FLAGS, enabled: false, tagged: false, slept: None, kept: VecDeque::new(), meter: Meter::new() }
+        Running { contexts, id: 0, flags: MADE_FLAGS, interpolated: 1, max_interpolated: 1, enabled: false, tagged: false, slept: None, kept: VecDeque::new(), meter: Meter::new() }
     }
 
     fn assert_none_leaked() {
@@ -1400,5 +1508,54 @@ mod context_tests {
         assert_eq!(Arc::strong_count(&pooled2), 2);
         retired_batches.clear();
         assert_eq!(Arc::strong_count(&pooled2), 1);
+    }
+
+    #[test]
+    fn parse_asked_multiplier_and_live_override_cover_2x_to_4x_and_live_pause() {
+        assert_eq!(parse_asked_multiplier(None), 0);
+        assert_eq!(parse_asked_multiplier(Some("0")), 0);
+        assert_eq!(parse_asked_multiplier(Some("1")), 0);
+        assert_eq!(parse_asked_multiplier(Some("2")), 2);
+        assert_eq!(parse_asked_multiplier(Some("3x")), 3);
+        assert_eq!(parse_asked_multiplier(Some("4X")), 4);
+        assert_eq!(parse_asked_multiplier(Some("5x")), 0);
+
+        assert_eq!(live_asked_multiplier(3, LIVE_UNSET), 3);
+        assert_eq!(live_asked_multiplier(3, 0), 0);
+        assert_eq!(live_asked_multiplier(2, 4), 4);
+    }
+
+    #[test]
+    fn fg_backend_xess_asks_for_xess_fg_at_the_frame_generation_multiplier_unless_xess_fg_says_otherwise() {
+        assert_eq!(asked_from(None, None, Some("xess"), None), 2);
+        assert_eq!(asked_from(None, None, Some(" XeSS "), Some("3x")), 3);
+        assert_eq!(asked_from(None, None, Some("xess"), Some("4")), 4);
+        assert_eq!(asked_from(None, None, Some("xess"), Some("6x")), 4);
+        assert_eq!(asked_from(None, None, Some("xess"), Some("2")), 2);
+        assert_eq!(asked_from(None, None, Some("xess"), Some("off")), 0);
+        assert_eq!(asked_from(None, None, Some("xess"), Some("0")), 0);
+        assert_eq!(asked_from(None, Some("xess"), None, Some("3x")), 3);
+        assert_eq!(asked_from(None, Some(" XESS "), None, None), 2);
+        assert_eq!(asked_from(Some("0"), None, Some("xess"), Some("3x")), 0);
+        assert_eq!(asked_from(Some("4"), None, Some("xess"), Some("2x")), 4);
+        assert_eq!(asked_from(Some(" "), None, Some("xess"), Some("3x")), 3);
+        assert_eq!(asked_from(None, Some("dlss"), Some("xess"), Some("3x")), 0);
+        for backend in [None, Some("fsr"), Some("dlss_ngx"), Some("dlss_streamline"), Some("auto")] {
+            assert_eq!(asked_from(None, None, backend, Some("3x")), 0, "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_other_generator_ignores_an_inherited_xess_fg() {
+        for other in ["fsr", " FSR ", "dlss", "dlss_ngx", "ngx", "native", "dlss_streamline", "streamline", "off", "0", "false"] {
+            assert_eq!(asked_from(Some("2"), None, Some(other), None), 0, "backend {other:?}");
+            assert_eq!(asked_from(Some("2"), Some(other), None, None), 0, "generator {other:?}");
+        }
+        assert_eq!(asked_from(Some("2"), None, Some("xess"), None), 2);
+        assert_eq!(asked_from(Some("3"), Some("xess"), None, None), 3);
+        assert_eq!(asked_from(Some("2"), None, Some("auto"), None), 2);
+        assert_eq!(asked_from(Some("2"), None, None, None), 2);
+        assert_eq!(asked_from(Some("2"), Some("xess"), Some("streamline"), None), 2);
+        assert_eq!(asked_from(Some("2"), Some("fsr"), Some("xess"), None), 0);
     }
 }

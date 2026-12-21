@@ -373,11 +373,7 @@ struct Sources {
 impl Sources {
     fn now() -> Self {
         let running = crate::dlssfg::running();
-        let native_generated = if running == Some(crate::dlssfg::Generator::Skodar) {
-            crate::skodar::generating()
-        } else {
-            crate::dlssfg::generated_each()
-        };
+        let native_generated = crate::dlssfg::generated_each();
         Self {
             streamline_live: crate::slfg::live(),
             streamline_on: crate::slfg::is_on(),
@@ -431,6 +427,18 @@ fn upscaler_name(upscaler: u32) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct BiasToken {
+    offset: f32,
+    nvidia: bool,
+}
+
+impl std::fmt::Display for BiasToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::sampler::format_bias_state(self.offset, self.nvidia))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PresentState {
     present: u64,
     qpc: u64,
@@ -440,6 +448,11 @@ struct PresentState {
     rr_denoising: bool,
     upscale: Upscale,
     title_frame_at_present: u64,
+    hot_swap_seq: u64,
+    rr_mask: &'static str,
+    rr_hit_filter: &'static str,
+    texture_bias: BiasToken,
+    raw: Option<crate::rrraw::state::Row>,
 }
 
 impl PresentState {
@@ -465,6 +478,11 @@ impl std::fmt::Display for PresentState {
             rr_denoising,
             upscale: u,
             title_frame_at_present,
+            hot_swap_seq,
+            rr_mask,
+            rr_hit_filter,
+            texture_bias,
+            raw,
         } = *self;
         let (jitter_phase, jitter_period) = u.jitter_phase().unzip();
         let [jitter_x, jitter_y] = u
@@ -477,7 +495,7 @@ impl std::fmt::Display for PresentState {
              fg_generated={} fg_streamline={} fg_xefg={} fg_native_armed={} hudless_armed={} upscaler_mode={upscaler} \
              upscale_evals={} title_frame={} rr_active={rr_active} rr_denoising={rr_denoising} rr_reconstructed={} \
              rr_fallback_this_frame={} rr_fallback_reason={} specular_hit_guide_bound={} specular_hit_null_binds={} \
-             jitter_phase={} jitter_period={} jitter_x={} jitter_y={} title_frame_at_present={title_frame_at_present}",
+             jitter_phase={} jitter_period={} jitter_x={} jitter_y={} title_frame_at_present={title_frame_at_present} hot_swap_seq={hot_swap_seq} rr_mask={rr_mask} rr_hit_filter={rr_hit_filter} texture_bias={texture_bias}",
             present & 0xffff,
             g.generated > 0,
             Token(g.generator),
@@ -497,12 +515,14 @@ impl std::fmt::Display for PresentState {
             Or(jitter_period),
             Or(jitter_x),
             Or(jitter_y),
-        )
+        )?;
+        raw.map_or(Ok(()), |raw| write!(f, " {raw}"))
     }
 }
 
 fn present_state(number: u64) {
     let upscale = std::mem::take(&mut *upscale_latch());
+    let (bias_offset, bias_nvidia) = crate::sampler::effective_bias_state();
     let state = PresentState {
         present: number,
         qpc: larp_core::flight::qpc_now(),
@@ -512,6 +532,11 @@ fn present_state(number: u64) {
         rr_denoising: crate::dlss::rr_denoising(),
         upscale,
         title_frame_at_present: crate::frame::current(),
+        hot_swap_seq: crate::hot_swap::current_seq(),
+        rr_mask: crate::dlss::rr_mask_mode_name(crate::dlss::rr_mask_mode()),
+        rr_hit_filter: crate::rrdecode::hit_filter_name(crate::rrdecode::hit_filter()),
+        texture_bias: BiasToken { offset: bias_offset, nvidia: bias_nvidia },
+        raw: crate::rrraw::state::present_row(),
     };
     tracing::info!("{state}");
     if let Some(reason) = state.anomaly() {
@@ -899,7 +924,23 @@ mod tests {
                 jitter_offset: Some([0.25, -0.125]),
             },
             title_frame_at_present: 65_540,
+            hot_swap_seq: 0,
+            rr_mask: "bias",
+            rr_hit_filter: "bilateral3",
+            texture_bias: BiasToken { offset: -1.0, nvidia: false },
+            raw: None,
         }
+    }
+
+    #[test]
+    fn present_state_row_carries_raw_fields_only_on_an_armed_boot() {
+        let unarmed = sample_state().to_string();
+        assert!(unarmed.ends_with(" texture_bias=auto"), "{unarmed}");
+        assert!(!unarmed.contains("raw_"), "{unarmed}");
+        let row = crate::rrraw::state::Row::UNARMED;
+        let armed = PresentState { raw: Some(row), ..sample_state() }.to_string();
+        assert_eq!(armed, format!("{unarmed} {row}"), "the control: an armed boot appends its raw fields");
+        assert!(armed.contains(" raw_token=0 ") && armed.ends_with(" raw_held_title_stock_total=0"), "{armed}");
     }
 
     #[test]
@@ -931,7 +972,7 @@ mod tests {
              title_frame=65538 rr_active=true rr_denoising=false rr_reconstructed=0 rr_fallback_this_frame=true \
              rr_fallback_reason=a_guide_has_no_defined_layout_this_frame specular_hit_guide_bound=false \
              specular_hit_null_binds=1 jitter_phase=1 jitter_period=8 jitter_x=0.25 jitter_y=-0.125 \
-             title_frame_at_present=65540"
+             title_frame_at_present=65540 hot_swap_seq=0 rr_mask=bias rr_hit_filter=bilateral3 texture_bias=auto"
         );
         let mut tokens = row.split(' ');
         assert_eq!(tokens.next(), Some("flicker_present_state"));

@@ -18,7 +18,7 @@ The shared UI import is pinned at `c27f9dc952069b9cb9e47f34f45e1630a4a76f06`. Th
 
 ## Build and test
 
-On the build host, source the parent build-env.sh before running Cargo. The following commands run from the repository root.
+Run these commands from the launcher source directory. The cross-build command requires cargo-xwin and the Windows SDK.
 
 ```sh
 cargo test --locked --release
@@ -26,15 +26,11 @@ cargo run --locked --release --example contracts
 cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p larp-launcher
 ```
 
-### Cut the v0.6 bundle on the build host
+### Compatibility with v0.6
 
 The signed v0.6 fixture binds the two executable names to the V06_V3 and V06_ZEN constants in legacy.rs. The official cut replaces both pins with the final T0 pair. The launcher delegates automatic shader tuning to the engine. Graphics → Advanced → MFG Unlocker defaults to Auto. An explicit mfg_unlocker value of 0 or 1 in the title’s menu_style.ini takes priority over Auto. With no menu choice, Auto requests the unlocker for RTX 40 at 3×–6× even if the DLL is missing. This does not install a DLL. RTX 50 uses native multi frame generation. It checks bin/mfg, mfg, then the larp mfg and mfg-unlocker folders under LocalAppData. Each folder prefers winmm.dll over MFGUnlocker.dll. The final candidate is bin/winmm.dll. LARP_MFG_UNLOCKER_DLL selects one path. Restart the game to apply. Explicit frame generators stay selected unless overridden. On RTX 20 and 30, automatic selection at 3×–6× falls back to MVFG without an unlock request or legacy bypass. If Windows Developer Mode is off while frame generation is enabled, the Home health panel links to Windows Settings. Shader prewarm in Graphics → Advanced offers Full (default) and Essential. The private launcher_prewarm_tier option overrides the shell only after an explicit edit. An env.ini override wins last. The Frontier script warns about the private key and skips it.
 
 Graphics → Advanced → Memory mode offers Auto (`low_memory=off`, the default) and Low RAM (`low_memory=on`). Auto keeps the v0.6.0 RAM policy: full prewarm, only drawn pipelines at 32 GB or less, a 192 MiB inflate cache from 22 to 32 GB and `MIMALLOC_PURGE_DELAY=10` at 16 GB or less. Low RAM is v0.6 only. It sets `LARP_PREWARM_TIER=essential`, `LARP_KEEP_DRAWN_PIPELINES=1`, `LARP_KEEP_LASTING_PIPELINES=0`, `LARP_SHED_DXIL=1`, `LARP_INFLATE_CACHE_MB=0`, `LARP_TEX_UPLOAD_BOUND_MB=64`, `LARP_COPY_SLABS_MB=64`, `LARP_WC_KEEP=16` and `MIMALLOC_PURGE_DELAY=10` at every RAM size. Quality presets never change the mode, and the legacy `memory_saver` key does nothing. A shell value for any of these variables beats the mode, an edited Shader prewarm choice beats both, and env.ini wins last, where an empty value hands the variable back to the engine. A blank shell `MIMALLOC_PURGE_DELAY` counts as unset and a padded one is trimmed, as in Frontier. The help text says when Shader prewarm or env.ini overrides the mode. Each v0.6 launch writes the mode and its effective values to the launcher log.
-
-Run `tools/cut-v06-bundle.sh <v3_sha256> <zen_sha256> [v06_repo_dir]` with T0's final nopgo or pgo-use pair. The default source is the sibling `wt-v060-launch`. The RC must be clean and at the pinned commit or a descendant with the same Frontier launcher tree. The cut checks the Frontier inputs, replays the PowerShell oracle, tests the workspace and checks the Windows executable before exchanging the bundle directory. The output is staged/larp-launcher-v060-bundle. The script rejects duplicate, dummy, earlier-release, known RC placeholder and pgogen digests.
-
-For rehearsal, set `LARP_BUNDLE_DIR=/tmp/larp-v06-adapter-test`. This restores the original pins and leaves the official directory alone. The script uses pwsh from PATH or the existing /tmp/larp-ps installation. Official cuts require `LARP_V06_ROOT` to point to a matching v0.6.0 install with both runtime binaries, `bin/version.json` and `larp-launcher.exe`. Set it during rehearsal to run the same verified installation tests.
 
 The CLI accepts the following operations.
 

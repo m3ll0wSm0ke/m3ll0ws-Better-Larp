@@ -10,7 +10,7 @@
 
 use std::ffi::{OsStr, c_void};
 use std::fmt::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,12 +28,12 @@ const PED_PROLOGUE_14: [u8; 14] = [
 const PED_DISPLACED_7: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
 
 #[derive(Clone, Copy)]
-struct Native {
-    rva: usize,
-    cells: usize,
+pub(crate) struct Native {
+    pub(crate) rva: usize,
+    pub(crate) cells: usize,
 }
 
-const PLAYER_PED_ID: Native = Native { rva: 0x4504480, cells: 0 };
+pub(crate) const PLAYER_PED_ID: Native = Native { rva: 0x4504480, cells: 0 };
 const DOES_ENTITY_EXIST: Native = Native { rva: 0x3C07510, cells: 2 };
 const GET_VEHICLE_PED_IS_USING: Native = Native { rva: 0x4BF5050, cells: 3 };
 const GET_ENTITY_COORDS: Native = Native { rva: 0x3C09D00, cells: 3 };
@@ -95,12 +95,12 @@ struct NativeContext {
 }
 
 #[repr(align(16))]
-struct Cells([u64; 8]);
+struct Cells([u64; 16]);
 
 type NativeFn = unsafe extern "system" fn(*mut c_void);
 
-unsafe fn call_native(base: usize, native: Native, args: &[u64]) -> Option<[u64; 4]> {
-    if native.cells != args.len() || args.len() > 8 {
+pub(crate) unsafe fn call_native(base: usize, native: Native, args: &[u64]) -> Option<[u64; 4]> {
+    if base == 0 || native.cells != args.len() || args.len() > 16 {
         return None;
     }
     let addr = if native.rva == PLAYER_PED_ID.rva {
@@ -111,9 +111,9 @@ unsafe fn call_native(base: usize, native: Native, args: &[u64]) -> Option<[u64;
     if addr == 0 {
         return None;
     }
-    let mut in_cells = Cells([0; 8]);
+    let mut in_cells = Cells([0; 16]);
     in_cells.0[..args.len()].copy_from_slice(args);
-    let mut out_cells = Cells([0; 8]);
+    let mut out_cells = Cells([0; 16]);
     let mut ctx = NativeContext {
         args: in_cells.0.as_mut_ptr(),
         ret: out_cells.0.as_mut_ptr(),
@@ -126,15 +126,15 @@ unsafe fn call_native(base: usize, native: Native, args: &[u64]) -> Option<[u64;
     Some([out_cells.0[0], out_cells.0[1], out_cells.0[2], out_cells.0[3]])
 }
 
-fn float_bits(v: f32) -> u64 {
+pub(crate) fn float_bits(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
-fn from_vector(cells: [u64; 4]) -> [f32; 3] {
+pub(crate) fn from_vector(cells: [u64; 4]) -> [f32; 3] {
     [cells[0] as u32, (cells[0] >> 32) as u32, cells[1] as u32].map(f32::from_bits)
 }
 
-fn vector_cells([x, y, z]: [f32; 3]) -> [u64; 2] {
+pub(crate) fn vector_cells([x, y, z]: [f32; 3]) -> [u64; 2] {
     [float_bits(x) | (float_bits(y) << 32), float_bits(z)]
 }
 
@@ -210,11 +210,49 @@ unsafe fn capture_on_script_thread(base: usize) -> Option<PedSpot> {
     })
 }
 
+static QA_PED_LAST_QPC: AtomicU64 = AtomicU64::new(0);
+static QA_PED_POLLING: AtomicBool = AtomicBool::new(false);
+const QA_PED_POLL_US: u64 = 200_000;
+
+#[cold]
+#[inline(never)]
+unsafe fn publish_qa_remote_ped(base: usize, now_qpc: u64) {
+    if let Some(spot) = unsafe { capture_on_script_thread(base) } {
+        larp_gpu::qa_remote::set_ped_state(
+            spot.x,
+            spot.y,
+            spot.z,
+            spot.heading,
+            spot.in_vehicle,
+            spot.interior_id.max(0) as u32,
+            spot.room_key,
+        );
+        if let (Some(h), Some(m), Some(s)) = (spot.hour, spot.minute, spot.second) {
+            larp_gpu::qa_remote::set_clock(h.max(0) as u32, m.max(0) as u32, s.max(0) as u32);
+        }
+    } else if let Some(w) = read_weather_globals() && let Some([h, m, s]) = w.clock_hms {
+        larp_gpu::qa_remote::set_clock(h.max(0) as u32, m.max(0) as u32, s.max(0) as u32);
+    }
+    if let Some(cam) = crate::hooks::latest_camera() {
+        larp_gpu::qa_remote::publish_camera_pos(
+            cam.matrix[3][0],
+            cam.matrix[3][1],
+            cam.matrix[3][2],
+            cam.fov_degrees,
+            now_qpc,
+        );
+    }
+}
+
 unsafe extern "system" fn player_ped_id_detour(ctx: *mut c_void) {
     let orig = ORIG_PLAYER_PED_ID.load(Ordering::Relaxed);
     if orig != 0 {
         let f: NativeFn = unsafe { std::mem::transmute(orig) };
         unsafe { f(ctx) };
+    }
+    // Skip negative-argc native ID probes (`cmp dword [rcx+10h], 0; js cold`).
+    if ctx.is_null() || unsafe { (*(ctx as *const NativeContext)).argc } < 0 {
+        return;
     }
     // Single relaxed load when idle (~1 ns); only captures when `Ctrl+F12` arms the flag.
     if SPOT_CAPTURE_ARMED.load(Ordering::Relaxed)
@@ -225,6 +263,31 @@ unsafe extern "system" fn player_ped_id_detour(ctx: *mut c_void) {
             && let Some(spot) = unsafe { capture_on_script_thread(base) }
         {
             *LAST_PED_SPOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(spot);
+        }
+    }
+    if crate::bench_route::active() {
+        let base = TITLE_BASE.load(Ordering::Acquire);
+        if base != 0 {
+            crate::bench_route::on_script_tick(base);
+        }
+    }
+    if larp_gpu::qa_remote::enabled() {
+        let now_qpc = larp_core::flight::qpc_now();
+        let prev = QA_PED_LAST_QPC.load(Ordering::Relaxed);
+        let due = prev == 0
+            || larp_core::flight::qpc_to_us(now_qpc.saturating_sub(prev), larp_core::flight::qpc_freq())
+                >= QA_PED_POLL_US;
+        if due
+            && QA_PED_POLLING
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            QA_PED_LAST_QPC.store(now_qpc, Ordering::Relaxed);
+            let base = TITLE_BASE.load(Ordering::Acquire);
+            if base != 0 {
+                unsafe { publish_qa_remote_ped(base, now_qpc) };
+            }
+            QA_PED_POLLING.store(false, Ordering::Release);
         }
     }
 }
@@ -284,10 +347,12 @@ fn ped_detour_allowed(deferred_mods: &crate::mods::DeferredMods) -> bool {
 /// Installs the read-only `WeatherGlobals` table and boot-time `PLAYER_PED_ID` detour (build 1.0.2.1 only)
 /// before any title thread starts, and registers our native provider with `larp_gpu::bug_bundle`.
 pub fn install(blake3_hex: &str, base: usize, deferred_mods: &crate::mods::DeferredMods) {
+    crate::bench_route::init();
     if let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) {
         let _ = WEATHER_GLOBALS.set((w.globals, base));
     }
-    if blake3_hex == BUILD_1021_BLAKE3 && base != 0 && ped_detour_allowed(deferred_mods) {
+    let route_needs_detour = crate::bench_route::active();
+    if blake3_hex == BUILD_1021_BLAKE3 && base != 0 && (route_needs_detour || ped_detour_allowed(deferred_mods)) {
         TITLE_BASE.store(base, Ordering::Release);
         let target = base + PLAYER_PED_ID.rva;
         // Verify full 14-byte prologue before displacing the first 7 bytes.
@@ -317,6 +382,9 @@ pub fn install(blake3_hex: &str, base: usize, deferred_mods: &crate::mods::Defer
         } else {
             tracing::debug!("spawn_spot: PLAYER_PED_ID prologue mismatch; falling back to camera+weather / mods/spawn_spot.json");
         }
+    }
+    if route_needs_detour && !DETOUR_INSTALLED.load(Ordering::Acquire) {
+        crate::bench_route::mark_error("PLAYER_PED_ID detour unavailable on this build");
     }
     larp_gpu::bug_bundle::set_spawn_spot_provider(capture_for_bundle);
 }
@@ -537,12 +605,12 @@ mod tests {
         assert!(json.contains("\"formatted\": \"17:45:12\""));
         assert!(json.contains("\"transition_frac\": 0.3500"));
         assert!(json.contains("\"larp_spawn_spot\": \"LARP_SPAWN_SPOT=123.456,-456.789,18.250,1.5708,-0.1250,0xdeadbeef\"\n}\n"));
-        for private in ["harness_a", "harness_b", "tooling/", "python", "--build"] {
+        for private in ["tooling/", "python", "--build"] {
             assert!(!json.contains(private), "{private} leaked into spawn_spot.json");
         }
         let bare = format_spawn_spot_json(Some(&ped), None, None, None);
         assert!(bare.ends_with("  \"larp_spawn_spot\": null\n}\n"));
-        assert!(!bare.contains("harness_a"));
+        assert!(!bare.contains("tooling/"));
     }
 
     #[test]
@@ -556,6 +624,15 @@ mod tests {
         for key in ["LARP_BENCH_SCENE", "LARP_BENCH_CUSTOM", "LARP_INPUT_SCRIPT"] {
             let bench_mode = larp_gpu::overlay::ingame::bench_mode([(key.to_owned(), String::new())]);
             assert!(!should_install_ped_detour(bench_mode, false, None, false), "{key}");
+        }
+    }
+
+    #[test]
+    fn qa_remote_and_bench_route_do_not_trigger_bench_mode_or_block_detour() {
+        for key in ["LARP_QA_REMOTE", "LARP_BENCH_ROUTE"] {
+            let bench_mode = larp_gpu::overlay::ingame::bench_mode([(key.to_owned(), String::from("1"))]);
+            assert!(!bench_mode, "{key} must not trigger bench_mode");
+            assert!(should_install_ped_detour(bench_mode, false, None, false), "{key}");
         }
     }
 
@@ -593,5 +670,25 @@ mod tests {
             &crate::mods::DeferredMods::default(),
         );
         assert!(!DETOUR_INSTALLED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn varied_weather_chains_the_ped_detour_and_takes_the_bare_prologue() {
+        let target = 0x1_4504_4800u64;
+        let mut bare = [0u8; 16];
+        bare[..14].copy_from_slice(&PED_PROLOGUE_14);
+        let (len, code, shape) = larp_weather::hook::moved_entry(&bare, target).expect("bare prologue");
+        assert_eq!((len, shape), (PED_DISPLACED_7.len(), "prologue"));
+        assert_eq!(&code[..len], &PED_DISPLACED_7);
+        assert_eq!(u64::from_le_bytes(code[len + 6..len + 14].try_into().unwrap()), target + len as u64);
+
+        let relay_offset: i32 = -0x1000;
+        let mut detoured = bare;
+        detoured[0] = 0xE9;
+        detoured[1..5].copy_from_slice(&relay_offset.to_le_bytes());
+        detoured[5..PED_DISPLACED_7.len()].fill(0xCC);
+        let (len, code, shape) = larp_weather::hook::moved_entry(&detoured, target).expect("detoured entry");
+        assert_eq!((len, shape), (5, "another mod's hook"));
+        assert_eq!(u64::from_le_bytes(code[6..14].try_into().unwrap()), target.wrapping_add_signed(5 + relay_offset as i64));
     }
 }

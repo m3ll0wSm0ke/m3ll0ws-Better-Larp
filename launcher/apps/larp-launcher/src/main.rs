@@ -3,7 +3,9 @@ mod gui;
 #[cfg(windows)]
 mod window;
 use anyhow::{Context, Result, bail, ensure};
-use larp_launcher::{atomic, clean, discover, launch, nv_heap, report, steam_shortcut, store};
+use larp_launcher::{
+    atomic, clean, discover, large_pages, launch, nv_heap, pagefile, report, steam_shortcut, store,
+};
 use larp_settings::{Map, conflicts::*, legacy, pacing::*, store::Ini};
 use std::{env, fs, path::Path, process::ExitCode};
 #[derive(Debug)]
@@ -33,6 +35,14 @@ enum CliAction {
     },
     GuiSmoke(String),
     Inventory,
+    CheckUpdate {
+        json: bool,
+        channel: Option<String>,
+    },
+    GrantLargePages {
+        sid: String,
+    },
+    FixPagefile,
 }
 
 fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
@@ -55,7 +65,42 @@ fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
         }
         ["--gui-smoke", dir] => return Ok(CliAction::GuiSmoke((*dir).into())),
         ["--inventory"] => return Ok(CliAction::Inventory),
+        ["--grant-large-pages", sid] => {
+            ensure!(
+                large_pages::is_valid_sid(sid),
+                "invalid Windows SID for --grant-large-pages"
+            );
+            return Ok(CliAction::GrantLargePages { sid: (*sid).into() });
+        }
+        [pagefile::CLI_FLAG] => return Ok(CliAction::FixPagefile),
         _ => {}
+    }
+
+    if args.first() == Some(&"--check-update") {
+        let mut json = false;
+        let mut channel = None;
+        let mut idx = 1;
+        while idx < args.len() {
+            match args[idx] {
+                "--json" => {
+                    json = true;
+                    idx += 1;
+                }
+                "--channel" => {
+                    let val = args
+                        .get(idx + 1)
+                        .context("expected channel (auto|stable|experimental) after --channel")?;
+                    channel = Some((*val).to_string());
+                    idx += 2;
+                }
+                other => {
+                    bail!(
+                        "unexpected argument '{other}' after --check-update; expected [--json] [--channel auto|stable|experimental]"
+                    );
+                }
+            }
+        }
+        return Ok(CliAction::CheckUpdate { json, channel });
     }
 
     // Flexible --play parser supporting:
@@ -120,6 +165,12 @@ fn self_test() -> Result<()> {
             && l.index.files["bin/larp-znver5.exe"] == legacy::V06_ZEN
     );
     ensure!(legacy::identify(legacy::V06, "larp.exe", "fork").is_none());
+    ensure!(
+        legacy::check_engine_version("v0.8.0").native_series() == Some((0, 8))
+            && legacy::load_for("v0.8.0").is_ok()
+            && legacy::load_for("v0.7.0").is_ok()
+            && legacy::load_for("v0.9.0").is_err()
+    );
     let mut v = Values::from([
         ("frame_generator".into(), "skodar".into()),
         ("streamline".into(), "on".into()),
@@ -161,7 +212,7 @@ fn self_test() -> Result<()> {
     let args = launch::args(&dir.join(&l.plan.title), "series-x", &Map::new())?;
     ensure!(args[0] == "run" && args[2] == "--execute");
     println!(
-        "PASS v0.7.0 semver=unlocked rules={} undo=ok cap144=14468us migration=ok decline=20 matrix=24 spawn=0",
+        "PASS v0.8.0 runtimes=0.8,0.7,0.6 semver=unlocked rules={} undo=ok cap144=14468us migration=ok decline=20 matrix=24 spawn=0",
         l.rules.rules.len()
     );
     Ok(())
@@ -178,11 +229,13 @@ fn report_test(root: &Path) -> Result<()> {
             b"fg_boot base=69 path=C:\\Users\\PRIVACY_CANARY\\Game\nexit 0x887A0006\n",
         )?
     }
+    let hw = discover::hardware();
     let path = report::build(report::ReportPlan {
         include_save: false,
         version: "",
         root,
         canaries: &["PRIVACY_CANARY"],
+        hardware: Some(&hw),
     })?;
     let url = report::issue_url("v0.7.0", 0x887a0006)?;
     ensure!(url.len() <= 1800);
@@ -218,10 +271,15 @@ fn run() -> Result<()> {
         }
         return result;
     }
-    if larp_launcher::updater::resume_update(root)? {
+    let action = parse_cli_args(&refs)?;
+    if !matches!(
+        action,
+        CliAction::GrantLargePages { .. } | CliAction::FixPagefile
+    ) && larp_launcher::updater::resume_update(root)?
+    {
         return Ok(());
     }
-    match parse_cli_args(&refs)? {
+    match action {
         CliAction::HardwareJson => {
             println!("{}", serde_json::to_string(&discover::hardware())?);
             Ok(())
@@ -245,11 +303,13 @@ fn run() -> Result<()> {
         CliAction::ReportTest(dir) => report_test(&std::path::absolute(dir)?),
         CliAction::Report => {
             let runtime = report::runtime_canaries(root, &discover::steam_roots());
+            let hw = discover::hardware();
             let p = report::build(report::ReportPlan {
                 include_save: false,
                 version: "",
                 root,
                 canaries: &runtime.iter().map(String::as_str).collect::<Vec<_>>(),
+                hardware: Some(&hw),
             })?;
             println!("{}", p.display());
             Ok(())
@@ -263,7 +323,8 @@ fn run() -> Result<()> {
             let game_dir = discover::game(root, &discover::steam_roots(), &discover::xbox_roots())
                 .and_then(|g| g.parent().map(Path::to_path_buf));
             let state_art = larp_launcher::state_dir().ok().map(|b| b.join("art"));
-            let art = larp_launcher::art::search_dirs(root, game_dir.as_deref(), state_art.as_deref());
+            let art =
+                larp_launcher::art::search_dirs(root, game_dir.as_deref(), state_art.as_deref());
             let steam = std::path::absolute(steam)?;
             let id = steam_shortcut::apply(steam_shortcut::Install {
                 steam: &steam,
@@ -296,6 +357,54 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string(&discover::hardware())?);
             Ok(())
         }
+        CliAction::CheckUpdate { json, channel } => {
+            let out = larp_launcher::updater::run_cli_check(
+                root,
+                channel.as_deref(),
+                &larp_launcher::updater::WinHttpClient,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                match out.status.as_str() {
+                    "update_available" => {
+                        println!(
+                            "Update available: {} -> {} (channel={}, source={}, url={})",
+                            out.installed_version,
+                            out.latest_tag.as_deref().unwrap_or("unknown"),
+                            out.channel,
+                            out.source.as_deref().unwrap_or("unknown"),
+                            out.release_url.as_deref().unwrap_or(""),
+                        );
+                    }
+                    "up_to_date" => {
+                        println!(
+                            "Up to date ({}) [channel={}]",
+                            out.installed_version, out.channel
+                        );
+                    }
+                    _ => {
+                        println!(
+                            "Update check skipped ({}) [channel={}]: {}",
+                            out.installed_version,
+                            out.channel,
+                            out.detail.as_deref().unwrap_or(""),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        CliAction::GrantLargePages { sid } => {
+            match large_pages::apply_elevated_grant_exit_code(&sid) {
+                0 => Ok(()),
+                code => std::process::exit(code as i32),
+            }
+        }
+        CliAction::FixPagefile => match pagefile::apply_elevated_exit_code() {
+            0 => Ok(()),
+            code => std::process::exit(code as i32),
+        },
     }
 }
 fn main() -> ExitCode {
@@ -368,6 +477,57 @@ mod cli_tests {
             }
         );
         assert!(parse_cli_args(&["--profile", "PS5 Pro"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_check_update_cli_flags() -> Result<()> {
+        assert_eq!(
+            parse_cli_args(&["--check-update"])?,
+            CliAction::CheckUpdate {
+                json: false,
+                channel: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&["--check-update", "--json"])?,
+            CliAction::CheckUpdate {
+                json: true,
+                channel: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&["--check-update", "--channel", "experimental", "--json"])?,
+            CliAction::CheckUpdate {
+                json: true,
+                channel: Some("experimental".into()),
+            }
+        );
+        assert!(parse_cli_args(&["--check-update", "--channel"]).is_err());
+        assert!(parse_cli_args(&["--check-update", "--bogus"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_the_fix_pagefile_worker_flag_only_without_arguments() -> Result<()> {
+        assert_eq!(pagefile::CLI_FLAG, "--fix-pagefile");
+        assert_eq!(parse_cli_args(&["--fix-pagefile"])?, CliAction::FixPagefile);
+        assert!(parse_cli_args(&["--fix-pagefile", "D:"]).is_err());
+        assert!(parse_cli_args(&["--fix-pagefile", "16384", "32768"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_and_validates_grant_large_pages_cli_flags() -> Result<()> {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+        assert_eq!(
+            parse_cli_args(&["--grant-large-pages", sid])?,
+            CliAction::GrantLargePages { sid: sid.into() }
+        );
+        assert!(parse_cli_args(&["--grant-large-pages", "S-1-5-21;evil"]).is_err());
+        assert!(
+            parse_cli_args(&["--grant-large-pages", sid, "--backup-dir", r"C:\tmp\lp"]).is_err()
+        );
         Ok(())
     }
 }

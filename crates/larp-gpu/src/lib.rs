@@ -17,6 +17,10 @@
 
 mod submitzones;
 mod frame_log;
+pub mod slot_census;
+pub mod reverse_va;
+pub mod gut_uma;
+pub mod uma_harvest;
 pub mod framewaits;
 pub mod framewarp;
 pub mod nr;
@@ -33,6 +37,7 @@ mod pix;
 mod made;
 mod heaps;
 mod drivercache;
+mod ownedslab;
 mod ramtrim;
 mod bufahead;
 mod sparse;
@@ -51,6 +56,8 @@ mod pagetable;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+/// Runtime `NVTEX1` final-form texture store reader and request-log recorder (default-OFF).
+pub mod nvtex_store;
 mod untile_sw4kb;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
@@ -65,13 +72,17 @@ pub mod dlss;
 pub mod dlssfg;
 mod present_queue;
 mod gbuffer;
-mod rrdecode;
+pub mod rrdecode;
 pub mod rrhit;
+pub mod rrraw;
+mod rr_sun;
+pub mod hot_swap;
+pub mod qa_remote;
+pub mod mv_flicker;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
-mod skodar;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -84,7 +95,6 @@ pub mod console;
 pub mod copyback;
 mod copyslab;
 mod directslab;
-mod ownedslab;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
@@ -108,6 +118,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod hags;
+pub use hags::scheduling_requested as hags_scheduling_requested;
 mod halves;
 pub mod hdr;
 pub mod hdrauto;
@@ -116,7 +127,7 @@ mod mini_pix;
 mod runtime_truth;
 pub mod bug_bundle;
 pub mod hdrshot;
-mod monitor;
+pub mod monitor;
 pub mod tonemap;
 pub(crate) mod hudless;
 mod host;
@@ -137,6 +148,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub mod sga_bridge;
 mod t4;
 mod uber_dump;
 mod uber_guard;
@@ -149,7 +161,8 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
-pub use host::{adapter_info, log_native_fence_wait_summary};
+pub use host::{adapter_info, host_started, log_native_fence_wait_summary};
+pub mod sysprobe;
 pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -186,7 +199,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless, set_vsync};
+pub use host::{alt_enter, explicit_sync_interval, gameplay_ready, gameplay_t0_instant, gameplay_t0_qpc, menu_accept_window, world_entered, on_alt_enter, on_every_report, on_failure, on_frame_present, on_frame_thread, on_pgo_reset, on_report, record_bench_input_activity, set_borderless, set_sync_interval, set_vsync};
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -263,7 +276,13 @@ pub mod hud_layout;
 pub fn finish_meter_reports() {
     host::finish_meter_reports_then(|| {
         descriptor::log_read_record_stats(true);
+        rt::log_shutdown_stats();
     });
+}
+
+/// Logs final ray-tracing opt-in telemetry (`LARP_PTLAS` / `LARP_ASYNC_BLAS`) once at shutdown.
+pub fn log_rt_shutdown_stats() {
+    rt::log_shutdown_stats();
 }
 
 #[cfg(test)]

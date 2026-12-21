@@ -516,7 +516,12 @@ impl Pool {
         let mut expired = Vec::new();
         for (class, free) in self.free.iter_mut().enumerate() {
             let cap = 1 << (POOL_MIN_SHIFT as usize + class);
-            while free.len() > 1 && free.front().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= ttl) {
+            // Keep at most one warm block for small classes (<= 1 MiB); release
+            // all expired multi-MiB blocks so idle large buffers don't pin ~128 MiB.
+            let min_keep = usize::from(cap <= (1 << 20));
+            while free.len() > min_keep
+                && free.front().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= ttl)
+            {
                 let (at, _) = free.pop_front().expect("nonempty size class");
                 self.bytes -= cap;
                 self.trimmed += 1;
@@ -578,6 +583,19 @@ mod read_pool_idle_tests {
         assert_eq!(pool.take(small, small_cap), Some(2));
         assert_eq!(pool.take(large, large_cap), Some(3));
         assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn idle_trim_releases_all_expired_multi_mib_blocks() {
+        let mut pool = Pool::new();
+        let start = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let (big, big_cap) = class_of(4 << 20).unwrap();
+        assert!(pool.give_at(big, big_cap, 99, start));
+        assert!(pool.expired(start + ttl - Duration::from_millis(1), ttl).is_empty());
+        assert_eq!(pool.expired(start + ttl, ttl), [(99, big_cap)]);
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(pool.trimmed, 1);
     }
 }
 
@@ -727,8 +745,14 @@ fn lock_mips() -> (std::sync::MutexGuard<'static, Option<Mips>>, HeldHere) {
 }
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let (mut g, _held) = lock_mips();
-    f(g.get_or_insert_with(Mips::default))
+    let (mut g, held) = lock_mips();
+    let m = g.get_or_insert_with(Mips::default);
+    let released = drain_sent(m);
+    let result = f(m);
+    drop(g);
+    drop(held);
+    drop(released);
+    result
 }
 
 pub(crate) fn trim_kept_now() {
@@ -741,8 +765,7 @@ pub(crate) fn trim_kept_now() {
     if let Some(m) = g.as_mut()
         && !m.store.kept.is_empty()
     {
-        m.store.looked = None;
-        m.store.trim();
+        m.store.trim_forced();
     }
 }
 
@@ -1640,6 +1663,252 @@ pub fn landed(into: Destination, ok: bool) {
     });
 }
 
+/// Whole-texture 2D metadata for a streamed mip buffer eligible for `NVTEX1`
+/// request-log recording (`LARP_NVTEX_RECORD`) or zero-detile store bypass
+/// (`LARP_NVTEX_STORE`).
+#[derive(Debug, Clone, Copy)]
+pub struct NvTexBufferMeta {
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub swizzle_mode: u32,
+    pub tiled_size: u64,
+    pub cpu_read: bool,
+}
+
+/// Inspects a DirectStorage `Hold` into a transient mip buffer and returns its
+/// 2D whole-texture metadata if eligible for `NVTEX1` record/bypass.
+///
+/// Callers should gate this behind `crate::nvtex_store::is_active()` so
+/// default-OFF runs take zero locks.
+pub fn nvtex_buffer_meta(hold: &Hold) -> Option<NvTexBufferMeta> {
+    if hold.from != 0 || hold.len == 0 || hold.len != hold.memory.len {
+        return None;
+    }
+    let start = hold.memory.at as usize;
+    with_mips(|m| {
+        let b = m.buffers.get(&start)?;
+        if b.offset != 0 || b.covered != 0 || b.failed || b.check.is_some() {
+            return None;
+        }
+        let id = b.change?;
+        let r = record_in(&mut m.slots, b.handle).ok()?;
+        let c = r.changes.iter().find(|c| c.id == id)?;
+        let shape = c.shape.as_ref()?;
+        let hosted = c.hosted.as_ref()?;
+        let format = hosted.desc().Format.0 as u32;
+        if larp_formats::texture::format(format).is_none() {
+            return None;
+        }
+        let layout = if r.range.shifted && c.first > 0 {
+            shifted_layout(&r.key, c.first)?
+        } else {
+            shape.layout().clone()
+        };
+        if layout.desc.dimension != larp_formats::texture::Dimension::Tex2d
+            || layout.slices != 1
+            || layout.desc.samples != 1
+            || layout.thick
+            || !layout.addressable()
+            || (b.memory.len as u64) < layout.size
+        {
+            return None;
+        }
+        Some(NvTexBufferMeta {
+            format,
+            width: layout.desc.width,
+            height: layout.desc.height,
+            mips: layout.mips.len() as u32,
+            swizzle_mode: layout.desc.swizzle.0,
+            tiled_size: layout.size,
+            cpu_read: r.range.cpu_read,
+        })
+    })
+}
+
+/// Attempts to satisfy a whole-texture streamed mip buffer directly from the
+/// active `NVTEX1` store (`LARP_NVTEX_STORE`), bypassing archive read, zlib
+/// inflate, BCPack decode, and Xbox `Layout::detile` / `untile_sw4kb`.
+///
+/// Returns `true` iff every requested mip level was verified, copied into D3D12
+/// upload memory, and published on `OPS` (completing the transient buffer
+/// identically to [`landed`]). Returns `false` on miss, disabled store,
+/// footprint mismatch, or any integrity error — leaving `m.buffers` completely
+/// untouched so the caller fails closed cleanly to the stock Xbox path.
+pub fn try_land_from_nvtex(
+    hold: &Hold,
+    key: &crate::nvtex_store::TextureKey,
+    had_bcpack: bool,
+) -> bool {
+    let Some(store) = crate::nvtex_store::global_store() else {
+        return false;
+    };
+    if hold.from != 0 || hold.len == 0 || hold.len != hold.memory.len || kept_check() {
+        return false;
+    }
+    let start = hold.memory.at as usize;
+
+    // Phase 1: brief metadata snapshot without mutating `m.buffers`.
+    let candidate = with_mips(|m| {
+        let b = m.buffers.get(&start)?;
+        if b.offset != 0 || b.covered != 0 || b.failed || b.check.is_some() {
+            return None;
+        }
+        let handle = b.handle;
+        let id = b.change?;
+        let r = record_in(&mut m.slots, handle).ok()?;
+        if r.range.cpu_read {
+            return None;
+        }
+        let c = r.changes.iter().find(|c| c.id == id)?;
+        let (shape, hosted) = (c.shape.clone()?, c.hosted.clone()?);
+        let (layout, shift) = if r.range.shifted && c.first > 0 {
+            (shifted_layout(&r.key, c.first)?, c.first)
+        } else {
+            (shape.layout().clone(), 0)
+        };
+        if layout.desc.dimension != larp_formats::texture::Dimension::Tex2d
+            || layout.slices != 1
+            || layout.desc.samples != 1
+            || layout.thick
+            || !layout.addressable()
+            || (b.memory.len as u64) < layout.size
+        {
+            return None;
+        }
+        Some((handle, id, shape, hosted, c.new, layout, shift))
+    });
+    let Some((handle, id, shape, hosted, new, layout, shift)) = candidate else {
+        return false;
+    };
+
+    // Phase 2: lock-free NVTEX1 lookup, BLAKE3 verification, footprint check,
+    // and direct copy into D3D12 upload memory.
+    let (entry, linear) = match store.lookup_verified(key) {
+        crate::nvtex_store::LookupResult::Miss => {
+            crate::nvtex_store::record_miss();
+            return false;
+        }
+        crate::nvtex_store::LookupResult::CorruptOrUnsupported(reason) => {
+            crate::nvtex_store::record_corrupt_fallback(&reason);
+            return false;
+        }
+        crate::nvtex_store::LookupResult::Hit { entry, linear } => (entry, linear),
+    };
+
+    let levels_start = new.0.max(shift);
+    let levels_end = new.1.min(layout.desc.mips + shift);
+    if levels_start >= levels_end {
+        crate::nvtex_store::record_miss();
+        return false;
+    }
+
+    let mut parts = Vec::with_capacity((levels_end - levels_start) as usize);
+    let mut total = 0u64;
+    for level in levels_start..levels_end {
+        let mip_in_store = level - shift;
+        let Some(fp) = entry.footprints.get(mip_in_store as usize) else {
+            crate::nvtex_store::record_corrupt_fallback("missing NVTEX1 mip footprint");
+            return false;
+        };
+        let Some(sub) = subresource(&shape, &hosted, level, 0) else {
+            crate::nvtex_store::record_miss();
+            return false;
+        };
+        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+            crate::nvtex_store::record_miss();
+            return false;
+        };
+        if fp.mip_level != mip_in_store
+            || fp.height_blocks != rows
+            || u64::from(fp.width_blocks) * u64::from(layout.desc.element_bytes) != row_bytes
+        {
+            crate::nvtex_store::record_corrupt_fallback("NVTEX1 mip footprint disagrees with host D3D12 texture");
+            return false;
+        }
+        total = total.next_multiple_of(PLACEMENT);
+        f.Offset = total;
+        total += n;
+        parts.push((level, sub, f, rows, row_bytes, n, *fp));
+    }
+
+    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+        crate::nvtex_store::record_miss();
+        return false;
+    };
+
+    let mut copies = Vec::with_capacity(parts.len());
+    let mut done = Vec::with_capacity(parts.len());
+    let mut bytes_served = 0u64;
+    for &(level, sub, mut f, rows, row_bytes, n, ref fp) in &parts {
+        // SAFETY: `upload_memory(total)` allocated `data` for `total` bytes and
+        // `f.Offset + n <= total`.
+        let copied = unsafe {
+            crate::nvtex_store::copy_mip_into_upload(
+                fp,
+                linear.as_ref(),
+                data.add(f.Offset as usize),
+                f.Footprint.RowPitch,
+                rows,
+                row_bytes,
+                n,
+            )
+        };
+        let Ok(copied) = copied else {
+            crate::nvtex_store::record_corrupt_fallback("NVTEX1 copy_mip_into_upload validation failed");
+            return false;
+        };
+        bytes_served += copied;
+        done.push((level, 0u32));
+        f.Offset += at;
+        copies.push((sub, f));
+    }
+
+    if mips_precreate_enabled() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
+    let direct_guard = crate::untile_sw4kb::background_enabled()
+        .then(|| crate::texevents::Hosted::begin_direct_write(&hosted));
+    let upload_op = Op::Upload {
+        into: hosted,
+        buffer,
+        copies,
+        direct_guard,
+    };
+
+    // Phase 3: atomically retire the transient buffer and publish `Op::Upload`.
+    let committed = with_mips(|m| {
+        if !m
+            .buffers
+            .get(&start)
+            .is_some_and(|b| b.covered == 0 && !b.failed && b.change == Some(id))
+        {
+            return false;
+        }
+        let Some(_b) = m.buffers.remove(&start) else {
+            return false;
+        };
+        BUFFERS.fetch_sub(1, Relaxed);
+        if let Ok(r) = record_in(&mut m.slots, handle) {
+            OPS.publish(std::iter::once(upload_op), || {});
+            if let Some(c) = r.changes.iter_mut().find(|c| c.id == id) {
+                c.done.extend(done);
+                c.open -= 1;
+                advance(&mut m.store, handle, r);
+            }
+        }
+        true
+    });
+
+    if committed {
+        crate::nvtex_store::record_hit(bytes_served, had_bcpack);
+    } else {
+        crate::nvtex_store::record_miss();
+    }
+    committed
+}
+
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 
@@ -2043,13 +2312,11 @@ fn complete(
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -2063,7 +2330,7 @@ fn complete(
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 if !subresources.is_empty() {
-                    copy = Some((old, subresources, bytes));
+                    copy = Some((old, subresources));
                 }
             }
             None => {
@@ -2080,9 +2347,10 @@ fn complete(
         return;
     }
     let mut ops = Vec::new();
-    if let Some((old, subresources, bytes)) = copy {
+    if let Some((old, subresources)) = copy {
         add(CARD_COPIES, subresources.len() as u64);
-        add(CARD_BYTES, bytes);
+        #[cfg(feature = "diagnostics")]
+        add(CARD_BYTES, subresources.iter().map(|&(_, to)| footprint(hosted.desc(), to).map_or(0, |f| f.3)).sum());
         hosted.lock_for_direct();
         hosted.inherit_bg_wait(old);
         ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
@@ -2509,6 +2777,14 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_inner(false);
+    }
+
+    fn trim_forced(&mut self) {
+        self.trim_inner(true);
+    }
+
+    fn trim_inner(&mut self, force: bool) {
         if self.kept.is_empty() {
             return;
         }
@@ -2518,7 +2794,7 @@ impl Store {
             crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
         let ram_limited = self.limit == KEPT_LARGE_CARD && kept_cap().is_none() && !kept_large_card_ram_ok();
-        if self.looked == Some(frame) && !ram_limited {
+        if should_skip_look(force, self.looked, frame, ram_limited) {
             self.trim_to_limit(frame);
             return;
         }
@@ -2999,6 +3275,10 @@ pub(crate) fn hold_telemetry_lock_for_test(f: impl FnOnce()) {
     f();
 }
 
+fn should_skip_look(force: bool, looked: Option<u64>, frame: u64, ram_limited: bool) -> bool {
+    !force && looked == Some(frame) && !ram_limited
+}
+
 /// Periodic 1 Hz sweep hook (`host::sweep`): trims kept mip textures when
 /// VRAM approaches or exceeds the card budget target, even if no mip handle
 /// was released since the last frame.
@@ -3020,9 +3300,26 @@ pub(crate) fn trim_kept_if_tight() {
     }
     with_mips(|m| {
         if !m.store.kept.is_empty() && (tight || m.store.limit == KEPT_LARGE_CARD) {
-            m.store.trim_after_drain();
+            let _ = std::mem::take(&mut m.store.recheck);
+            m.store.trim_forced();
         }
     });
+}
+
+/// Non-blocking pressure trim invoked before growing texture heaps over budget.
+/// Uses `try_lock` on `MIPS` so it can never deadlock regardless of caller lock order.
+pub(crate) fn try_trim_for_pressure() {
+    let mut guard = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let _held = HeldHere::mark();
+    if let Some(m) = guard.as_mut()
+        && !m.store.kept.is_empty()
+    {
+        m.store.trim_forced();
+    }
 }
 
 /// Keep the first submission's budget check each frame. Store::release
@@ -3500,6 +3797,90 @@ mod compaction_tests {
         assert!(l.card_source(&new).is_none());
     }
 
+    fn relocated_loaded_record(from: Arc<Hosted>) -> Record {
+        Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: Some(Box::new(Loading {
+                field: false,
+                told: false,
+                objects: 0,
+                row_prefix: None,
+                unsent: None,
+                sent: false,
+                relocated_from: Some(from),
+            })),
+        }
+    }
+
+    fn is_sent(m: &mut Mips, handle: u64) -> bool {
+        record(m, handle).unwrap().loaded.as_ref().unwrap().sent
+    }
+
+    #[test]
+    fn sent_returns_while_the_handles_lock_is_held_and_the_next_holder_applies_it() {
+        let handle = with_mips(|m| insert(m, relocated_loaded_record(Hosted::for_test(1))));
+        let (done, returned) = std::sync::mpsc::channel();
+        {
+            let (mut g, _held) = lock_mips();
+            let submit = std::thread::spawn(move || {
+                sent(&[handle]);
+                done.send(()).unwrap();
+            });
+            let finished = returned.recv_timeout(std::time::Duration::from_secs(5));
+            if finished.is_err() {
+                drop(g);
+                submit.join().unwrap();
+                panic!("sent waited for the handles' lock");
+            }
+            submit.join().unwrap();
+            assert!(!is_sent(g.as_mut().unwrap(), handle), "applied only under the handles' lock");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !MIPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|m| is_sent(m, handle)) {
+            assert!(std::time::Instant::now() < deadline, "the drainer applied the queued exchange");
+            std::thread::yield_now();
+        }
+        with_mips(|m| free(m, handle));
+    }
+
+    #[test]
+    fn a_drained_exchange_releases_its_old_texture_only_after_the_handles_lock() {
+        let old = Hosted::for_test(1);
+        let gone = Arc::downgrade(&old);
+        let handle = with_mips(|m| insert(m, relocated_loaded_record(old)));
+        let (mut g, held) = lock_mips();
+        let m = g.as_mut().unwrap();
+        queue_sent(&[handle]);
+        let released = drain_sent(m);
+        assert!(is_sent(m, handle));
+        drop(g);
+        drop(held);
+        assert!(gone.upgrade().is_some(), "the old texture outlives the handles' lock");
+        drop(released);
+        assert!(gone.upgrade().is_none());
+        with_mips(|m| free(m, handle));
+    }
+
     #[test]
     fn a_look_ends_after_four_refusals_and_each_refused_heap_cools_down() {
         let mut cooled = HashMap::new();
@@ -3650,6 +4031,34 @@ mod compaction_tests {
         assert!(store.enter(n(1), [0; 14], &re_hosted, None));
         assert!(store.by_name[&n(1)].back, "re-entered trimmed mip must carry back=true protection");
         drop(h_held);
+    }
+
+    #[test]
+    fn trim_forced_bypasses_same_frame_look_skip_and_try_trim_is_non_blocking() {
+        let frame = crate::frame::current();
+        assert!(should_skip_look(false, Some(frame), frame, false));
+        assert!(!should_skip_look(true, Some(frame), frame, false));
+        assert!(!should_skip_look(false, Some(frame.wrapping_sub(1)), frame, false));
+        assert!(!should_skip_look(false, Some(frame), frame, true));
+
+        let mut store = Store {
+            again: crate::keptagain::Guard::forced(false),
+            limit: 16 << 20,
+            looked: Some(frame),
+            ..Store::default()
+        };
+        let n = Name { path: 99, index: 0, first: 0 };
+        let h = stored(&mut store, n, 7, 0, 4 << 20);
+        drop(h);
+
+        // Normal same-frame trim skips card re-check and respects existing limit.
+        store.trim();
+        assert_eq!(store.limit, 16 << 20);
+        assert!(store.by_name.contains_key(&n), "same-frame unforced trim must skip card re-check");
+
+        // try_trim_for_pressure must never block if MIPS is already held.
+        let _guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        try_trim_for_pressure();
     }
 
     #[test]
@@ -4141,29 +4550,84 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// Uploaded levels can be read on the card after their command list
-/// is submitted. Apply the exchanges in order under one lock per batch
-/// releasing upload buffers and relocated textures
-/// outside the handles' lock.
+type Released = Vec<(Option<Unsent>, Option<Arc<Hosted>>)>;
+
+static SENT_QUEUE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SENT_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn queue_sent(handles: &[u64]) {
+    let mut q = SENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.extend_from_slice(handles);
+    SENT_PENDING.store(true, Release);
+}
+
+fn drain_sent(m: &mut Mips) -> Released {
+    if !SENT_PENDING.load(Acquire) {
+        return Vec::new();
+    }
+    let handles = {
+        let mut q = SENT_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        SENT_PENDING.store(false, Relaxed);
+        std::mem::take(&mut *q)
+    };
+    let mut released = Vec::new();
+    for handle in handles {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            let pair = l.mark_sent();
+            if pair.0.is_some() || pair.1.is_some() {
+                released.push(pair);
+            }
+        }
+    }
+    released
+}
+
+fn try_drain_sent() -> bool {
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let held = HeldHere::mark();
+    let released = drain_sent(g.get_or_insert_with(Mips::default));
+    drop(g);
+    drop(held);
+    drop(released);
+    true
+}
+
+fn wake_sent_drainer() {
+    static WAKE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = std::sync::OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("larp-mip-sent".into())
+            .spawn(move || {
+                for () in rx {
+                    with_mips(|_| ());
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match wake {
+        Some(tx) => {
+            let _ = tx.try_send(());
+        }
+        None => with_mips(|_| ()),
+    }
+}
+
 pub(crate) fn sent(handles: &[u64]) {
     if handles.is_empty() {
         return;
     }
-    let released = with_mips(|m| {
-        let mut released = Vec::new();
-        for &handle in handles {
-            if let Ok(r) = record(m, handle)
-                && let Some(l) = r.loaded.as_mut()
-            {
-                let pair = l.mark_sent();
-                if pair.0.is_some() || pair.1.is_some() {
-                    released.push(pair);
-                }
-            }
-        }
-        released
-    });
-    drop(released);
+    queue_sent(handles);
+    if !try_drain_sent() {
+        wake_sent_drainer();
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -4576,6 +5040,7 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
+#[cfg(feature = "diagnostics")]
 const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;

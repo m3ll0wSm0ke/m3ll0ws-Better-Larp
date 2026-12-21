@@ -190,11 +190,7 @@ fn local_first() {
 /// 1. `<root>/artwork`
 /// 2. `<game_dir>/artwork` and `<game_dir>/Artwork`
 /// 3. `%LOCALAPPDATA%/LarpLauncher/art` (or caller-provided state art dir)
-pub fn search_dirs(
-    root: &Path,
-    game_dir: Option<&Path>,
-    state_art: Option<&Path>,
-) -> Vec<PathBuf> {
+pub fn search_dirs(root: &Path, game_dir: Option<&Path>, state_art: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = vec![root.join("artwork")];
     if let Some(g) = game_dir {
         for sub in ["artwork", "Artwork"] {
@@ -230,9 +226,7 @@ pub fn load_custom_image(dirs: &[PathBuf], stem: &str) -> Option<image::DynamicI
             let Ok(data) = read(&path, 32 << 20) else {
                 continue;
             };
-            let Ok(mut reader) =
-                ImageReader::new(Cursor::new(data)).with_guessed_format()
-            else {
+            let Ok(mut reader) = ImageReader::new(Cursor::new(data)).with_guessed_format() else {
                 continue;
             };
             let mut lim = image::Limits::default();

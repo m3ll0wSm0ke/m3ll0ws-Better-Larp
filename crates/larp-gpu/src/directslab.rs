@@ -61,6 +61,30 @@ pub(crate) const MAX_SLICE: u64 = 48 << 10;
 
 const UNDER_16_GIB: u64 = 16 << 30;
 
+/// Growth slack above `2 * live_slice_bytes` allowed for `directslab` backing slabs (`32 MiB`).
+const SLAB_GROWTH_SLACK: u64 = 32 << 20;
+/// Lower/upper bounds on total `directslab` backing VRAM (`1/16` of card budget, clamped `64..=256 MiB`).
+const SLAB_CAP_MIN: u64 = 64 << 20;
+const SLAB_CAP_MAX: u64 = 256 << 20;
+
+fn slab_cap(card_budget: u64) -> u64 {
+    if card_budget == 0 {
+        SLAB_CAP_MAX
+    } else {
+        (card_budget / 16).clamp(SLAB_CAP_MIN, SLAB_CAP_MAX)
+    }
+}
+
+/// Budget and fragmentation gate for creating a fresh `4 MiB` `GPU_UPLOAD` slab.
+/// Refusing a new slab falls back to `ownedslab` / committed buffers tracked by `cardmem`.
+fn may_grow_slab(live_slice_bytes: u64, slab_bytes: u64, card_budget: u64, over_budget: bool) -> bool {
+    let next = slab_bytes.saturating_add(SLAB_SIZE);
+    if over_budget || next > slab_cap(card_budget) {
+        return false;
+    }
+    next <= live_slice_bytes.saturating_mul(2).saturating_add(SLAB_GROWTH_SLACK)
+}
+
 // memory.rs builds page-wide views with resource and copy bases both at zero.
 const _: () = assert!(MAX_SLICE < crate::pager::PAGE as u64);
 
@@ -78,6 +102,67 @@ static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[allow(dead_code)]
 pub(crate) fn stats() -> [u64; 4] {
     std::array::from_fn(|i| STATS[i].load(Ordering::Relaxed))
+}
+
+struct FirstFillCounters {
+    live_slices: AtomicU64,
+    live_slice_bytes: AtomicU64,
+    fills: AtomicU64,
+    fill_bytes: AtomicU64,
+    failed_reads: AtomicU64,
+    placement_fallbacks: AtomicU64,
+}
+
+static FIRST_FILLS: FirstFillCounters = FirstFillCounters {
+    live_slices: AtomicU64::new(0),
+    live_slice_bytes: AtomicU64::new(0),
+    fills: AtomicU64::new(0),
+    fill_bytes: AtomicU64::new(0),
+    failed_reads: AtomicU64::new(0),
+    placement_fallbacks: AtomicU64::new(0),
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FirstFillStats {
+    pub(crate) live_slices: u64,
+    pub(crate) live_slice_bytes: u64,
+    pub(crate) fills: u64,
+    pub(crate) fill_bytes: u64,
+    pub(crate) failed_reads: u64,
+    pub(crate) placement_fallbacks: u64,
+}
+
+pub(crate) fn first_fill_stats() -> FirstFillStats {
+    FirstFillStats {
+        live_slices: FIRST_FILLS.live_slices.load(Ordering::Relaxed),
+        live_slice_bytes: FIRST_FILLS.live_slice_bytes.load(Ordering::Relaxed),
+        fills: FIRST_FILLS.fills.load(Ordering::Relaxed),
+        fill_bytes: FIRST_FILLS.fill_bytes.load(Ordering::Relaxed),
+        failed_reads: FIRST_FILLS.failed_reads.load(Ordering::Relaxed),
+        placement_fallbacks: FIRST_FILLS.placement_fallbacks.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn first_fill_fallback() {
+    FIRST_FILLS.placement_fallbacks.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn first_fill_line(phase: &str) {
+    if !first_fill_on() {
+        return;
+    }
+    let stats = first_fill_stats();
+    tracing::info!(
+        "rebar_uploaded phase={phase} rebar_uploaded_live={} rebar_uploaded_mib={:.6} \
+         rebar_uploaded_direct_fills={} rebar_uploaded_direct_bytes={} \
+         rebar_uploaded_placement_fallbacks={} failed_reads={}",
+        stats.live_slices,
+        crate::hostmem::mib(stats.live_slice_bytes),
+        stats.fills,
+        stats.fill_bytes,
+        stats.placement_fallbacks,
+        stats.failed_reads,
+    );
 }
 
 /// Pure free-span tracker for a single slab (coalesces adjacent spans).
@@ -138,6 +223,14 @@ struct SlabRanges {
 }
 
 impl SlabRanges {
+    fn free_bytes(&self) -> u64 {
+        USABLE.saturating_sub(self.bump).saturating_add(self.free.bytes)
+    }
+
+    fn can_fit(&self, len: u64) -> bool {
+        self.bump + len <= USABLE || self.free.spans.values().any(|&n| n >= len)
+    }
+
     fn take(&mut self, len: u64) -> Option<(u64, bool)> {
         let slice = if let Some(at) = self.free.take(len) {
             (at, true)
@@ -230,18 +323,27 @@ impl<B> SlabPool<B> {
     }
 }
 
+impl<B> SlabPool<B> {
+    /// Picks the fullest existing slab that can fit `alloc_len` so sparser slabs
+    /// drain and release back to WDDM instead of staying pinned by transient slices.
+    fn pick_fullest_slab(&self, alloc_len: u64) -> Option<u64> {
+        self.slabs
+            .iter()
+            .filter(|(_, slab)| slab.ranges.free_bytes() >= alloc_len && slab.ranges.can_fit(alloc_len))
+            .min_by_key(|(id, slab)| (slab.ranges.free_bytes(), **id))
+            .map(|(&id, _)| id)
+    }
+}
+
 impl SlabPool<MappedSlab> {
-    /// Tries to allocate `alloc_len` from an existing slab (oldest first so
-    /// newest slabs empty and release first). Returns `(slab_id, offset,
-    /// buffer, data, gpu, needs_zero)`.
+    /// Tries to allocate `alloc_len` from the fullest fitting existing slab.
+    /// Returns `(slab_id, offset, buffer, data, gpu, needs_zero)`.
     fn try_take(&mut self, alloc_len: u64) -> Option<(u64, u64, ID3D12Resource, *mut u8, u64, bool)> {
-        for (&slab_id, slab) in &mut self.slabs {
-            if let Some((offset, needs_zero)) = slab.ranges.take(alloc_len) {
-                let MappedSlab { buffer, data, gpu } = &slab.backing;
-                return Some((slab_id, offset, buffer.clone(), *data, *gpu + offset, needs_zero));
-            }
-        }
-        None
+        let slab_id = self.pick_fullest_slab(alloc_len)?;
+        let slab = self.slabs.get_mut(&slab_id)?;
+        let (offset, needs_zero) = slab.ranges.take(alloc_len)?;
+        let MappedSlab { buffer, data, gpu } = &slab.backing;
+        Some((slab_id, offset, buffer.clone(), *data, *gpu + offset, needs_zero))
     }
 }
 
@@ -272,6 +374,7 @@ pub(crate) struct DirectLease {
     slab_id: u64,
     offset: u64,
     alloc_len: u64,
+    pub(crate) rebar: bool,
     /// A descriptor observed the address without keeping this lease.
     exported: AtomicBool,
 }
@@ -280,6 +383,10 @@ impl DirectLease {
     fn retire(&self, retired_at: u64) {
         STATS[2].fetch_sub(1, Ordering::Relaxed);
         STATS[3].fetch_sub(self.alloc_len, Ordering::Relaxed);
+        if self.rebar {
+            FIRST_FILLS.live_slices.fetch_sub(1, Ordering::Relaxed);
+            FIRST_FILLS.live_slice_bytes.fetch_sub(self.alloc_len, Ordering::Relaxed);
+        }
         let mut pool = pool_for(self.kind).lock().unwrap_or_else(|e| e.into_inner());
         pool.retire(Retired {
             slab_id: self.slab_id,
@@ -309,6 +416,38 @@ pub(crate) struct DirectAlloc {
     pub(crate) base_offset: u64,
     pub(crate) alloc_len: u64,
     pub(crate) lease: Arc<DirectLease>,
+    pub(crate) first: Option<FirstFill>,
+}
+
+pub(crate) struct FirstFill {
+    dst: *mut u8,
+    len: usize,
+    _lease: Arc<DirectLease>,
+}
+
+impl FirstFill {
+    pub(crate) fn write(self, read: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        let ok = unsafe { fill_wc(self.dst, self.len, read) };
+        FIRST_FILLS.fills.fetch_add(1, Ordering::Relaxed);
+        FIRST_FILLS.fill_bytes.fetch_add(self.len as u64, Ordering::Relaxed);
+        if !ok {
+            FIRST_FILLS.failed_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+}
+
+unsafe fn fill_wc(dst: *mut u8, len: usize, read: impl FnOnce(&mut [u8]) -> bool) -> bool {
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    let ok = read(into);
+    if !ok {
+        into.fill(0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    ok
 }
 
 // A staged descriptor can outlive its Shadow. Capture the exact lease used
@@ -327,7 +466,7 @@ impl Drop for ViewLeaseScope {
 
 pub(crate) fn capture_view_lease<R>(make: impl FnOnce() -> R) -> (R, Option<Arc<DirectLease>>) {
     // A known adapter on which slabs cannot be allocated needs no capture.
-    if crate::host::host_if_initialized().is_some_and(|host| !enabled(host)) {
+    if crate::host::host_if_initialized().is_some_and(|host| !capture_enabled(host)) {
         return (make(), None);
     }
     let _scope = ViewLeaseScope(VIEW_LEASE.replace(Some(None)));
@@ -393,6 +532,35 @@ fn enabled(host: &crate::host::Host) -> bool {
     })
 }
 
+fn first_fill_active(host: &crate::host::Host) -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let flag = crate::perf_flags::rebar_uploaded();
+        let native_gpu_upload = host.native_gpu_upload();
+        let active = flag && native_gpu_upload;
+        tracing::info!(active, flag, native_gpu_upload, "rebar uploaded: direct GPU_UPLOAD first fills (LARP_REBAR_UPLOADED)");
+        active
+    })
+}
+
+pub(crate) fn first_fill_on() -> bool {
+    crate::host::host_if_initialized().is_some_and(first_fill_active)
+}
+
+fn capture_enabled(host: &crate::host::Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled(host) || first_fill_active(host))
+}
+
+pub(crate) fn alloc_rebar(len: u64) -> Option<DirectAlloc> {
+    let alloc_len = slice_len(len)?;
+    let host = crate::host::host()?;
+    if len == 0 || !first_fill_active(host) || crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget {
+        return None;
+    }
+    alloc_slice(host, PoolKind::Uploaded, alloc_len, Some(len))
+}
+
 /// Rounded slice length for a title buffer of `len` bytes, or `None` if it
 /// exceeds [`MAX_SLICE`] and should use a standalone buffer.
 #[inline]
@@ -413,7 +581,7 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAl
     if !enabled(host) {
         return None;
     }
-    alloc_slice(host, kind, alloc_len)
+    alloc_slice(host, kind, alloc_len, None)
 }
 
 fn eligible_slice(len: u64, readback: bool) -> Option<u64> {
@@ -443,7 +611,7 @@ fn gpu_upload(host: &crate::host::Host) -> bool {
     card_mapped_supported(d3d12, d3d12 || host.verified_cvv_local_vram())
 }
 
-fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Option<DirectAlloc> {
+fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64, first_len: Option<u64>) -> Option<DirectAlloc> {
     let finished = crate::host::finished();
     let mut dropped = Vec::new();
     let hit = {
@@ -456,8 +624,18 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
+            let figures = crate::cardmem::figures_readonly(false);
+            let card_budget = figures.map_or(0, |f| f.budget);
+            let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
+                || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
+            if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
+                return None;
+            }
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
             let (buf, data) = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)?;
+            if data.is_null() {
+                return None;
+            }
             crate::host::name(&buf, || match kind {
                 PoolKind::Uploaded => "direct slab: uploaded buffer objects (4 MiB)".into(),
                 PoolKind::Taken => "direct slab: taken WC buffers (4 MiB)".into(),
@@ -495,19 +673,23 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(alloc_len, Ordering::Relaxed);
 
-    Some(DirectAlloc {
-        buffer,
-        gpu,
-        base_offset: offset,
-        alloc_len,
-        lease: Arc::new(DirectLease {
-            kind,
-            slab_id,
-            offset,
-            alloc_len,
-            exported: AtomicBool::new(false),
-        }),
-    })
+    let rebar = first_len.is_some();
+    if rebar {
+        FIRST_FILLS.live_slices.fetch_add(1, Ordering::Relaxed);
+        FIRST_FILLS.live_slice_bytes.fetch_add(alloc_len, Ordering::Relaxed);
+    }
+    let lease = Arc::new(DirectLease { kind, slab_id, offset, alloc_len, rebar, exported: AtomicBool::new(false) });
+    let first = match first_len {
+        Some(len) => {
+            if kind != PoolKind::Uploaded || len > alloc_len || offset.checked_add(alloc_len)? > USABLE {
+                return None;
+            }
+            let dst = unsafe { slab_data.add(offset as usize) };
+            Some(FirstFill { dst, len: len as usize, _lease: lease.clone() })
+        }
+        None => None,
+    };
+    Some(DirectAlloc { buffer, gpu, base_offset: offset, alloc_len, lease, first })
 }
 
 /// SAFETY: the caller owns `len` writable bytes at `data`, with no pending GPU access.
@@ -522,7 +704,7 @@ unsafe fn zero_slice(data: *mut u8, len: usize) {
 
 /// Reclaims fence-completed retired slices and drops completely empty `4 MiB`
 /// slabs across both pools (called periodically from submission trim).
-pub(crate) fn reclaim() {
+pub(crate) fn reclaim() -> u64 {
     let finished = crate::host::finished();
     let mut dropped = Vec::new();
     for kind in [PoolKind::Uploaded, PoolKind::Taken] {
@@ -530,7 +712,9 @@ pub(crate) fn reclaim() {
             pool.drain_retired(finished, &mut dropped);
         }
     }
+    let bytes = dropped.len() as u64 * SLAB_SIZE;
     release_slabs(dropped);
+    bytes
 }
 
 #[cfg(test)]
@@ -655,6 +839,63 @@ mod tests {
         assert!(pool.retired.is_empty());
         assert!(pool.slabs.is_empty());
         assert!(dropped.iter().map(|slab| slab.backing).eq(1..=8));
+    }
+
+    #[test]
+    fn may_grow_slab_caps_total_vram_and_blocks_over_budget_growth() {
+        let gib = 1u64 << 30;
+        assert_eq!(slab_cap(0), SLAB_CAP_MAX);
+        assert_eq!(slab_cap(8 * gib), 256 << 20);
+        assert_eq!(slab_cap(16 * gib), 256 << 20);
+        assert_eq!(slab_cap(512 << 20), SLAB_CAP_MIN);
+
+        // Fresh pool under budget is allowed up to SLAB_GROWTH_SLACK.
+        assert!(may_grow_slab(0, 0, 12 * gib, false));
+        assert!(may_grow_slab(0, SLAB_GROWTH_SLACK - SLAB_SIZE, 12 * gib, false));
+        // Past 2 * live + slack is refused (prevents fragmentation/leak runaway).
+        assert!(!may_grow_slab(0, SLAB_GROWTH_SLACK, 12 * gib, false));
+        assert!(may_grow_slab(16 << 20, 60 << 20, 12 * gib, false));
+        assert!(!may_grow_slab(16 << 20, 64 << 20, 12 * gib, false));
+        // Over budget always refuses new 4 MiB slabs.
+        assert!(!may_grow_slab(64 << 20, 4 << 20, 12 * gib, true));
+        // Hard cap stops growth even with huge live slice bytes.
+        assert!(!may_grow_slab(512 << 20, SLAB_CAP_MAX, 16 * gib, false));
+    }
+
+    #[test]
+    fn capture_view_lease_retains_reusability_and_fullest_slab_drains_sparse() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::capture_view_lease_retains_reusability_and_fullest_slab_drains_sparse"),
+            None,
+            &[("LARP_REBAR_UPLOADED", Some("1"))],
+            || {
+                let lease = Arc::new(DirectLease {
+                    kind: PoolKind::Uploaded,
+                    slab_id: 999_999,
+                    offset: 0,
+                    alloc_len: ALIGN,
+                    rebar: false,
+                    exported: AtomicBool::new(false),
+                });
+                let ((), captured) = capture_view_lease(|| note_view_lease(&lease));
+                let captured = captured.expect("capture_view_lease must capture the exact DirectLease");
+                assert!(Arc::ptr_eq(&captured, &lease));
+                assert!(!lease.exported.load(Ordering::Relaxed), "captured view lease must NOT mark slice exported");
+                // Avoid touching global UPLOADED pool on Drop in this unit test by forgetting synthetic test lease.
+                std::mem::forget(captured);
+                std::mem::forget(lease);
+
+                let mut pool = SlabPool::<()>::new();
+                pool.slabs.insert(1, Slab { backing: (), ranges: SlabRanges::default() });
+                pool.slabs.insert(2, Slab { backing: (), ranges: SlabRanges::default() });
+                // Slab 1 has 1 slice (sparse), slab 2 has 4 slices (fuller): next pick must prefer slab 2.
+                let _ = pool.slabs.get_mut(&1).unwrap().ranges.take(ALIGN).unwrap();
+                for _ in 0..4 {
+                    let _ = pool.slabs.get_mut(&2).unwrap().ranges.take(ALIGN).unwrap();
+                }
+                assert_eq!(pool.pick_fullest_slab(ALIGN), Some(2));
+            },
+        );
     }
 
     #[test]
@@ -796,6 +1037,138 @@ mod tests {
                 assert_eq!(stats(), [0; 4]);
             },
         );
+    }
+
+    #[test]
+    fn first_fill_only_writes_payload_and_zeros_faulted_reads() {
+        let mut mem = vec![0x91; ALIGN as usize * 3];
+        let start = ALIGN as usize;
+        let len = start - 5;
+        mem[start..2 * start].fill(0);
+        unsafe {
+            let ptr = mem.as_mut_ptr().add(start);
+            assert!(fill_wc(ptr, len, |dst| {
+                dst.fill(0x42);
+                true
+            }));
+            assert!(mem[start..start + len].iter().all(|&b| b == 0x42));
+            assert!(mem[start + len..2 * start].iter().all(|&b| b == 0));
+            assert!(!fill_wc(ptr, len, |dst| {
+                dst[0] = 1;
+                false
+            }));
+        }
+        assert!(mem[start..2 * start].iter().all(|&b| b == 0));
+        assert!(mem[..start].iter().chain(&mem[2 * start..]).all(|&b| b == 0x91));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD support"]
+    fn uploaded_native_first_fill_and_view_retirement_on_large_adapter() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::uploaded_native_first_fill_and_view_retirement_on_large_adapter"),
+            Some("32768"),
+            &[("LARP_REBAR_UPLOADED", Some("1")), ("LARP_FED_DIRECT", Some("0"))],
+            || {
+                let host = crate::host::host().expect("D3D12 host");
+                assert!(alloc(PoolKind::Taken, ALIGN, false).is_none());
+                assert!(alloc(PoolKind::Uploaded, ALIGN, false).is_none());
+                assert!(host.native_gpu_upload());
+                let anchor = alloc_rebar(ALIGN).unwrap();
+                let mut slice = alloc_rebar(ALIGN - 7).unwrap();
+                assert_eq!(slice.base_offset, ALIGN);
+                assert!(slice.lease.rebar);
+                let mut props = D3D12_HEAP_PROPERTIES::default();
+                unsafe { slice.buffer.GetHeapProperties(Some(&mut props), None) }.unwrap();
+                assert_eq!(props.Type, D3D12_HEAP_TYPE_GPU_UPLOAD);
+                assert_eq!(
+                    first_fill_stats(),
+                    FirstFillStats { live_slices: 2, live_slice_bytes: 2 * ALIGN, ..FirstFillStats::default() }
+                );
+                assert!(slice.first.take().unwrap().write(|dst| {
+                    dst.fill(0x53);
+                    true
+                }));
+                assert_eq!(
+                    first_fill_stats(),
+                    FirstFillStats { live_slices: 2, live_slice_bytes: 2 * ALIGN, fills: 1, fill_bytes: ALIGN - 7, ..FirstFillStats::default() }
+                );
+                gpu_reads_payload_then_zeros(host, &slice, 0x53, ALIGN - 7);
+                let (_, held) = capture_view_lease(|| note_view_lease(&slice.lease));
+                assert!(held.is_some());
+                drop(slice);
+                finish_submission(host);
+                let next = alloc_rebar(ALIGN).unwrap();
+                assert_ne!(next.base_offset, ALIGN);
+                drop(held);
+                finish_submission(host);
+                let reused = alloc_rebar(ALIGN).unwrap();
+                assert_eq!(reused.base_offset, ALIGN);
+                gpu_reads_pattern(host, &reused, 0);
+                drop((anchor, next, reused));
+                finish_submission(host);
+                reclaim();
+                assert_eq!(stats(), [0; 4]);
+                assert_eq!(first_fill_stats(), FirstFillStats { fills: 1, fill_bytes: ALIGN - 7, ..FirstFillStats::default() });
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD support"]
+    fn rebar_uploaded_kill_switch_refuses_first_fill_slices_and_view_capture() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::rebar_uploaded_kill_switch_refuses_first_fill_slices_and_view_capture"),
+            Some("32768"),
+            &[("LARP_REBAR_UPLOADED", Some("0")), ("LARP_FED_DIRECT", Some("0"))],
+            || {
+                let host = crate::host::host().expect("D3D12 host");
+                assert!(host.native_gpu_upload());
+                assert!(alloc_rebar(ALIGN).is_none());
+                assert!(!capture_enabled(host));
+                assert_eq!(stats(), [0; 4]);
+                assert_eq!(first_fill_stats(), FirstFillStats::default());
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires vkd3d-proton, whose VKD3D_CONFIG hides the GPU_UPLOAD heap"]
+    fn adapter_without_gpu_upload_heap_refuses_first_fill_slices_and_view_capture() {
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::adapter_without_gpu_upload_heap_refuses_first_fill_slices_and_view_capture"),
+            Some("32768"),
+            &[("LARP_REBAR_UPLOADED", Some("1")), ("LARP_FED_DIRECT", Some("1")), ("VKD3D_CONFIG", Some("no_gpu_upload_heap"))],
+            || {
+                let host = crate::host::host().expect("D3D12 host");
+                assert!(!host.native_gpu_upload());
+                assert!(!gpu_upload(host));
+                assert!(crate::perf_flags::rebar_uploaded());
+                assert!(alloc_rebar(ALIGN).is_none());
+                assert!(alloc(PoolKind::Uploaded, ALIGN, false).is_none());
+                assert!(alloc_slice(host, PoolKind::Uploaded, ALIGN, Some(ALIGN)).is_none());
+                assert!(!capture_enabled(host));
+                assert_eq!(stats(), [0; 4]);
+                assert_eq!(first_fill_stats(), FirstFillStats::default());
+            },
+        );
+    }
+
+    fn gpu_reads_payload_then_zeros(host: &crate::host::Host, slice: &DirectAlloc, byte: u8, payload: u64) {
+        let out = host.read_back_buffer(crate::hostmem::Pool::ReadBack, ALIGN).expect("readback buffer");
+        let list = host.new_list().expect("copy list");
+        list.mark_work();
+        unsafe { list.list.CopyBufferRegion(&out, 0, &slice.buffer, slice.base_offset, ALIGN) };
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        unsafe {
+            out.Map(0, None, Some(&mut data)).expect("map readback");
+            let got = std::slice::from_raw_parts(data.cast::<u8>(), ALIGN as usize);
+            assert!(got[..payload as usize].iter().all(|&actual| actual == byte));
+            assert!(got[payload as usize..].iter().all(|&actual| actual == 0));
+            out.Unmap(0, None);
+        }
     }
 
     fn gpu_reads_pattern(host: &crate::host::Host, slice: &DirectAlloc, byte: u8) {

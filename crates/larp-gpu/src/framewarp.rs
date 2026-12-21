@@ -21,10 +21,11 @@ enum Mode {
     Ngx,
 }
 
-fn parse_mode_with_alias(value: Option<&str>, alias: Option<&str>, backend: Option<&str>) -> Mode {
+fn parse_mode_with_alias(value: Option<&str>, alias: Option<&str>, reflex: Option<&str>, backend: Option<&str>) -> Mode {
     let chosen = value
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| alias.filter(|v| !v.trim().is_empty()));
+        .or_else(|| alias.filter(|v| !v.trim().is_empty()))
+        .or_else(|| reflex.filter(|v| v.trim().eq_ignore_ascii_case("frame_warp")).map(|_| "on"));
     parse_mode(chosen, backend)
 }
 
@@ -67,6 +68,7 @@ fn mode() -> Mode {
         let mode = parse_mode_with_alias(
             std::env::var("LARP_FRAME_WARP").ok().as_deref(),
             std::env::var("LARP_REFLEX2").ok().as_deref(),
+            std::env::var("LARP_REFLEX").ok().as_deref(),
             std::env::var("LARP_FRAME_WARP_BACKEND").ok().as_deref(),
         );
         match mode {
@@ -1131,9 +1133,18 @@ mod tests {
         for value in ["Off", "0"] {
             assert_eq!(parse_mode(Some(value), Some("NGX")), Mode::Off);
         }
-        assert_eq!(parse_mode_with_alias(None, Some("1"), None), Mode::Native);
-        assert_eq!(parse_mode_with_alias(Some("off"), Some("1"), None), Mode::Off);
-        assert_eq!(parse_mode_with_alias(Some(""), Some("ngx"), None), Mode::Ngx);
+        assert_eq!(parse_mode_with_alias(None, Some("1"), None, None), Mode::Native);
+        assert_eq!(parse_mode_with_alias(Some("off"), Some("1"), None, None), Mode::Off);
+        assert_eq!(parse_mode_with_alias(Some(""), Some("ngx"), None, None), Mode::Ngx);
+        assert_eq!(parse_mode_with_alias(None, None, Some("frame_warp"), None), Mode::Native);
+        assert_eq!(parse_mode_with_alias(None, None, Some(" Frame_Warp "), Some("ngx")), Mode::Ngx);
+        assert_eq!(parse_mode_with_alias(Some(""), None, Some("FRAME_WARP"), None), Mode::Native);
+        for off in ["0", "off", "false"] {
+            assert_eq!(parse_mode_with_alias(Some(off), None, Some("frame_warp"), None), Mode::Off, "{off}");
+        }
+        for reflex in ["on", "boost", "reflex", "reflex_boost", "off"] {
+            assert_eq!(parse_mode_with_alias(None, None, Some(reflex), None), Mode::Off, "{reflex}");
+        }
         assert!(parse_with_fg(None));
         assert!(parse_with_fg(Some("1")));
         assert!(!parse_with_fg(Some("0")));
