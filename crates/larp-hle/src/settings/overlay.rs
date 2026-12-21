@@ -933,6 +933,34 @@ pub(crate) fn native_preset() -> Option<u8> {
 /// the same paths as the menu and are kept in the same files.
 pub struct OverlaySettings;
 
+/// The launcher's multiplayer join code (`multiplayer/join-code.txt` beside `lmb.toml`, written while that PC hosts
+/// with a code or plays through one), read at most every 2 s: the menu asks for it every time it refreshes.
+fn shown_join_code() -> larp_ingame_ui::host::JoinCode {
+    use std::time::{Duration, Instant};
+    static SHOWN: std::sync::Mutex<Option<(Instant, larp_ingame_ui::host::JoinCode)>> = std::sync::Mutex::new(None);
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, code)) = *shown && at.elapsed() < Duration::from_secs(2) {
+        return code;
+    }
+    let text = lmb_config::active_path()
+        .and_then(|config| config.parent().map(|dir| dir.join("multiplayer").join("join-code.txt")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let code = join_code_from(&text);
+    *shown = Some((Instant::now(), code));
+    code
+}
+
+/// A join code as the launcher writes it (`MP-`, letters, digits and dashes), or empty for anything else.
+fn join_code_from(text: &str) -> larp_ingame_ui::host::JoinCode {
+    let text = text.trim();
+    let looks = text.len() > 3
+        && text.len() < 128
+        && text[..3].eq_ignore_ascii_case("MP-")
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if looks { larp_ingame_ui::host::JoinCode::format(format_args!("{text}")) } else { larp_ingame_ui::host::JoinCode::new() }
+}
+
 impl OverlayHost for OverlaySettings {
     fn apply_live_setting(&mut self, id: SettingId, value: u8, _when: Takes) -> Result<Takes, HostError> {
         let mut guard = state();
@@ -981,6 +1009,10 @@ impl OverlayHost for OverlaySettings {
 
     fn undo_last(&mut self, restored: &[(SettingId, u8)]) {
         println!("settings       overlay: undid {} change(s)", restored.len());
+    }
+
+    fn join_code(&self) -> larp_ingame_ui::host::JoinCode {
+        shown_join_code()
     }
 
     fn current_display_info(&self) -> DisplayInfo {

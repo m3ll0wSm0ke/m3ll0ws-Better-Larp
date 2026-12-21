@@ -1442,3 +1442,14 @@ pad_chord = false
     }
     assert!(std::fs::read_to_string(ini).unwrap().contains("frame_generation = off"));
 }
+
+#[test]
+fn the_join_code_is_shown_only_as_the_launcher_writes_it() {
+    use super::join_code_from;
+    let code = format!("MP-{}-SECRETWORD", "a".repeat(52));
+    assert_eq!(join_code_from(&format!("{code}\r\n")).as_str(), code);
+    assert_eq!(join_code_from("mp-abc").as_str(), "mp-abc");
+    for junk in ["", "MP-", "hello", "MP-abc def", "MP-<script>", &format!("MP-{}", "a".repeat(200))] {
+        assert_eq!(join_code_from(junk).as_str(), "", "{junk:?}");
+    }
+}
