@@ -79,7 +79,7 @@ pipelines: every queued one is made, the title gets its input
 ```
 your controller, keyboard, and mouse will immediately work!
 
-Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
+Right after the counter reaches 100%, the title lands on its start screen, a plain grey screen with **ACCOUNT PICKER (Y)** and **PLAYER (A)** in the corner. The launcher presses **Player (A)** for you about a second later (`LARP_AUTO_PLAYER=0` turns that off); pressing any button or key yourself first leaves the choice to you.
 
 ---
 

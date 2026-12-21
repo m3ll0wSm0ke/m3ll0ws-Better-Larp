@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod engage;
 mod feedback;
 pub mod mouse;
 mod overlay;
@@ -1164,7 +1165,17 @@ impl Hub {
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
+        let user = raw_pads.iter().flatten().any(|p| p.buttons != 0) || !keys.is_empty();
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        if !script::host_input_isolated() {
+            engage::poll(engage::Seen {
+                hold: larp_gpu::pipeline::holding_input(),
+                blocked,
+                world: larp_gpu::world_entered(),
+                user,
+                added: crate::modules::xuser::added(),
+            });
+        }
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {
@@ -1407,6 +1418,8 @@ impl State {
                 pad
             };
             let pad = if blocked { PadState::default() } else { pad };
+            // The start screen's Player (A), pressed for the player (`engage`).
+            let pad = if blocked || isolated { pad } else { PadState { buttons: pad.buttons | engage::held(), ..pad } };
             let pad = if isolated || mnk_disabled {
                 pad
             } else {
