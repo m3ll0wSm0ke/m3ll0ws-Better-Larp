@@ -115,7 +115,7 @@ impl Record {
         atomic(&self.path(dir), &canonical(self)?)
     }
     pub fn decline(&mut self, dir: &Path) -> Result<()> {
-        ensure!(self.state == State::Offer);
+        ensure!(self.state == State::Offer, "{}", not_now(self.state));
         self.state = State::Declined;
         self.save(dir)
     }
@@ -128,7 +128,9 @@ impl Record {
     ) -> Result<()> {
         ensure!(
             self.state == State::Offer
-                || retry && matches!(self.state, State::Declined | State::Failed)
+                || retry && matches!(self.state, State::Declined | State::Failed),
+            "{}",
+            not_now(self.state)
         );
         ensure!(
             matches!(self.target, 1024 | 2048) && self.last_read.is_some_and(|n| n < self.target)
@@ -290,6 +292,19 @@ fn run_query(
     ensure!(status.success(), "NVIDIA profile check failed ({status})");
     Ok(parse_heap(&text, leaf))
 }
+/// Why the shader heap button does nothing in this state, in words a player understands (it was a raw
+/// "Condition failed: `self.state == State::Offer || ...`").
+fn not_now(state: State) -> &'static str {
+    match state {
+        State::Requested => "The NVIDIA profile change is already made: restart the PC (or the driver) and check again",
+        State::Verified | State::Adequate => "The NVIDIA shader heap is already large enough: nothing to change",
+        State::Declined => "You turned this fix down: press Fix to change the NVIDIA profile after all",
+        State::Failed => "The last change did not take: press Fix to try again",
+        State::Unknown => "The NVIDIA profile could not be read on this PC",
+        State::Offer => "The NVIDIA profile can be changed now",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,4 +386,16 @@ fn timeout_pending() {
             .state,
         State::Verified
     )
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+    #[test]
+    fn every_state_says_why_in_plain_words() {
+        for state in [State::Unknown, State::Adequate, State::Offer, State::Requested, State::Verified, State::Declined, State::Failed] {
+            let text = not_now(state);
+            assert!(!text.contains("State::") && !text.contains("self.") && text.len() > 20, "{state:?}: {text}");
+        }
+    }
 }
