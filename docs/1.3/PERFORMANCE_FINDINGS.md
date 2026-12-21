@@ -158,3 +158,37 @@ lead L1 came from comparing different places. What sets the frame rate on PC A a
 draws: about 26 fps at 9,000+ draws, near 40 under 3,000. Whether each draw costs CPU time (translating and submitting
 it) or GPU time is the next question: it needs the card clock (`LARP_CARD_CLOCK`, `LARP_CARD_TIMES`, see "How to
 measure"). GPU use by nvidia-smi was about 80 % in S2, not 99 %, which leans toward the CPU side; not proven.
+
+## Session S4: PC A, 2026-12-21 07:04-07:12 UTC (recorder on)
+
+Settings at the start as S3 (DLSS Quality, DLSS 5 on). Sources: `logs/play.log.err` (as of 07:12),
+`perf-captures/2026-12-21_02-05-49`. 79 gameplay windows, 16.2 fps: 26-32 fps until 07:08:37, then 0.5-6 fps until
+the game was closed at 07:12:22.
+
+### Finding F5: after card memory goes over budget, the game can stay at ~5 fps with memory back under budget
+
+Order of events (log):
+- 07:08:35 DLSS 5 turned off in F10. 07:08:40 upscaler set to DLAA (scale 1.0): the game's frame reset makes its
+  targets at 1920x1072 (alias pool 2585 MB own + 1009 MB shared, up from 1860 + 771 at Quality) and the DLSS feature
+  takes 450 MB. Card memory 105 % of budget; textures thinned to level 4 of 4.
+- 07:09:49-07:10:20 the player went to Performance, DLAA again, then Quality. Peak 8531 MB of a 6806 MB budget.
+- From 07:10:42 card memory is 75-84 % of budget (5.4-5.8 GB) with Quality again, but every window until the end is
+  5.5-6 fps (~170 ms frames), for 100 s.
+
+GPU while stuck (nvidia-smi): **99 % busy but 60-65 W (140 W in normal play), memory controller 5-8 % (26 %),
+temperature falling from 78 C to 58 C.** CPU and disk normal (busiest thread 82 %, page reads 94/s). A GPU that is
+"busy" without drawing power or using its own memory is waiting: the likely cause is resources it uses every frame
+that now sit in system memory, read across PCIe. "PC's shared with the card in use" rose only 1101 -> 1135 MB, so
+the size of what moved is not known from this.
+
+Same pattern as F1 (S1, 06:05:57-06:06:08: memory back at 89 %, frames still ~182 ms), where it came back after the
+game made its targets once more.
+
+Relevant code: `larp-gpu residency.rs` gives render targets, depth, frame generation surfaces and card buffer heaps
+WDDM priority HIGH so that under pressure Windows evicts cold streamed textures first, but `decide` turns that off on
+cards under 10 GB (`heaps::low_end`), so on 8 GB cards, the ones under pressure, it is off (S4 log:
+`residency: ... on=false mode=Auto dedicated_mb=7949`). From upstream 0.7.0; no reason written down here or upstream.
+
+Test (next): `LARP_RESIDENCY_PRIORITY = "1"` in `[overrides]`, the same steps (Quality, DLAA, back to Quality) three
+times each with it off and on; does fps come back once memory is under budget; normal play fps the same?
+Also to look at: whether the engine can move what was evicted back (`EnqueueMakeResident`) once memory is free.
