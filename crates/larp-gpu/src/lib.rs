@@ -143,6 +143,7 @@ mod uber_guard;
 mod uber_spec;
 pub mod reflex;
 pub mod regions;
+mod reserve;
 mod residency;
 pub mod resource;
 pub mod root;

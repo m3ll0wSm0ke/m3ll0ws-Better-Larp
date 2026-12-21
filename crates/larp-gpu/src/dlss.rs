@@ -1236,9 +1236,12 @@ pub fn stage_sr_preset(name: &str) {
     ASKED_SR_PRESET.store(parse_sr_preset(Some(name)), Relaxed);
 }
 
+/// A live preset change from the menu. No frame reset: the next evaluate finds the feature made with another preset
+/// (`matches_feature` compares `preset`) and makes it again, as `ask_rr_preset` already does for Ray Reconstruction.
+/// The title's full frame reset made every render target again (744 MB on 1080p) and, on an 8 GB card, left the game
+/// at 1-7 fps for tens of seconds (docs/1.3/PERFORMANCE_FINDINGS.md, F1 and F5).
 pub fn set_sr_preset(name: &str) {
     stage_sr_preset(name);
-    BOOT_RESET_PENDING.store(true, Relaxed);
 }
 
 fn current_preset(ngx: &Ngx, rr: bool) -> u32 {
@@ -3812,7 +3815,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_sr_preset_selects_the_new_hint_and_requests_a_renderer_reset() {
+    fn a_live_sr_preset_selects_the_new_hint_without_a_frame_reset() {
         use super::{ASKED_SR_PRESET, BOOT_RESET_PENDING, PRESET_DEFAULT, PRESET_K, PRESET_M, Relaxed, set_sr_preset};
         let before = ASKED_SR_PRESET.load(Relaxed);
         let pending = BOOT_RESET_PENDING.load(Relaxed);
@@ -3823,7 +3826,7 @@ mod tests {
             assert!(!BOOT_RESET_PENDING.load(Relaxed));
             set_sr_preset(choice);
             assert_eq!(ASKED_SR_PRESET.load(Relaxed), preset);
-            assert!(BOOT_RESET_PENDING.load(Relaxed));
+            assert!(!BOOT_RESET_PENDING.load(Relaxed));
         }
         ASKED_SR_PRESET.store(before, Relaxed);
         BOOT_RESET_PENDING.store(pending, Relaxed);
