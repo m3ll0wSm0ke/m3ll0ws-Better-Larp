@@ -23941,6 +23941,13 @@ impl Host {
         Some([all(&own), all(&shared)])
     }
 
+    /// Reserves `bytes` of the card's own memory for this process (`crate::reserve`).
+    pub(crate) fn set_video_memory_reservation(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else { return Ok(()) };
+        // SAFETY: a plain call on the live adapter; Windows clamps nothing and refuses more than may be reserved.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
+    }
+
     /// Read each DXGI segment independently so an unavailable segment can be shown as such.
     pub(crate) fn video_memory_segments(&self) -> [Option<[u64; 4]>; 2] {
         [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|segment| {

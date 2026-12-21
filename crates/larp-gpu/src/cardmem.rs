@@ -288,6 +288,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
         used,
         non_local: [shared_budget, shared_used],
     });
+    crate::reserve::step();
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.slabs = crate::ownedslab::stats().1;
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
