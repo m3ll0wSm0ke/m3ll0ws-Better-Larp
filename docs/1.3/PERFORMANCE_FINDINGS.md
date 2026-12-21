@@ -61,7 +61,7 @@ Reflex on, texture detail full. No card clock (busy share unknown). Source: the 
 - Card memory in steady play 5.3-5.8 GB of a 6.8 GB budget (78-85 %).
 - The game process: 9.7 GB private and resident (06:07:34), on a 32 GB PC.
 
-### Lead L1: DLSS 5 costs about 3 ms a frame on PC A (needs a controlled A/B)
+### Lead L1: DLSS 5 costs about 3 ms a frame on PC A: NOT SUPPORTED by S3 (see F4)
 
 Same session, different places (not controlled):
 
@@ -129,3 +129,32 @@ Each 5-second game window joined with the recorder's seconds in it:
   translation) takes time from the frame. Next: card clock on (to get the GPU's own frame time), and the engine's own
   counters per window (textures made, pipelines made) next to fps. GPU-side, the steady 28-32 fps stretches have Reflex
   sleeping 8-17 ms, so the GPU sets the pace there (DLSS 5 on: lead L1).
+
+## Session S3: PC A, 2026-12-21 06:35-07:04 UTC (29 min free play, recorder on): extended play
+
+Settings as S2 (DLSS Quality, preset L, frame generation off). DLSS 5 on, but paused for GPU memory pressure
+06:51:21-06:56:25 and from 07:00:00. Card clock off. Sources: `logs/play.log.err.prev` (as of 07:04),
+`perf-captures/2026-12-21_01-37-45`.
+
+- 333 gameplay windows (1665 s): **31.4 fps**; 148 under 30, 28 under 25, 2 under 20 (worst 17.5 fps).
+- Per 5 minutes: 30.9, 28.6, 28.8, 31.1, 38.0, 30.6 fps: no steady decline; the places differ.
+- Game private memory 17.9 GB (06:42) -> 19.2 GB (07:03), about +65 MB a minute; 8.3 GB of RAM still free at the end.
+- Card memory 5.9-6.6 GB of a 6.8 GB budget (87-95 %) all session; DLSS 5 paused twice for it after 15 minutes.
+
+### Finding F4: fps follows the scene's draw count; DLSS 5 on or off makes little difference (S2 + S3)
+
+Windows grouped by draws per frame (DLSS 5 state from the log's pause/resume lines):
+
+| draws/frame | S2 on | S3 on | S3 off |
+|---|---|---|---|
+| < 3,000 | 37.4 (15) | 39.7 (53) | 36.6 (30) |
+| 3,000-5,000 | 30.2 (14) | 28.6 (30) | 30.8 (47) |
+| 5,000-7,000 | 31.6 (19) | 29.9 (49) | 28.7 (25) |
+| 7,000-9,000 | 28.7 (32) | 28.3 (81) | 26.0 (6) |
+| 9,000+ | 25.8 (13) | 25.8 (12) | - |
+
+fps (windows). At the same draw count DLSS 5 changes fps by 1-3 in either direction, inside the scatter. The earlier
+lead L1 came from comparing different places. What sets the frame rate on PC A at DLSS Quality is how much the scene
+draws: about 26 fps at 9,000+ draws, near 40 under 3,000. Whether each draw costs CPU time (translating and submitting
+it) or GPU time is the next question: it needs the card clock (`LARP_CARD_CLOCK`, `LARP_CARD_TIMES`, see "How to
+measure"). GPU use by nvidia-smi was about 80 % in S2, not 99 %, which leans toward the CPU side; not proven.
