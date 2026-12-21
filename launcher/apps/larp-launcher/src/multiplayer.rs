@@ -1,6 +1,9 @@
 //! Multiplayer sessions. The session program (`multiplayer\vimp.exe`, UNBOUND MULTIPLAYER) prepares a session: the client
 //! in `mods`, a data folder of its own, the server's files. The launcher then starts the game as it always does, with the
 //! player's `lmb.toml`. When the game closes the session program puts the mods back.
+//!
+//! Story play loads the client too, offline, for the one menu (M3LL0W'S BETTER LARP MENU): `vimp solo` puts it in for that
+//! game only, and its handoff may only say `VIMP_SOLO=1` ([`prepare_solo`]): never a server or another data folder.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -22,6 +25,7 @@ pub const MODS: &str = "LMB_MP_MODS";
 pub const PREFIX: &str = "LMB_MP_";
 
 const HANDOFF: &str = "logs/multiplayer-session.json";
+const SOLO_HANDOFF: &str = "logs/multiplayer-solo.json";
 const LOG: &str = "logs/multiplayer.log";
 const DATA: &str = "LARP_DATA_DIR";
 
@@ -844,6 +848,49 @@ pub fn prepare(root: &Path, title: &Path, vars: &Map<String, String>, req: &Requ
     Ok(session)
 }
 
+/// Story play with the one menu (the multiplayer client offline, `VIMP_SOLO`): the session program puts the client in
+/// for this game only (`vimp solo`) and its guard takes it out when the game closes. Its handoff may hold `VIMP_SOLO=1`
+/// and nothing else: no data folder (the story's own, which the client in offline mode never touches), no arguments.
+pub fn prepare_solo(root: &Path, title: &Path) -> Result<Map<String, String>> {
+    let exe = program(root);
+    ensure!(exe.is_file(), "Multiplayer is not installed (multiplayer\\vimp.exe is missing)");
+    let (file, log) = (root.join(SOLO_HANDOFF), root.join(LOG));
+    fs::create_dir_all(root.join("logs"))?;
+    if file.try_exists()? {
+        fs::remove_file(&file)?;
+    }
+    let out = fs::File::create(&log)?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("solo")
+        .arg("--larp")
+        .arg(root)
+        .arg("--game")
+        .arg(title)
+        .arg("--handoff")
+        .arg(&file)
+        .args(["--owner-pid", &std::process::id().to_string()]);
+    let status = own_process(root, &mut cmd)
+        .stdout(out.try_clone()?)
+        .stderr(out)
+        .status()
+        .context("Cannot start the multiplayer session program")?;
+    if !status.success() {
+        bail!("{}", reason(&fs::read(&log).unwrap_or_default()));
+    }
+    let raw = fs::read(&file).context("The multiplayer mod is too old for the menu in story play")?;
+    let _ = fs::remove_file(&file);
+    read_solo(&raw)
+}
+
+fn read_solo(raw: &[u8]) -> Result<Map<String, String>> {
+    let h: Handoff = serde_json::from_slice(raw).context("Unreadable story play handoff")?;
+    ensure!(h.version == 1, "The multiplayer mod is newer than this launcher. Update the launcher.");
+    ensure!(h.title_args.is_empty(), "Unexpected game arguments for story play");
+    let only = Map::from([("VIMP_SOLO".to_owned(), "1".to_owned())]);
+    ensure!(h.env == only, "Unexpected settings for story play: never on another data folder or a server");
+    Ok(h.env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,6 +1089,28 @@ mod tests {
     }
 
     #[test]
+    fn story_play_takes_only_vimp_solo() {
+        let raw = |env: serde_json::Value, args: serde_json::Value, v: u32| {
+            serde_json::json!({"version": v, "env": env, "title_args": args}).to_string()
+        };
+        let none = serde_json::json!([]);
+        let good = raw(serde_json::json!({"VIMP_SOLO": "1"}), none.clone(), 1);
+        assert_eq!(read_solo(good.as_bytes()).unwrap(), Map::from([("VIMP_SOLO".to_owned(), "1".to_owned())]));
+        for (env, args, v) in [
+            (serde_json::json!({"VIMP_SOLO": "1", DATA: "C:/vimp/Jay/data"}), none.clone(), 1),
+            (serde_json::json!({"VIMP_SOLO": "1", "VIMP_SERVER": "h:1"}), none.clone(), 1),
+            (serde_json::json!({"VIMP_SOLO": "0"}), none.clone(), 1),
+            (serde_json::json!({}), none.clone(), 1),
+            (serde_json::json!({"VIMP_SOLO": "1"}), serde_json::json!(["-skipToIIS"]), 1),
+            (serde_json::json!({"VIMP_SOLO": "1"}), none.clone(), 2),
+        ] {
+            let r = raw(env, args, v);
+            assert!(read_solo(r.as_bytes()).is_err(), "{r}");
+        }
+        assert!(read_solo(b"not json").is_err());
+    }
+
+    #[test]
     fn a_session_never_runs_on_the_campaign() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -1079,10 +1148,14 @@ mod tests {
 
     /// One start in a process of its own, as the window makes it: the mods come back when that process ends.
     #[cfg(windows)]
-    fn session(root: &Path, req: &Request) -> Result<String> {
+    fn session(root: &Path, req: Option<&Request>) -> Result<String> {
         let mut cmd = std::process::Command::new(std::env::current_exe()?);
         cmd.args(["--ignored", "--exact", "--nocapture", "multiplayer::tests::one_session"]);
-        let said = cmd.env("LMB_TEST_ONE", root).envs(req.env()).output()?;
+        cmd.env("LMB_TEST_ONE", root);
+        if let Some(req) = req {
+            cmd.envs(req.env());
+        }
+        let said = cmd.output()?;
         let said = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
         let t = Instant::now();
         while root.join("multiplayer/mods-installed.txt").is_file() {
@@ -1096,9 +1169,9 @@ mod tests {
     #[ignore = "started by the session test"]
     fn one_session() -> Result<()> {
         let Some(root) = std::env::var_os("LMB_TEST_ONE") else { return Ok(()) };
-        let req = Request::from_env()?.context("no session")?;
+        let req = Request::from_env()?; // none: story play
         let hw = serde_json::to_string(&crate::discover::Hardware { vendor: Some(0x1002), ..Default::default() })?;
-        println!("ended with {}", crate::launch::play_session(Path::new(&root), Some(&hw), None, true, Some(&req))?);
+        println!("ended with {}", crate::launch::play_session(Path::new(&root), Some(&hw), None, true, req.as_ref())?);
         Ok(())
     }
 
@@ -1140,14 +1213,25 @@ mod tests {
         let hw = serde_json::to_string(&crate::discover::Hardware { vendor: Some(0x1002), ..Default::default() })?;
         let saw = || fs::read_to_string(root.join("engine-saw.txt")).unwrap_or_default();
 
-        assert_eq!(crate::launch::play_session(&root, Some(&hw), None, true, None)?, 0);
+        // In a process of its own, as the window starts it: the guard takes the client out when that process ends.
+        let said = session(&root, None)?;
+        ensure!(said.contains("ended with 0"), "{said}");
         let alone = saw();
-        assert!(alone.contains("mod bin/mods/UNBOUND.asi") && !alone.contains("VIMP_"), "{alone}");
+        // Story play: the player's own mods, and the client offline for the one menu (VIMP_SOLO) and nothing else of
+        // a session's: no server, no data folder of its own.
+        assert!(alone.contains("mod bin/mods/UNBOUND.asi") && alone.contains("env VIMP_SOLO=1\n"), "{alone}");
+        assert!(alone.contains("mod mods/vimp.asi") && !alone.contains("VIMP_SERVER") && !alone.to_lowercase().contains("\\vimp\\"), "{alone}");
+        let t = Instant::now();
+        while root.join("multiplayer/mods-installed.txt").is_file() {
+            ensure!(t.elapsed() < Duration::from_secs(20), "the client is not out after story play");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ensure!(!root.join("mods/vimp.asi").exists(), "the client stays in mods after story play");
         assert!(alone.trim_end().lines().rfind(|l| l.starts_with("arg ")) == Some("arg --"), "{alone}");
 
         let req = Request::new("127.0.0.1:9", "Jay 1", "hunter2")?;
         let play = |req: &Request| -> Result<()> {
-            let said = session(&root, req)?;
+            let said = session(&root, Some(req))?;
             ensure!(said.contains("ended with 0"), "{said}");
             Ok(())
         };
@@ -1195,7 +1279,7 @@ mod tests {
         fs::remove_file(root.join("bin/mods/Menu.asi"))?;
         fs::remove_dir_all(root.join("bin/mods/Menu"))?;
         let other = Request { mods: Mods::Host("ab".repeat(32)), ..friend.clone() };
-        let why = session(&root, &other)?;
+        let why = session(&root, Some(&other))?;
         assert!(why.contains("have changed"), "{why}");
         assert!(root.join("bin/mods/UNBOUND.asi").is_file() && !root.join("mods/Menu.asi").exists());
         let theirs = Request { mods: Mods::Host(offered.set), ..friend };
