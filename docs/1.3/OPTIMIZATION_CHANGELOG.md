@@ -26,13 +26,20 @@ Effect on the game: none (they read only). `LARP_CARD_CLOCK` / `LARP_CARD_TIMES`
 Undo: delete the scripts; remove the two lines from `env.ini`.
 Status: built; run on session S1.
 
-## DLSS preset change without a frame reset (proposed, finding F1)
-Files: `crates/larp-gpu/src/dlss.rs` (`set_sr_preset`).
+## DLSS preset change without a frame reset (am-not-a-dog-1.3-residency, finding F1)
+Files: `crates/larp-gpu/src/dlss.rs` (`set_sr_preset`, test), `crates/larp-ingame-ui/src/settings.rs` (the row says Now).
 Why: F1, 30 s at 1-5 fps after stepping the preset in F10 on an 8 GB card.
 Hypothesis: the feature is already made again when the preset differs, so the title's full frame reset (all render
 targets, 744 MB) is not needed for a preset change.
-Baseline: S1, one uncontrolled event. Needs G1 three times first.
-Status: proposed; not built.
+Evidence in the code: the evaluate already compares the feature's preset with the one asked (`matches_feature`) and
+makes it again when they differ, and the Ray Reconstruction preset (`ask_rr_preset`) already changes live this way.
+Baseline: S1, one uncontrolled event (30 s at 1-5 fps).
+After: not measured. Needs a person to step the preset in F10 three times (G1) on the 8 GB card.
+Regressions checked: larp-gpu preset tests and larp-ingame-ui tests pass. One larp-hle test fails
+(`unified_boot_and_sheet_use_the_same_choices_despite_legacy_files`, case cold-streamline-on), the same on main
+without this change.
+Undo: revert the commit.
+Status: built. Asked for by am-not-a-dog ("create lighter path"). Needs m3ll0w to merge.
 
 ## Residency priorities on by default from 7 GiB (am-not-a-dog-1.3-residency)
 Files: `crates/larp-gpu/src/residency.rs` (`decide`, tests).
