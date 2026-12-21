@@ -106,7 +106,10 @@ fn decide(mode: Mode, dedicated: u64) -> Option<bool> {
         Mode::On => Some(true),
         Mode::Off => Some(false),
         Mode::Auto if dedicated == 0 => None,
-        Mode::Auto => Some(!crate::heaps::low_end(dedicated)),
+        // From 7 GiB (8 GB cards and up): measured on an 8 GB card (docs/1.3/PERFORMANCE_FINDINGS.md, S5), 7 of 8
+        // over-budget stalls came back within about 10 s with the priorities on, against none without; normal play the
+        // same. Smaller cards are not measured: WDDM keeps them.
+        Mode::Auto => Some(dedicated >= crate::heaps::TINY_CARD),
     }
 }
 
@@ -130,7 +133,7 @@ pub(crate) fn enabled() -> bool {
             on,
             mode = ?*MODE,
             dedicated_mb = dedicated >> 20,
-            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY=0|1|auto; auto is off under 10 GiB)"
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY=0|1|auto; auto is on from 7 GiB)"
         );
         on
     })
@@ -757,12 +760,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_tags_from_10_gib_and_overrides_win_on_every_card() {
+    fn auto_mode_tags_from_7_gib_and_overrides_win_on_every_card() {
         let gib = |n: u64| n << 30;
         for (dedicated, auto) in [
             (gib(6), false),
-            (gib(8), false),
-            (gib(10) - 1, false),
+            (gib(7) - 1, false),
+            (gib(7), true),
+            (8176 << 20, true), // an 8 GB card as Windows may report it
+            (gib(8), true),
             (gib(10), true),
             (gib(12), true),
             (gib(16), true),
@@ -789,6 +794,11 @@ mod tests {
     #[test]
     fn auto_leaves_a_6_gib_card_to_wddm() {
         enabled_on_card(concat!(module_path!(), "::auto_leaves_a_6_gib_card_to_wddm"), "6144", None, false);
+    }
+
+    #[test]
+    fn auto_tags_an_8_gib_card() {
+        enabled_on_card(concat!(module_path!(), "::auto_tags_an_8_gib_card"), "8192", None, true);
     }
 
     #[test]
