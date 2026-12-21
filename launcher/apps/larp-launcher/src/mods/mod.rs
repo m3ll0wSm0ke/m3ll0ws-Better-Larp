@@ -6,6 +6,7 @@
 pub mod inventory;
 pub mod pe;
 pub mod router;
+pub mod updates;
 pub mod vise;
 
 use crate::{clean, inside, no_link};

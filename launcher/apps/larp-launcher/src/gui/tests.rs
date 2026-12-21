@@ -2987,3 +2987,54 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     }
     Ok(())
 }
+
+/// m3ll0w's Better Larp: the Mods tab's updater from the link to Update and Roll back, through its buttons.
+#[test]
+fn a_mod_is_updated_from_its_github_link_and_rolled_back() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let root = a.root.clone();
+    // Real 64-bit Windows DLLs as the old and the new mod.
+    let sys = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32");
+    let (old, new) = (fs::read(sys.join("version.dll"))?, fs::read(sys.join("winmm.dll"))?);
+    let file = root.join("bin/mods/Menu.asi");
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, &old)?;
+    click(&mut a, NAV + 7)?;
+    a.refresh_mods();
+    a.mod_selected = a.mod_inv.mods.iter().position(|m| m.path == file).context("Menu.asi is not listed")?;
+    frame(&mut a)?;
+
+    click(&mut a, mod_updates::LINK)?;
+    for c in "https://github.com/someone/menu".chars() {
+        a.input(Input::Char(c))?;
+    }
+    a.input(Input::Key(13))?;
+    assert_eq!(mods::updates::load(&root).mods["menu.asi"].repo, "someone/menu");
+
+    let digest = format!("{:x}", Sha256::digest(&new));
+    let json = serde_json::json!({"tag_name": "v1.2.0", "html_url": "https://github.com/someone/menu/releases", "assets": [
+        {"name": "Menu.asi", "size": new.len(), "digest": format!("sha256:{digest}"),
+         "browser_download_url": "https://github.com/someone/menu/releases/download/v1.2.0/Menu.asi"}]});
+    a.http = Arc::new(MapHttp(larp_settings::Map::from([
+        ("https://api.github.com/repos/someone/menu/releases/latest".into(), Ok(serde_json::to_vec(&json)?)),
+        ("https://github.com/someone/menu/releases/download/v1.2.0/Menu.asi".into(), Ok(new.clone())),
+    ])));
+    frame(&mut a)?;
+    click(&mut a, mod_updates::CHECK_ALL)?;
+    smoke::wait(&mut a)?;
+    assert!(a.message.contains("1 mod update available"), "{}", a.message);
+    frame(&mut a)?;
+    click(&mut a, mod_updates::UPDATE)?;
+    smoke::wait(&mut a)?;
+    assert!(a.message.starts_with("Updated to v1.2.0"), "{}", a.message);
+    assert_eq!(fs::read(&file)?, new);
+    assert_eq!(mods::updates::load(&root).mods["menu.asi"].version.as_deref(), Some("1.2.0"));
+    frame(&mut a)?;
+    click(&mut a, mod_updates::BACK)?;
+    smoke::wait(&mut a)?;
+    assert_eq!(fs::read(&file)?, old);
+    assert_eq!(mods::updates::load(&root).mods["menu.asi"].version, None);
+    Ok(())
+}

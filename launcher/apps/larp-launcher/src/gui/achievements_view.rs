@@ -701,7 +701,7 @@ impl AppState {
         label(p, "PROGRESS DATA", ac.x + 16., ac.y + 24., 16.5, PINK);
         let cap = fit(
             p,
-            "Scans LarpCity, ViceTrack, SumoNoir & Enhanced.",
+            "LarpCity, ViceTrack, SumoNoir, Enhanced",
             SIDE_W - 32.,
             16.5,
         );

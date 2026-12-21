@@ -59,7 +59,7 @@ fn describe_known_mod(name: &str, kind: ModKind, identity: pe::ProxyIdentity) ->
     }
     match kind {
         ModKind::Trainer => "In-game trainer plugin".into(),
-        ModKind::LuauScript => "VISE Luau script (hot-reloads from bin\\scripts\\)".into(),
+        ModKind::LuauScript => "VISE Luau script, reloads live".into(),
         ModKind::AsiPlugin => "ASI plugin loaded via VISE".into(),
         ModKind::StreamAsset => "Non-destructive VFS stream override".into(),
         ModKind::VisualAddon => "ReShade add-on or visual preset".into(),
@@ -749,7 +749,7 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
             detail: if paused {
                 "Turn VISE back ON to load your installed scripts, plugins, and stream assets.".into()
             } else {
-                "Install VISE from the top card to activate your .luau scripts, .asi plugins, and stream overrides.".into()
+                "Install VISE (top card) to run these mods.".into()
             },
             fix_label: paused.then(|| "Enable VISE".into()),
             fix: paused.then_some(ConflictFix::EnableVise),
