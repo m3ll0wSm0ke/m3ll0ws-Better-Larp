@@ -1485,7 +1485,8 @@ fn the_join_code_is_shown_only_as_the_launcher_writes_it() {
     let code = format!("MP-{}-SECRETWORD", "a".repeat(52));
     assert_eq!(join_code_from(&format!("{code}\r\n")).as_str(), code);
     assert_eq!(join_code_from("mp-abc").as_str(), "mp-abc");
-    for junk in ["", "MP-", "hello", "MP-abc def", "MP-<script>", &format!("MP-{}", "a".repeat(200))] {
+    assert_eq!(join_code_from("K7QX-M2PA-9TRF-W4HN\n").as_str(), "K7QX-M2PA-9TRF-W4HN");
+    for junk in ["", "MP-", "hello", "MP-abc def", "MP-<script>", "\u{e9}t\u{e9}", "K7QX-M2PA-9TRF-W4H", "K7QX-M2PA-9TRF-W4\u{e9}", "K7QXM-2PA-9TRF-W4HN", &format!("MP-{}", "a".repeat(200))] {
         assert_eq!(join_code_from(junk).as_str(), "", "{junk:?}");
     }
 }
