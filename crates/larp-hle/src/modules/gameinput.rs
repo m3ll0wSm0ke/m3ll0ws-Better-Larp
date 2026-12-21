@@ -27,6 +27,8 @@ use crate::{HleExport, HleModule};
 mod feedback;
 pub mod mouse;
 mod overlay;
+mod band;
+mod feel;
 mod haptics;
 
 pub(crate) use feedback::set_feedback_strength;
