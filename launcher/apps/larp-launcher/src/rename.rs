@@ -12,6 +12,9 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "Better-Larp-";
+/// The update helper's pending batch (updater.rs PENDING) and the mark that says this rename reopens the launcher.
+const PENDING: &str = ".launcher-update";
+const MARK: &str = crate::updater::RENAME_MARK;
 
 /// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP. Never DETACHED_PROCESS: Windows then ignores
 /// CREATE_NO_WINDOW and `cmd` opens a console of its own, which showed as a visible "ping" window.
@@ -55,6 +58,17 @@ pub fn batch(parent_pid: u32, old: &Path, new: &Path, shortcuts: &Path) -> Strin
         ":wait".into(),
         format!("tasklist /FI \"PID eq {parent_pid}\" /NH 2>nul | find \"{parent_pid}\" >nul"),
         "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto wait)".into(),
+        // The update helper may still be replacing files: wait for it (at most about 3 minutes).
+        "set /a tries=0".into(),
+        ":helper".into(),
+        format!("if not exist \"%OLD%\\{PENDING}\" goto ready"),
+        "set /a tries+=1".into(),
+        "if %tries% GEQ 180 goto ready".into(),
+        "ping -n 2 127.0.0.1 >nul".into(),
+        "goto helper".into(),
+        ":ready".into(),
+        // A failed update takes the mark away: the folder keeps its name and the helper opens the launcher.
+        format!("if not exist \"%OLD%\\{MARK}\" goto done"),
         "set /a tries=0".into(),
         ":try".into(),
         "move \"%OLD%\" \"%NEW%\" >nul 2>&1".into(),
@@ -64,10 +78,12 @@ pub fn batch(parent_pid: u32, old: &Path, new: &Path, shortcuts: &Path) -> Strin
         "ping -n 2 127.0.0.1 >nul".into(),
         "goto try".into(),
         ":moved".into(),
+        format!("del \"%NEW%\\{MARK}\" >nul 2>&1"),
         format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{shortcuts}\" -Old \"%OLD%\" -New \"%NEW%\" >nul 2>&1"),
         format!("start \"\" /D \"%NEW%\" \"%NEW%\\{exe}\""),
         "goto done".into(),
         ":failed".into(),
+        format!("del \"%OLD%\\{MARK}\" >nul 2>&1"),
         format!("start \"\" /D \"%OLD%\" \"%OLD%\\{exe}\""),
         ":done".into(),
         format!("del \"{shortcuts}\" >nul 2>&1"),
@@ -118,6 +134,8 @@ pub fn schedule(root: &Path, version: &str) -> Result<Option<PathBuf>> {
     );
     let script = parent.join(format!(".larp-rename-{nonce}.cmd"));
     let shortcuts = parent.join(format!(".larp-rename-{nonce}.ps1"));
+    // Before the script starts: the update helper reads it to know the script, not the helper, reopens the launcher.
+    std::fs::write(root.join(MARK), b"1")?;
     std::fs::write(&shortcuts, SHORTCUTS)?;
     std::fs::write(&script, batch(std::process::id(), root, &new, &shortcuts))?;
     // The script has to outlive this launcher (a child does, with its own process group) and show no window.
@@ -206,5 +224,40 @@ mod tests {
         assert!(at(":failed") < at("start \"\" /D \"%OLD%\""));
         assert!(text.contains("set \"OLD=E:\\Better-Larp-0.3.0\""));
         assert!(text.contains("\r\n") && !text.contains("\n\n"));
+        // It waits for the update helper's batch to go, and renames only while the mark says the update went in.
+        assert!(at("PID eq 4242") < at("if not exist \"%OLD%\\.launcher-update\" goto ready"));
+        assert!(at(":ready") < at("if not exist \"%OLD%\\.launcher-rename-pending\" goto done"));
+        assert!(at("goto done") < at("move \"%OLD%\" \"%NEW%\""));
+        assert!(at(":moved") < at("del \"%NEW%\\.launcher-rename-pending\""));
+        assert!(at(":failed") < at("del \"%OLD%\\.launcher-rename-pending\""));
+    }
+
+    /// The real script, run by cmd: a failed update (no mark) leaves the folder alone; with the mark it is renamed
+    /// and the mark goes with it. The launcher it reopens does not exist here, so `start` only fails quietly.
+    #[cfg(windows)]
+    #[test]
+    fn the_script_renames_only_with_the_mark() -> anyhow::Result<()> {
+        for marked in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let old = dir.path().join("Better-Larp-0.3.0");
+            let new = dir.path().join("Better-Larp-0.4.0");
+            std::fs::create_dir(&old)?;
+            if marked {
+                std::fs::write(old.join(MARK), b"1")?;
+            }
+            let shortcuts = dir.path().join(".larp-rename-t.ps1");
+            std::fs::write(&shortcuts, "param([string]$Old,[string]$New)\n")?;
+            let script = dir.path().join(".larp-rename-t.cmd");
+            // Parent 0 is never a running process: the script goes straight on.
+            std::fs::write(&script, batch(0, &old, &new, &shortcuts).replace("start \"\"", "rem start"))?;
+            let status = std::process::Command::new("cmd").args(["/d", "/c"]).arg(&script).status()?;
+            assert!(status.success());
+            assert_eq!(new.exists(), marked, "marked {marked}");
+            assert_eq!(old.exists(), !marked, "marked {marked}");
+            if marked {
+                assert!(!new.join(MARK).exists(), "the mark goes after the rename");
+            }
+        }
+        Ok(())
     }
 }

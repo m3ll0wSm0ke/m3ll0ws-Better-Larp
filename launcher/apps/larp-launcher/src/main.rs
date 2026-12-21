@@ -204,9 +204,14 @@ fn run() -> Result<()> {
         let result = larp_launcher::updater::finish_after_exit(root, pid.parse()?);
         if let Err(err) = &result {
             launch::log_failure(root, &format!("Update failed: {err:#}"))?;
+            // Also where the launcher's own messages are, not only in the game's error log.
+            launch::launcher_log(root, &format!("Update failed: {err:#}"));
+            // The files are still the old release: the folder must not be renamed to the new version. Without the
+            // mark the rename script leaves the folder alone, and this helper opens the launcher.
+            let _ = std::fs::remove_file(root.join(larp_launcher::updater::RENAME_MARK));
         }
-        // Back to the launcher, unless an unfinished switch still needs recovering.
-        if !root.join(".launcher-update").try_exists()? {
+        // Back to the launcher, unless an unfinished switch still needs recovering or a folder rename opens it.
+        if larp_launcher::updater::helper_reopens(root) {
             std::process::Command::new(larp_launcher::launcher_exe(root))
                 .current_dir(root)
                 .spawn()?;
