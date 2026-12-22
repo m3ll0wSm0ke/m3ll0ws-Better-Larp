@@ -691,7 +691,6 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
-    #[cfg(windows)]
     class: usize,
     seq: u64,
     request: QueuedRequest,
@@ -832,6 +831,68 @@ fn depth_now() -> (usize, usize) {
 #[cfg(windows)]
 const AGED: std::time::Duration = std::time::Duration::from_millis(25);
 
+impl Job {
+    fn class_index(&self) -> usize {
+        self.class
+    }
+}
+
+/// What the workers did in ten seconds, by the title's priority and whether it was for a texture's levels
+/// (`LARP_MIP_WAITS=1`, measuring only).
+mod loads {
+    use super::PRIORITY_CLASSES;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default, Clone, Copy)]
+    struct Sum {
+        reads: u64,
+        bytes: u64,
+        busy: Duration,
+        waited: Duration,
+        longest: Duration,
+    }
+
+    static SUMS: Mutex<Option<(Instant, [[Sum; 2]; PRIORITY_CLASSES])>> = Mutex::new(None);
+
+    pub(super) fn ran((class, texture): (usize, bool), bytes: u64, submitted: Instant, began: Instant) {
+        let now = Instant::now();
+        let mut held = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, sums) = held.get_or_insert_with(|| (now, Default::default()));
+        let sum = &mut sums[class][usize::from(texture)];
+        let waited = began.saturating_duration_since(submitted);
+        sum.reads += 1;
+        sum.bytes += bytes;
+        sum.busy += now.saturating_duration_since(began);
+        sum.waited += waited;
+        sum.longest = sum.longest.max(waited);
+        if now.saturating_duration_since(*since) < Duration::from_secs(10) {
+            return;
+        }
+        let took = std::mem::replace(since, now);
+        let all = std::mem::take(sums);
+        drop(held);
+        let mut said = Vec::new();
+        for (class, kinds) in all.iter().enumerate() {
+            for (kind, s) in ["other", "textures"].iter().zip(kinds) {
+                if s.reads > 0 {
+                    said.push(format!(
+                        "{} {kind}: {} reads, {} MB, {} ms at work, waited {:.1} ms each, {} at most",
+                        ["low", "normal", "high", "real-time"][class],
+                        s.reads,
+                        s.bytes >> 20,
+                        s.busy.as_millis(),
+                        s.waited.as_secs_f64() * 1e3 / s.reads as f64,
+                        s.longest.as_millis(),
+                    ));
+                }
+            }
+        }
+        let secs = now.saturating_duration_since(took).as_secs_f64();
+        tracing::info!("storage reads, {secs:.0} s: {}", said.join("; "));
+    }
+}
+
 /// The priority the guard reader runs a read at. In a fast car every processor is taken by the title's job threads,
 /// which rank above a normal thread: readers that wait below them could not even take the next read from the queue, and
 /// textures came in bursts up to a second late. So one reader waits above them, and stays there for a texture's levels
@@ -913,8 +974,10 @@ fn work(scheduler: &'static Scheduler, first: bool) {
             set_worker_priority(true);
         }
         if let Some(into) = &job.into {
-            larp_gpu::mips::started(into);
+            larp_gpu::mips::started(into, job.submitted);
         }
+        let began = larp_gpu::mipwait::on().then(std::time::Instant::now);
+        let what = (job.class_index(), matches!(job.into, Some(Destination::Buffer(_))));
         let nvtex_served = if larp_gpu::nvtex_store::is_active()
             && let Some(Destination::Buffer(ref hold)) = job.into
         {
@@ -954,6 +1017,9 @@ fn work(scheduler: &'static Scheduler, first: bool) {
             set_worker_priority(false);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        if let Some(began) = began {
+            loads::ran(what, u64::from(job.request.destination_size), job.submitted, began);
+        }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
@@ -1055,7 +1121,6 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
-            #[cfg(windows)]
             class,
             seq,
             request,
