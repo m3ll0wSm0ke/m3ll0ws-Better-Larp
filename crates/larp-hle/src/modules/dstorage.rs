@@ -620,6 +620,8 @@ struct Scheduler {
     work: Condvar,
     /// The oldest read next in line has waited [`BACKED_UP`]: the helpers come ([`HELPERS`]).
     backed_up: Condvar,
+    /// Reads wait that a fetcher may read ahead of the workers ([`FETCHERS`]).
+    fetch: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
 }
@@ -628,6 +630,13 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
+/// Threads that read the file bytes of requests still waiting for a worker and drop them: the worker then finds them in
+/// the system's file cache. In a fast car a worker spent half of its time waiting for the drive, one read at a time, with
+/// hundreds of reads behind it; an SSD serves many at once. They decode nothing, and read nothing the title has not
+/// asked for.
+const FETCHERS: usize = 3;
+/// Reads at the front of a queue left to the workers, who are there before a fetch would be done.
+const FETCH_PAST: usize = 4;
 /// Readers past the usual ones that sleep until the queue is backed up, and sleep again when it is not. In a fast car
 /// the four readers are all at work for seconds at a time and textures came up to a second late; six readers all the
 /// time ended that but took more of the frame's time; so did helpers at the usual readers' priority: they stay below it. (The idea of VODKA's burst readers, GPL-3.0-or-later.)
@@ -685,6 +694,8 @@ struct Lane {
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Submitted, Option<Destination>)>,
+    /// The reads before this number were given to a fetcher ([`Lanes::to_fetch`]).
+    fetched: u64,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -773,6 +784,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 backed_up: Condvar::new(),
+                fetch: Condvar::new(),
                 finished: Condvar::new(),
             })
         })
@@ -789,6 +801,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
+        for i in 0..FETCHERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("dstorage fetch {i}"))
+                .spawn(move || fetch(scheduler));
+        }
         // An explicit number of workers is all there are.
         if parallelism >= HELPERS_FROM && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
             for i in 0..HELPERS {
@@ -984,6 +1001,44 @@ fn set_worker_priority(foreground: bool) {
     };
     let priority = if foreground { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
+/// A fetcher ([`FETCHERS`]). What it cannot read the worker says when it reads it.
+fn fetch(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    set_worker_priority(false);
+    let mut scratch = vec![0u8; 256 << 10];
+    let mut lanes = scheduler.lock();
+    loop {
+        let next = if larp_gpu::live::READ_FETCH.on() { lanes.to_fetch() } else { None };
+        let Some(request) = next else {
+            lanes = scheduler.fetch.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        drop(lanes);
+        fetch_source(&request, &mut scratch);
+        drop(request);
+        lanes = scheduler.lock();
+    }
+}
+
+/// Reads the request's file bytes through a handle of its own; whether all were there.
+fn fetch_source(request: &Request, scratch: &mut [u8]) -> bool {
+    let Some(file) = request.file_source() else { return false };
+    // SAFETY: a file object held by this request.
+    let state = &unsafe { &*file }.state;
+    // (Through the one shared handle it would only hold up the workers.)
+    let Some(reader) = state.reader() else { return false };
+    let (mut at, end) = (request.offset, request.offset.saturating_add(u64::from(request.source_size)));
+    while at < end {
+        let len = scratch.len().min((end - at) as usize);
+        match reader.seek_read(&mut scratch[..len], at) {
+            Ok(n) if n > 0 => at += n as u64,
+            _ => break,
+        }
+    }
+    state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    at >= end
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -1200,6 +1255,23 @@ impl Lanes {
         })
     }
 
+    /// The next read a fetcher may take: past the front of its queue, from a file, and not one the decoded-result store
+    /// may serve. The request it gives holds its file.
+    fn to_fetch(&mut self) -> Option<QueuedRequest> {
+        for lane in self.lanes.values_mut() {
+            // (Numbers go up along a queue.)
+            let from = lane.reads.partition_point(|(seq, ..)| *seq < lane.fetched).max(FETCH_PAST);
+            for i in from..lane.reads.len() {
+                let (seq, request, ..) = &lane.reads[i];
+                lane.fetched = seq + 1;
+                if request.options & (MEMORY_SOURCE | BCPACK) == 0 && request.source_size > 0 {
+                    return Some(QueuedRequest::new(request.request));
+                }
+            }
+        }
+        None
+    }
+
     /// Whether a read at the front of its queue has waited [`BACKED_UP`].
     fn backed_up(&self, now: std::time::Instant) -> bool {
         self.lanes
@@ -1270,6 +1342,7 @@ impl Lane {
             clock: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
+            fetched: 0,
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -1672,6 +1745,9 @@ extern "system" fn submit(this: QueueRef) {
     // batches. Credit returns and worker finishes have their own wakes.
     if wake_on_submit(pending, skip_empty) {
         scheduler.work.notify_all();
+        if larp_gpu::live::READ_FETCH.on() && lanes.lanes.values().any(|l| l.reads.len() > FETCH_PAST) {
+            scheduler.fetch.notify_all();
+        }
     }
 }
 
@@ -3194,6 +3270,7 @@ mod queue_tests {
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
             backed_up: Condvar::new(),
+            fetch: Condvar::new(),
             finished: Condvar::new(),
         };
         let dest = Some((0x1000, 32));
@@ -3425,6 +3502,53 @@ mod queue_tests {
         let now_fits = lanes.start().expect("lane 1 fits once staging freed");
         assert_eq!(now_fits.lane, 1);
         lanes.finish(&now_fits, Ok(()));
+    }
+
+    #[test]
+    fn a_fetcher_takes_each_waiting_read_past_the_front_once_and_leaves_the_rest() {
+        let mut lanes = test_lanes(64 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 64));
+        for k in 0..FETCH_PAST as u32 {
+            push_read(&mut lanes, 1, 100 + k);
+        }
+        assert!(lanes.to_fetch().is_none(), "the front is the workers'");
+        // From memory, and one the store may serve: not fetched.
+        for options in [MEMORY_SOURCE, BCPACK, ZLIB] {
+            let read = QueuedRequest::new(test_req(200, options));
+            lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(read, None));
+            lanes.submit(1);
+        }
+        push_read(&mut lanes, 1, 300);
+        let mut sizes = || lanes.to_fetch().map(|r| (r.options, r.source_size));
+        assert_eq!(sizes(), Some((ZLIB, 200)));
+        assert_eq!(sizes(), Some((0, 300)));
+        assert_eq!(sizes(), None);
+        // The workers start reads: the line moves up, nothing is fetched again.
+        for _ in 0..3 {
+            let job = lanes.start().unwrap();
+            lanes.finish(&job, Ok(()));
+        }
+        assert!(lanes.to_fetch().is_none());
+        push_read(&mut lanes, 1, 400);
+        assert_eq!(lanes.to_fetch().map(|r| r.source_size), Some(400));
+    }
+
+    #[test]
+    fn a_fetch_reads_the_whole_source_and_gives_its_handle_back() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-fetch-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 1000]).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), Some(false), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let of = |offset, source_size| Request { source: file.cast_const().cast(), offset, ..test_req(source_size, ZLIB) };
+        let mut scratch = vec![0; 64];
+        assert!(fetch_source(&of(0, 1000), &mut scratch));
+        assert!(fetch_source(&of(900, 100), &mut scratch));
+        assert!(!fetch_source(&of(900, 101), &mut scratch), "past the end: the worker says so");
+        assert!(!fetch_source(&test_req(10, 0), &mut scratch));
+        // SAFETY: the instance made above.
+        assert_eq!(unsafe { &*file }.state.readers.lock().unwrap().len(), 1);
+        release(file);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
