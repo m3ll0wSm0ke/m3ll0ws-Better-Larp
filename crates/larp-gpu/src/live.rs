@@ -19,10 +19,7 @@ pub static READER_GUARD: Live = Live::new("LARP_DSTORAGE_READER_GUARD", false);
 /// Two more storage readers while reads wait too long (`larp_hle` dstorage `HELPERS`).
 /// Off: far fewer late textures at speed, but 1 to 3 ms on the 1% low.
 pub static READ_HELPERS: Live = Live::new("LARP_DSTORAGE_HELPERS", false);
-/// The bytes of reads waiting in a storage queue are brought into the file cache meanwhile (`larp_hle` dstorage
-/// `FETCHERS`).
-pub static READ_FETCH: Live = Live::new("LARP_DSTORAGE_FETCH", false);
-static ALL: [&Live; 4] = [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &READ_FETCH];
+static ALL: [&Live; 3] = [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
