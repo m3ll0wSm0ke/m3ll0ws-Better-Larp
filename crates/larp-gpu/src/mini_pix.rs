@@ -605,10 +605,17 @@ fn take_reopened(list_id: u64) {
         }
         let (sub_idx, stamp) = s.pending_stamps.swap_remove(i);
         STAMPS_WAITING.fetch_sub(1, Ordering::Relaxed);
-        if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || read_stamp_pair(&stamp.readback))
+        let mut pair = None;
+        if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || {
+            pair = read_stamp_pair(&stamp.readback);
+            pair
+        })
             && let Some(sub) = s.subs.get_mut(sub_idx)
         {
             sub.gpu_us = Some(us);
+            if let (Some(pair), StampProof::Fence(fence)) = (pair, stamp.meta.proof) {
+                crate::cardline::span(sub.sub_ord, stamp.meta.list_id, stamp.meta.queue, fence, pair);
+            }
         }
     }
 }
