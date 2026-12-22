@@ -4,7 +4,10 @@
 //!
 //! When: the title gets no input while its first pipelines are made
 //! (`larp_gpu::pipeline::holding_input`); the start screen is up once that
-//! hold ends. A second later A is pressed (150 ms), again every 2.5 s, until
+//! hold ends. Nothing is pressed while any pipeline is still queued (the
+//! screen's count under 100%, `larp_gpu::pipeline::pipelines_waiting`): A
+//! is pressed once every one is made and none has been queued for a second
+//! (150 ms), again every 2.5 s, until
 //! the title asks for its player (`XUserAddAsync`, which pressing A or Y
 //! leads to), and at most four times. It stops at once, for the rest of the
 //! run, when the player presses a button or key, when the world is on
@@ -36,6 +39,8 @@ pub(super) struct Seen {
     pub user: bool,
     /// The title has asked for its player.
     pub added: bool,
+    /// Pipelines are queued and not made yet (the count is under 100%).
+    pub compiling: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,12 +89,12 @@ impl Engage {
                 *saw_hold = true;
                 return 0;
             }
-            if !*saw_hold {
+            if !*saw_hold || seen.compiling {
                 return 0;
             }
             tracing::info!(
                 added_before = seen.added,
-                "auto Player: pipelines loaded, the start screen is up; pressing A (LARP_AUTO_PLAYER=0: off)"
+                "auto Player: pipelines 100% made, the start screen is up; pressing A (LARP_AUTO_PLAYER=0: off)"
             );
             self.phase = Phase::Armed {
                 since: now,
@@ -119,6 +124,11 @@ impl Engage {
                 let n = *presses;
                 return self.done(&format!("{n} press(es) made"));
             }
+            return 0;
+        }
+        if seen.compiling {
+            // More pipelines were queued: wait for 100% again, then the settle second.
+            *next = (*next).max(now + SETTLE);
             return 0;
         }
         if seen.blocked || now < *next {
@@ -191,6 +201,20 @@ mod tests {
         assert_eq!(e.step(at(t0, 1100), idle()), A);
         assert_eq!(e.step(at(t0, 1200), idle()), A, "held 150 ms");
         assert_eq!(e.step(at(t0, 1260), idle()), 0, "then up");
+    }
+
+    #[test]
+    fn a_is_pressed_only_once_the_pipelines_are_100_percent_made() {
+        let t0 = Instant::now();
+        let mut e = Engage::new(true);
+        let compiling = Seen { compiling: true, ..idle() };
+        e.step(at(t0, 0), held());
+        assert_eq!(e.step(at(t0, 100), compiling), 0, "the hold ended with pipelines still queued");
+        assert_eq!(e.step(at(t0, 5000), compiling), 0, "still under 100%");
+        assert_eq!(e.step(at(t0, 5100), idle()), 0, "100%: the screen settles first");
+        assert_eq!(e.step(at(t0, 5900), compiling), 0, "more were queued");
+        assert_eq!(e.step(at(t0, 6200), idle()), 0, "a second from the last queued one is not up yet");
+        assert_eq!(e.step(at(t0, 6950), idle()), A, "a second at 100%");
     }
 
     #[test]

@@ -1103,6 +1103,7 @@ impl Hub {
                 world: larp_gpu::world_entered(),
                 user,
                 added: crate::modules::xuser::added(),
+                compiling: larp_gpu::pipeline::pipelines_waiting() > 0,
             });
         }
         if touch_enabled {

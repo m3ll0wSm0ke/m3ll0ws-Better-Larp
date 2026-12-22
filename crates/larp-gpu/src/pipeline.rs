@@ -1830,6 +1830,12 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// Pipelines queued and not made yet: the start screen's count is below 100% while this is over 0
+/// (`make::waiting`).
+pub fn pipelines_waiting() -> u64 {
+    make::waiting()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
