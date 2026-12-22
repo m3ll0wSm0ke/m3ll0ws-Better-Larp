@@ -270,6 +270,11 @@ unsafe extern "system" fn player_ped_id_detour(ctx: *mut c_void) {
         if base != 0 {
             crate::bench_route::on_script_tick(base);
         }
+    } else if crate::route_record::active() {
+        let base = TITLE_BASE.load(Ordering::Acquire);
+        if base != 0 {
+            crate::route_record::on_script_tick(base);
+        }
     }
     if larp_gpu::qa_remote::enabled() {
         let now_qpc = larp_core::flight::qpc_now();
@@ -348,10 +353,11 @@ fn ped_detour_allowed(deferred_mods: &crate::mods::DeferredMods) -> bool {
 /// before any title thread starts, and registers our native provider with `larp_gpu::bug_bundle`.
 pub fn install(blake3_hex: &str, base: usize, deferred_mods: &crate::mods::DeferredMods) {
     crate::bench_route::init();
+    crate::route_record::init(crate::bench_route::active());
     if let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) {
         let _ = WEATHER_GLOBALS.set((w.globals, base));
     }
-    let route_needs_detour = crate::bench_route::active();
+    let route_needs_detour = crate::bench_route::active() || crate::route_record::active();
     if blake3_hex == BUILD_1021_BLAKE3 && base != 0 && (route_needs_detour || ped_detour_allowed(deferred_mods)) {
         TITLE_BASE.store(base, Ordering::Release);
         let target = base + PLAYER_PED_ID.rva;

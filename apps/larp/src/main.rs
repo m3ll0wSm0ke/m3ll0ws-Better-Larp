@@ -35,6 +35,7 @@ mod settings_schema;
 mod shader;
 mod shader_cert;
 mod bench_route;
+mod route_record;
 mod spawn_spot;
 mod subrender;
 mod thread_policy;
