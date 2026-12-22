@@ -565,9 +565,42 @@ fn token_index(canon: &Canon, value: &core::LmbValue) -> Option<usize> {
     canon.tokens.iter().position(|t| t.parse::<f64>().is_ok_and(|stop| (stop - number).abs() < 1e-6))
 }
 
+/// The settings as lmb.toml has them now: read again only when the file changed (the launcher saved it). A mod's menu
+/// asks for every setting, one at a time, each second while it is open: reading and parsing the file each time stood
+/// the game still for 2.5 s at a time (owner's play test, 1.4.3).
 fn reread_canon(s: &mut State) {
+    let stamp = lmb_config::active_path().and_then(|p| {
+        let m = std::fs::metadata(&p).ok()?;
+        Some((p, m.modified().ok()?, m.len()))
+    });
+    if !canon_stale(stamp.as_ref(), s.store.canon_stamp.as_ref(), s.store.canon_doc.get().is_some()) {
+        return;
+    }
+    s.store.canon_stamp = stamp;
     s.store.canon_doc = std::cell::OnceCell::new();
     s.store.canon_edits.clear();
+}
+
+/// lmb.toml's path, time and size when read.
+pub(super) type Stamp = (std::path::PathBuf, std::time::SystemTime, u64);
+
+/// Whether lmb.toml must be read again: never read, another file, changed since (time or size), or no time to be had.
+fn canon_stale(now: Option<&Stamp>, seen: Option<&Stamp>, have: bool) -> bool {
+    !have || now.is_none() || now != seen
+}
+
+#[cfg(test)]
+#[test]
+fn lmb_toml_is_read_again_only_when_it_changed() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let t = |f: &str, s: u64, len: u64| (std::path::PathBuf::from(f), UNIX_EPOCH + Duration::from_secs(s), len);
+    let a = t("a/lmb.toml", 10, 500);
+    assert!(!canon_stale(Some(&a), Some(&a), true), "the same file, already read: kept");
+    assert!(canon_stale(Some(&a), Some(&a), false), "never read");
+    assert!(canon_stale(Some(&t("a/lmb.toml", 11, 500)), Some(&a), true), "saved again");
+    assert!(canon_stale(Some(&t("a/lmb.toml", 10, 501)), Some(&a), true), "another size");
+    assert!(canon_stale(Some(&t("b/lmb.toml", 10, 500)), Some(&a), true), "another file");
+    assert!(canon_stale(None, Some(&a), true), "no time: read as before");
 }
 
 fn canon_doc(s: &State) -> &LmbDoc {
@@ -1446,6 +1479,7 @@ impl OverlayHost for OverlaySettings {
                             s.store.template = Some(detected);
                         }
                         s.store.canon_doc = std::cell::OnceCell::new();
+                        s.store.canon_stamp = None;
                     }
                     Ok(())
                 }

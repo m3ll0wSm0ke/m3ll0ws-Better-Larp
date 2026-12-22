@@ -18,6 +18,8 @@ pub(super) struct Store {
     pub(super) preset: Option<super::overlay::Preset>,
     pub(super) canon_doc: std::cell::OnceCell<larp_settings_core::toml::LmbDoc>,
     pub(super) canon_edits: BTreeMap<usize, u16>,
+    /// m3ll0w's Better Larp: lmb.toml's time and size when `canon_doc` was read; the same file is not read again.
+    pub(super) canon_stamp: Option<super::overlay::Stamp>,
     pub(super) templates: std::cell::OnceCell<Vec<larp_settings_core::presets::Preset>>,
     pub(super) template: Option<u16>,
     pub(super) raw_tweaks: bool,

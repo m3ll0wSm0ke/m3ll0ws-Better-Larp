@@ -589,10 +589,6 @@ fn bin_plugin_host_files(bin_dir: &Path, host_dll: &str) -> Option<Vec<PathBuf>>
     )
 }
 
-fn load_mod(path: &Path) -> bool {
-    load_mod_or_wait(path, false).is_ok()
-}
-
 /// Windows' "a DLL it needs was not found": the error of an ASI that imports a DLL loaded later in the same pass.
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
@@ -699,7 +695,20 @@ impl DeferredMods {
     pub(crate) fn load(self) {
         if !self.0.is_empty() {
             let _host = crate::host_name::apply();
-            self.load_with(load_mod);
+            // m3ll0w's Better Larp: an ASI loaded before the DLL it needs (MangoMenu and UNBOUND before ViceHook, in name
+            // order) waits quietly and is tried once more after all the others, instead of a false "failed to load".
+            let mut waiting = Vec::new();
+            self.load_with(|path| match load_mod_or_wait(path, true) {
+                Ok(()) => true,
+                Err(ERROR_MOD_NOT_FOUND) => {
+                    waiting.push(path.to_path_buf());
+                    false
+                }
+                Err(_) => false,
+            });
+            for path in &waiting {
+                let _ = load_mod_or_wait(path, false);
+            }
         }
     }
 }
