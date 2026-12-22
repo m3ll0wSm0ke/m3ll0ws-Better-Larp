@@ -630,7 +630,7 @@ const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// Readers past the usual ones that sleep until the queue is backed up, and sleep again when it is not. In a fast car
 /// the four readers are all at work for seconds at a time and textures came up to a second late; six readers all the
-/// time ended that but took more of the frame's time. (The idea of VODKA's burst readers, GPL-3.0-or-later.)
+/// time ended that but took more of the frame's time; so did helpers at the usual readers' priority: they stay below it. (The idea of VODKA's burst readers, GPL-3.0-or-later.)
 const HELPERS: usize = 2;
 /// Below this many logical processors there is no room for them.
 const HELPERS_FROM: usize = 12;
@@ -991,7 +991,10 @@ fn work(scheduler: &'static Scheduler, first: bool, helper: bool) {
         drop(lanes);
         stats::started(job.queued);
         #[cfg(windows)]
-        let foreground = mip_normal_prio && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
+        // (A helper gives way to the game: it takes only what processor time is left.)
+        let foreground = !helper
+            && mip_normal_prio
+            && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
         #[cfg(windows)]
         let guarding = guard();
         #[cfg(windows)]
