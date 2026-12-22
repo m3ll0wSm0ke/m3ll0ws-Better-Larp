@@ -1508,7 +1508,9 @@ impl OverlayHost for OverlaySettings {
         let mut guard = state();
         let s = guard.as_mut()?;
         reread_canon(s);
-        Some(hinted(boot_from(s)))
+        // With no cached values every row of the menu's own file read lmb.toml again (~0.7 ms each, ~22 ms a
+        // snapshot with 1.4's rows): read it once for the snapshot, then leave the cache as it was.
+        Some(hinted(store::with_values_read_once(s, boot_from)))
     }
 
     fn saved_preset_names(&self) -> [Option<larp_ingame_ui::line::Line<32>>; larp_ingame_ui::host::SAVED_PRESET_SLOTS] {
