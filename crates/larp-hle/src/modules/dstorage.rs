@@ -859,7 +859,8 @@ impl Job {
 /// What the workers did in ten seconds, by the title's priority and whether it was for a texture's levels
 /// (`LARP_MIP_WAITS=1`, measuring only).
 mod loads {
-    use super::PRIORITY_CLASSES;
+    use super::{PRIORITY_CLASSES, Request, stats::exclusive};
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -870,18 +871,46 @@ mod loads {
         busy: Duration,
         waited: Duration,
         longest: Duration,
+        /// By phase, nanoseconds (`stats::Phase`), on this thread.
+        own: [u64; 5],
+        /// Bytes from the file, and those of them loaded before within ten seconds and within a minute.
+        source: u64,
+        again: [u64; 2],
+    }
+
+    /// When each piece of each file was loaded last.
+    static LAST: Mutex<Option<HashMap<(usize, u64), Instant>>> = Mutex::new(None);
+
+    fn before(request: &Request, now: Instant) -> Option<Duration> {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let last = last.get_or_insert_with(HashMap::new);
+        if last.len() > 2_000_000 {
+            last.clear();
+        }
+        last.insert((request.source as usize, request.offset), now).map(|at| now.saturating_duration_since(at))
     }
 
     static SUMS: Mutex<Option<(Instant, [[Sum; 2]; PRIORITY_CLASSES])>> = Mutex::new(None);
 
-    pub(super) fn ran((class, texture): (usize, bool), bytes: u64, submitted: Instant, began: Instant) {
+    pub(super) fn ran((class, texture): (usize, bool), request: &Request, submitted: Instant, began: Instant) {
         let now = Instant::now();
+        let own = exclusive::take();
+        let before = before(request, now);
         let mut held = SUMS.lock().unwrap_or_else(|e| e.into_inner());
         let (since, sums) = held.get_or_insert_with(|| (now, Default::default()));
         let sum = &mut sums[class][usize::from(texture)];
         let waited = began.saturating_duration_since(submitted);
         sum.reads += 1;
-        sum.bytes += bytes;
+        sum.bytes += u64::from(request.destination_size);
+        sum.source += u64::from(request.source_size);
+        for (sum, ns) in sum.own.iter_mut().zip(own) {
+            *sum += ns;
+        }
+        for (sum, within) in sum.again.iter_mut().zip([10, 60]) {
+            if before.is_some_and(|at| at <= Duration::from_secs(within)) {
+                *sum += u64::from(request.source_size);
+            }
+        }
         sum.busy += now.saturating_duration_since(began);
         sum.waited += waited;
         sum.longest = sum.longest.max(waited);
@@ -896,11 +925,20 @@ mod loads {
             for (kind, s) in ["other", "textures"].iter().zip(kinds) {
                 if s.reads > 0 {
                     said.push(format!(
-                        "{} {kind}: {} reads, {} MB, {} ms at work, waited {:.1} ms each, {} at most",
+                        "{} {kind}: {} reads, {} MB of {} MB packed ({} loaded again within 10 s, {} within 60 s), {} ms at work \
+                         (read {}, inflate {}, unpack {}, write {}, store {}), waited {:.1} ms each, {} at most",
                         ["low", "normal", "high", "real-time"][class],
                         s.reads,
                         s.bytes >> 20,
+                        s.source >> 20,
+                        s.again[0] >> 20,
+                        s.again[1] >> 20,
                         s.busy.as_millis(),
+                        s.own[0] / 1_000_000,
+                        s.own[1] / 1_000_000,
+                        s.own[2] / 1_000_000,
+                        s.own[3] / 1_000_000,
+                        s.own[4] / 1_000_000,
                         s.waited.as_secs_f64() * 1e3 / s.reads as f64,
                         s.longest.as_millis(),
                     ));
@@ -1049,7 +1087,7 @@ fn work(scheduler: &'static Scheduler, first: bool, helper: bool) {
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         if let Some(began) = began {
-            loads::ran(what, u64::from(job.request.destination_size), job.submitted, began);
+            loads::ran(what, &job.request, job.submitted, began);
         }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
