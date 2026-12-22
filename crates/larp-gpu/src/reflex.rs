@@ -1536,7 +1536,17 @@ pub fn tick_begin() {
 }
 
 fn begin_tick(api: Option<&Api>) {
+    // (Not under frame generation's own pacing.)
+    let own = if crate::pacing::active() {
+        None
+    } else {
+        crate::intime::before_tick(crate::frame::limit_us(), LAST_TICK_SLEEP_US.load(Relaxed))
+    };
     let Some(api) = api else {
+        // Without Reflex too: a queue of frames only makes input old.
+        if let Some(us) = own {
+            crate::frame::sleep_precise(std::time::Duration::from_micros(u64::from(us)));
+        }
         TICK_TID.store(0, Relaxed);
         SIM_OPEN.store(0, Relaxed);
         LAST_TICK_SLEEP_US.store(0, Relaxed);
@@ -1546,7 +1556,16 @@ fn begin_tick(api: Option<&Api>) {
     };
     let frame = number();
     let from = crate::cardline::now();
-    let slept_us = sleep_before_tick(api, frame).inspect(|&us| slept(us)).unwrap_or(0);
+    let slept_us = match own {
+        Some(us) => {
+            let before = Instant::now();
+            crate::frame::sleep_precise(std::time::Duration::from_micros(u64::from(us)));
+            Some(before.elapsed().as_micros() as u64)
+        }
+        None => sleep_before_tick(api, frame),
+    }
+    .inspect(|&us| slept(us))
+    .unwrap_or(0);
     crate::cardline::note("reflex sleep, then a tick", from, 0, frame);
     LAST_TICK_SLEEP_US.store(slept_us, Relaxed);
     record_sleep_sample(slept_us);
@@ -1667,6 +1686,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    crate::intime::submission_begins();
     larp_core::phase::submit_begin();
     let Some(api) = api() else { return };
     let frame = {
