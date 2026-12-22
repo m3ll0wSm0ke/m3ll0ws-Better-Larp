@@ -618,6 +618,8 @@ struct Scheduler {
     active_destinations: Arc<AtomicUsize>,
     /// Requests to start, or staging space freed.
     work: Condvar,
+    /// The oldest read next in line has waited [`BACKED_UP`]: the helpers come ([`HELPERS`]).
+    backed_up: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
 }
@@ -626,6 +628,14 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
+/// Readers past the usual ones that sleep until the queue is backed up, and sleep again when it is not. In a fast car
+/// the four readers are all at work for seconds at a time and textures came up to a second late; six readers all the
+/// time ended that but took more of the frame's time. (The idea of VODKA's burst readers, GPL-3.0-or-later.)
+const HELPERS: usize = 2;
+/// Below this many logical processors there is no room for them.
+const HELPERS_FROM: usize = 12;
+/// How long the next read may have waited before the helpers come.
+const BACKED_UP: std::time::Duration = std::time::Duration::from_millis(40);
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -762,6 +772,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
+                backed_up: Condvar::new(),
                 finished: Condvar::new(),
             })
         })
@@ -774,10 +785,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || work(scheduler, i == 0))
+                    .spawn(move || work(scheduler, i == 0, false))
                     .is_ok()
             })
             .count();
+        // An explicit number of workers is all there are.
+        if parallelism >= HELPERS_FROM && std::env::var_os("LARP_DSTORAGE_WORKERS").is_none() {
+            for i in 0..HELPERS {
+                let _ = std::thread::Builder::new()
+                    .name(format!("dstorage helper {i}"))
+                    .spawn(move || work(scheduler, false, true));
+            }
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -931,7 +950,7 @@ fn set_worker_priority(foreground: bool) {
 
 /// A worker: runs the next read of the most deserving queue.
 #[inline(never)]
-fn work(scheduler: &'static Scheduler, first: bool) {
+fn work(scheduler: &'static Scheduler, first: bool, helper: bool) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
     Scratch::keep_as_worker();
     #[cfg(windows)]
@@ -956,10 +975,19 @@ fn work(scheduler: &'static Scheduler, first: bool) {
     }
     let mut lanes = scheduler.lock();
     loop {
+        if helper && !(larp_gpu::live::READ_HELPERS.on() && lanes.backed_up(std::time::Instant::now())) {
+            lanes = scheduler.backed_up.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
         let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            // (A helper takes no wake meant for a usual reader.)
+            let on = if helper { &scheduler.backed_up } else { &scheduler.work };
+            lanes = on.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        if !helper && lanes.backed_up(std::time::Instant::now()) {
+            scheduler.backed_up.notify_all();
+        }
         drop(lanes);
         stats::started(job.queued);
         #[cfg(windows)]
@@ -1129,6 +1157,14 @@ impl Lanes {
             queued,
             submitted,
         })
+    }
+
+    /// Whether a read at the front of its queue has waited [`BACKED_UP`].
+    fn backed_up(&self, now: std::time::Instant) -> bool {
+        self.lanes
+            .values()
+            .filter_map(|l| l.reads.front())
+            .any(|(_, _, (_, submitted), _)| now.saturating_duration_since(*submitted) >= BACKED_UP)
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -3116,6 +3152,7 @@ mod queue_tests {
             active_destinations: lanes.destinations.active.clone(),
             lanes: Mutex::new(lanes),
             work: Condvar::new(),
+            backed_up: Condvar::new(),
             finished: Condvar::new(),
         };
         let dest = Some((0x1000, 32));
@@ -3347,6 +3384,24 @@ mod queue_tests {
         let now_fits = lanes.start().expect("lane 1 fits once staging freed");
         assert_eq!(now_fits.lane, 1);
         lanes.finish(&now_fits, Ok(()));
+    }
+
+    #[test]
+    fn the_queue_is_backed_up_once_a_front_read_has_waited() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 32));
+        lanes.lanes.insert(2, Lane::new(2, 32));
+        let before = std::time::Instant::now();
+        assert!(!lanes.backed_up(before + BACKED_UP * 100), "nothing waits");
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 2, 4096);
+        let after = std::time::Instant::now();
+        assert!(!lanes.backed_up(before));
+        assert!(lanes.backed_up(after + BACKED_UP));
+        while let Some(job) = lanes.start() {
+            lanes.finish(&job, Ok(()));
+        }
+        assert!(!lanes.backed_up(after + BACKED_UP));
     }
 
     #[test]
