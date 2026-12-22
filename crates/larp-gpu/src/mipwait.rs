@@ -29,13 +29,16 @@ pub(crate) struct Steps {
     read: Option<Instant>,
     /// The last of its reads was put in a storage queue.
     queued: Option<Instant>,
+    /// A worker started the last of them.
+    started: Option<Instant>,
     /// The last of its reads was in, its bytes detiled.
     landed: Option<Instant>,
 }
 
 /// Where a late texture spent its time, in the order of [`Steps`]; the last: held back with its bytes in (its issue, an
 /// earlier change of its handle).
-const WHERE: [&str; 4] = ["before the title read it", "read but not queued", "queued to in", "in but held back"];
+const WHERE: [&str; 5] =
+    ["before the title read it", "read but not queued", "in the storage queue", "being loaded", "in but held back"];
 static LATE_IN: [AtomicU64; WHERE.len()] = [const { AtomicU64::new(0) }; WHERE.len()];
 
 impl Steps {
@@ -49,10 +52,11 @@ impl Steps {
         }
     }
 
-    /// One of its buffers is in, last queued at `queued`.
-    pub(crate) fn landed(&mut self, queued: Option<Instant>) {
+    /// One of its buffers is in, last queued and last started at these times.
+    pub(crate) fn landed(&mut self, [queued, started]: [Option<Instant>; 2]) {
         if self.opened.is_some() {
             self.queued = self.queued.max(queued);
+            self.started = self.started.max(started);
             self.landed = Some(Instant::now());
         }
     }
@@ -61,7 +65,7 @@ impl Steps {
     fn longest(&self, now: Instant) -> usize {
         let mut from = self.opened.unwrap_or(now);
         let mut most = (Duration::ZERO, 0);
-        for (i, to) in [self.read, self.queued, self.landed, Some(now)].into_iter().enumerate() {
+        for (i, to) in [self.read, self.queued, self.started, self.landed, Some(now)].into_iter().enumerate() {
             let Some(to) = to else { continue };
             let took = to.saturating_duration_since(from);
             if took > most.0 {
@@ -146,12 +150,13 @@ mod tests {
         let t = Instant::now();
         let at = |ms| Some(t + Duration::from_millis(ms));
         let now = t + Duration::from_millis(1_000);
-        let of = |read, queued, landed| Steps { opened: Some(t), read, queued, landed }.longest(now);
-        assert_eq!(of(at(700), at(710), at(720)), 0);
-        assert_eq!(of(at(10), at(900), at(910)), 1);
-        assert_eq!(of(at(10), at(20), at(990)), 2);
-        assert_eq!(of(at(10), at(20), at(30)), 3);
-        assert_eq!(of(None, None, None), 3);
+        let of = |read, queued, started, landed| Steps { opened: Some(t), read, queued, started, landed }.longest(now);
+        assert_eq!(of(at(700), at(710), at(715), at(720)), 0);
+        assert_eq!(of(at(10), at(900), at(905), at(910)), 1);
+        assert_eq!(of(at(10), at(20), at(980), at(990)), 2);
+        assert_eq!(of(at(10), at(20), at(30), at(990)), 3);
+        assert_eq!(of(at(10), at(20), at(25), at(30)), 4);
+        assert_eq!(of(None, None, None, None), 4);
     }
 
     #[test]

@@ -251,15 +251,6 @@ pub(crate) fn idle(now: u64, used: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(used >> 32) >= frames && tenths.saturating_mul(100) >= ms
 }
 
-/// Below the card's target the kept textures are not offered: their store holds itself to the target less a reserve at
-/// every keep (`crate::mips` `Store::trim_inner`), and in a fast car most of what is let go here is asked for again
-/// within a minute, read from the disk again and seen blurred until then. At and past the target they go as before.
-pub(crate) fn spare_kept(offered: &mut Vec<Candidate>, load: &Load) {
-    if load.used < load.target() {
-        offered.retain(|c| c.kind != Kind::Mips);
-    }
-}
-
 /// Selects oldest, largest eligible candidates up to `goal`, `pass.most_bytes`,
 /// and `pass.most`.
 pub(crate) fn choose(

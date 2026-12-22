@@ -660,6 +660,9 @@ struct Lanes {
     lane_now: [u64; PRIORITY_CLASSES],
 }
 
+/// When a read was submitted: for the diagnostics, and for its age.
+type Submitted = (Stamp, std::time::Instant);
+
 /// A queue's requests in the scheduler.
 struct Lane {
     class: usize,
@@ -671,7 +674,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Submitted, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -696,6 +699,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    submitted: std::time::Instant,
 }
 
 // SAFETY: as for `Lane`.
@@ -768,10 +772,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         let workers = std::env::var("LARP_DSTORAGE_WORKERS").ok();
         let workers = dstorage_workers_for(total_ram_mib(), parallelism, workers.as_deref(), None);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i == 0))
                     .is_ok()
             })
             .count();
@@ -824,6 +828,36 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// How long a read may wait before the guard reader keeps its place for it.
+#[cfg(windows)]
+const AGED: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The priority the guard reader runs a read at. In a fast car every processor is taken by the title's job threads,
+/// which rank above a normal thread: readers that wait below them could not even take the next read from the queue, and
+/// textures came in bursts up to a second late. So one reader waits above them, and stays there for a texture's levels
+/// and for a read that has waited [`AGED`]; for the rest it goes back to where the others are.
+/// (After VODKA's starvation guard, GPL-3.0-or-later: #1896, #3318 by Koaio and andrewpozdnakov7-jpg, #4268 by Finesse9x.)
+#[cfg(windows)]
+fn guard_priority(texture: bool, waited: std::time::Duration, foreground: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    if texture || waited >= AGED {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    } else if foreground {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    }
+}
+
+#[cfg(windows)]
+fn set_guard_priority(priority: i32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    // SAFETY: a plain call on this thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
 #[cfg(windows)]
 #[inline(never)]
 fn set_worker_priority(foreground: bool) {
@@ -836,7 +870,7 @@ fn set_worker_priority(foreground: bool) {
 
 /// A worker: runs the next read of the most deserving queue.
 #[inline(never)]
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, first: bool) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
     Scratch::keep_as_worker();
     #[cfg(windows)]
@@ -845,6 +879,20 @@ fn work(scheduler: &'static Scheduler) {
     static MIP_NORMAL_PRIO: OnceLock<bool> = OnceLock::new();
     #[cfg(windows)]
     let mip_normal_prio = default_on(&MIP_NORMAL_PRIO, "LARP_DSTORAGE_MIP_NORMAL_PRIO");
+    #[cfg(windows)]
+    let guard = || first && mip_normal_prio && larp_gpu::live::READER_GUARD.on();
+    #[cfg(windows)]
+    let rest = || {
+        if guard() {
+            set_guard_priority(windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
+        } else {
+            set_worker_priority(false);
+        }
+    };
+    #[cfg(windows)]
+    if first {
+        rest();
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -856,8 +904,16 @@ fn work(scheduler: &'static Scheduler) {
         #[cfg(windows)]
         let foreground = mip_normal_prio && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
         #[cfg(windows)]
-        if foreground {
+        let guarding = guard();
+        #[cfg(windows)]
+        if guarding {
+            let texture = matches!(job.into, Some(Destination::Buffer(_)));
+            set_guard_priority(guard_priority(texture, job.submitted.elapsed(), foreground));
+        } else if foreground {
             set_worker_priority(true);
+        }
+        if let Some(into) = &job.into {
+            larp_gpu::mips::started(into);
         }
         let nvtex_served = if larp_gpu::nvtex_store::is_active()
             && let Some(Destination::Buffer(ref hold)) = job.into
@@ -892,7 +948,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         #[cfg(windows)]
-        if foreground {
+        if guarding || first {
+            rest();
+        } else if foreground {
             set_worker_priority(false);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
@@ -986,7 +1044,7 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, (queued, submitted), into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1004,6 +1062,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            submitted,
         })
     }
 
@@ -1044,12 +1103,12 @@ impl Lanes {
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let now = Stamp::now();
+        let (now, at) = (Stamp::now(), std::time::Instant::now());
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => lane.reads.push_back((seq, request, (now, at), into)),
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -3090,6 +3149,19 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(24 * 1024), 16, Some("bad"), Some("8")), 6);
         assert_eq!(dstorage_workers_for(None, 1, Some("0"), None), 1);
         assert_eq!(dstorage_workers_for(None, 1, Some("256"), None), 64);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_guard_reader_keeps_its_place_for_textures_and_reads_that_waited() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(guard_priority(true, ms(0), true), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(guard_priority(false, ms(25), false), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(guard_priority(false, ms(24), true), THREAD_PRIORITY_NORMAL);
+        assert_eq!(guard_priority(false, ms(24), false), THREAD_PRIORITY_BELOW_NORMAL);
     }
 
     #[test]

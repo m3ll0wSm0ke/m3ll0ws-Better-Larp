@@ -427,8 +427,8 @@ struct Buffer {
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
-    /// When its last request was queued, while [`crate::mipwait`] measures.
-    queued: Option<std::time::Instant>,
+    /// When its last request was queued and when a worker last started one, while [`crate::mipwait`] measures.
+    passed: [Option<std::time::Instant>; 2],
 }
 
 /// A transient buffer's bytes, freed with the last reference to them: the
@@ -1318,7 +1318,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check, queued: None },
+            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check, passed: [None; 2] },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1479,7 +1479,7 @@ pub fn destination(at: usize, len: usize) -> Destination {
                 if crate::mipwait::on()
                     && let Some(b) = m.buffers.get_mut(&a)
                 {
-                    b.queued = Some(std::time::Instant::now());
+                    b.passed[0] = Some(std::time::Instant::now());
                 }
                 Some(Destination::Buffer(hold))
             }
@@ -1491,6 +1491,19 @@ pub fn destination(at: usize, len: usize) -> Destination {
         premise(OUTSIDE, || format!("a read into {at:#x}+{len:#x} runs past a mip handle's buffer"));
         Destination::Refused
     })
+}
+
+/// A storage worker starts a request into `into` (measuring only, [`crate::mipwait`]).
+pub fn started(into: &Destination) {
+    if crate::mipwait::on()
+        && let Destination::Buffer(hold) = into
+    {
+        with_mips(|m| {
+            if let Some(b) = m.buffers.get_mut(&(hold.memory.at as usize)) {
+                b.passed[1] = Some(std::time::Instant::now());
+            }
+        });
+    }
 }
 
 /// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
@@ -1599,7 +1612,7 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
-    let queued = b.queued;
+    let passed = b.passed;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
@@ -1672,7 +1685,7 @@ pub fn landed(into: Destination, ok: bool) {
         record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        c.steps.landed(queued);
+        c.steps.landed(passed);
         advance(&mut m.store, handle, r);
     });
 }
