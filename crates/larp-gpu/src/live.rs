@@ -19,7 +19,9 @@ pub static READER_GUARD: Live = Live::new("LARP_DSTORAGE_READER_GUARD", false);
 /// Two more storage readers while reads wait too long (`larp_hle` dstorage `HELPERS`).
 /// Off: far fewer late textures at speed, but 1 to 3 ms on the 1% low.
 pub static READ_HELPERS: Live = Live::new("LARP_DSTORAGE_HELPERS", false);
-static ALL: [&Live; 3] = [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS];
+/// Decoded blocks go into the buffers the working set let go (`larp_hle` dstorage `inflate_cache` `Spares`).
+pub static INFLATE_REUSE: Live = Live::new("LARP_INFLATE_REUSE", true);
+static ALL: [&Live; 4] = [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);

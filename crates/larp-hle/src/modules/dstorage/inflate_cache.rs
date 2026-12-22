@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
+/// The most a worker keeps in buffers the working set let go, for its next blocks.
+const SPARE_BYTES: usize = MIB;
+const SPARE_COUNT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -106,6 +109,70 @@ impl Shard {
     }
 }
 
+/// Buffers the full working set let go, for this worker's next blocks: it lets go about as much as it takes in, and a new
+/// buffer is mapped, zeroed and faulted in page by page (up to 230 MB of them a second in a fast car).
+/// Adapted from VODKA (GPL-3.0-or-later, eaee8e6).
+struct Spares {
+    idle: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// [`RELEASES`] when these were kept.
+    releases: u64,
+}
+
+/// Times the working set was given back for want of memory: a worker drops what it kept before the last at its next block.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+impl Spares {
+    const fn new() -> Self {
+        Self { idle: VecDeque::new(), bytes: 0, releases: 0 }
+    }
+
+    /// The smallest buffer with room for `size` that wastes at most an eighth of it (the working set is charged for whole
+    /// buffers): empty, its old bytes are never seen.
+    fn take(&mut self, size: usize, releases: u64) -> Option<Vec<u8>> {
+        if self.releases != releases {
+            *self = Self { releases, ..Self::new() };
+        }
+        let (i, _) = self
+            .idle
+            .iter()
+            .enumerate()
+            .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
+            .min_by_key(|(_, data)| data.capacity())?;
+        let data = self.idle.remove(i)?;
+        self.bytes -= data.capacity();
+        Some(data)
+    }
+
+    /// Keeps `data` in place of the oldest, unless it is too large.
+    fn put(&mut self, mut data: Vec<u8>) {
+        let capacity = data.capacity();
+        if !(1..=SPARE_BYTES).contains(&capacity) {
+            return;
+        }
+        while self.bytes + capacity > SPARE_BYTES || self.idle.len() == SPARE_COUNT {
+            let Some(old) = self.idle.pop_front() else { break };
+            self.bytes -= old.capacity();
+        }
+        data.clear();
+        self.bytes += capacity;
+        self.idle.push_back(data);
+    }
+}
+
+thread_local! {
+    static SPARES: RefCell<Spares> = const { RefCell::new(Spares::new()) };
+}
+
+fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
+    if !larp_gpu::live::INFLATE_REUSE.on() {
+        return None;
+    }
+    let data = SPARES.with_borrow_mut(|spares| spares.take(size, RELEASES.load(Relaxed)))?;
+    // (The working set would refuse one past its limit.)
+    (data.capacity() <= limit).then_some(data)
+}
+
 thread_local! {
     static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
 }
@@ -152,6 +219,8 @@ fn decode_into(compressed: &[u8], data: &mut Vec<u8>, size: usize) -> Option<usi
 }
 
 pub(super) fn purge_inflate_cache() -> usize {
+    RELEASES.fetch_add(1, Relaxed);
+    SPARES.set(Spares::new());
     CACHE.get().map_or(0, |shards| purge_shards(shards))
 }
 
@@ -309,7 +378,10 @@ impl Miss {
         // (including the 64 KiB `.rpf` 4-byte tail recovery path).
         let size = self.key.size as usize;
         let compressed = super::unpacked_source(request, 0).ok()?;
-        let mut data = allocate_output(size, Vec::try_reserve_exact, purge_inflate_cache)?;
+        let mut data = match take_spare(size, self.limit) {
+            Some(data) => data,
+            None => allocate_output(size, Vec::try_reserve_exact, purge_inflate_cache)?,
+        };
         decode_into(&compressed, &mut data, size)?;
         let decoded = Arc::new(data);
         self.publish(&decoded);
@@ -320,7 +392,7 @@ impl Miss {
         if bytes.len() > self.key.size as usize {
             return;
         }
-        let mut data = Vec::new();
+        let mut data = take_spare(bytes.len(), self.limit).unwrap_or_default();
         if data.try_reserve_exact(bytes.len()).is_err() {
             return;
         }
@@ -331,6 +403,12 @@ impl Miss {
     fn publish(self, decoded: &Arc<Vec<u8>>) {
         RETIRED.with_borrow_mut(|retired| {
             insert_and_collect(self.bucket, self.key, decoded, self.limit, retired);
+            if larp_gpu::live::INFLATE_REUSE.on() {
+                // (One still being copied to the title is freed by its last owner instead.)
+                SPARES.with_borrow_mut(|spares| {
+                    retired.drain(..).filter_map(Arc::into_inner).for_each(|data| spares.put(data));
+                });
+            }
             retired.clear();
         });
     }
@@ -388,6 +466,54 @@ mod tests {
         }
         let data = allocate_output(4096, Vec::try_reserve_exact, || panic!("unneeded purge")).unwrap();
         assert!(data.is_empty() && data.capacity() >= 4096);
+    }
+
+    #[test]
+    fn spare_buffers_fit_closely_and_stay_within_a_workers_bound() {
+        let mut spares = Spares::new();
+        let of = |capacity: usize| {
+            let data = vec![0xa5u8; capacity];
+            assert_eq!(data.capacity(), capacity);
+            data
+        };
+        for capacity in [73_728, 65_536, 73_729] {
+            spares.put(of(capacity));
+        }
+        // The closest first, up to an eighth more, never less.
+        assert_eq!(spares.take(65_536, 0).map(|d| (d.len(), d.capacity())), Some((0, 65_536)));
+        assert_eq!(spares.take(65_536, 0).map(|d| d.capacity()), Some(73_728));
+        assert_eq!(spares.take(65_536, 0), None);
+        assert_eq!(spares.take(73_730, 0), None);
+        assert_eq!(spares.bytes, 73_729);
+        // Too large, or none at all: not kept.
+        spares.put(of(SPARE_BYTES + 1));
+        spares.put(Vec::new());
+        assert_eq!((spares.idle.len(), spares.bytes), (1, 73_729));
+        // Given back elsewhere: gone at the next block.
+        assert_eq!(spares.take(73_729, 1), None);
+        assert_eq!((spares.idle.len(), spares.bytes), (0, 0));
+        // The oldest make room, by bytes and by count.
+        for capacity in [4_096, SPARE_BYTES - 4_096, 8_192] {
+            spares.put(of(capacity));
+        }
+        assert_eq!((spares.idle.len(), spares.bytes), (1, 8_192));
+        for _ in 0..2 * SPARE_COUNT {
+            spares.put(of(4_096));
+        }
+        assert_eq!((spares.idle.len(), spares.bytes), (SPARE_COUNT, SPARE_COUNT * 4_096));
+    }
+
+    #[test]
+    fn a_block_decoded_into_a_reused_buffer_shows_none_of_its_old_bytes() {
+        let stream: [u8; 28] = [
+            120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 160, 115, 3, 255, 173,
+            16, 61,
+        ];
+        let mut spares = Spares::new();
+        spares.put(vec![0xee; 8_192]);
+        let mut data = spares.take(8_000, 0).unwrap();
+        assert_eq!(decode_into(&stream, &mut data, 8_000), Some(4_096));
+        assert_eq!(data, vec![0x41; 4_096]);
     }
 
     #[test]
