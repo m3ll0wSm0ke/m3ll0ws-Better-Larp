@@ -370,6 +370,8 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// When it was opened, while [`crate::mipwait`] measures.
+    opened: Option<std::time::Instant>,
 }
 
 /// A handle's record.
@@ -1079,6 +1081,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        opened: crate::mipwait::opened(),
     });
 }
 
@@ -2250,6 +2253,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
+        crate::mipwait::complete(c.opened, c.new.0 < c.new.1, c.found);
         complete(store, handle, r, c, exchange);
     }
 }

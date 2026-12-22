@@ -227,6 +227,9 @@ pub(crate) fn step(
         pass.idle_frames.saturating_mul(stretch),
         &mut offered,
     );
+    if crate::live::TRIM_SPARES_KEPT.on() {
+        rules::spare_kept(&mut offered, &load);
+    }
     let chosen = rules::choose(&offered, sources.now(), tier, state.stretch, goal);
     let mut freed_bytes = 0u64;
     for kind in Kind::ALL {
