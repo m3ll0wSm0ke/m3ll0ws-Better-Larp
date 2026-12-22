@@ -427,8 +427,8 @@ struct Buffer {
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
-    /// When its last request was queued and when a worker last started one, while [`crate::mipwait`] measures.
-    passed: [Option<std::time::Instant>; 2],
+    /// When its last request was queued, submitted and started by a worker, while [`crate::mipwait`] measures.
+    passed: [Option<std::time::Instant>; 3],
 }
 
 /// A transient buffer's bytes, freed with the last reference to them: the
@@ -1318,7 +1318,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check, passed: [None; 2] },
+            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check, passed: [None; 3] },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1493,14 +1493,15 @@ pub fn destination(at: usize, len: usize) -> Destination {
     })
 }
 
-/// A storage worker starts a request into `into` (measuring only, [`crate::mipwait`]).
-pub fn started(into: &Destination) {
+/// A storage worker starts a request into `into`, submitted at `submitted` (measuring only, [`crate::mipwait`]).
+pub fn started(into: &Destination, submitted: std::time::Instant) {
     if crate::mipwait::on()
         && let Destination::Buffer(hold) = into
     {
         with_mips(|m| {
             if let Some(b) = m.buffers.get_mut(&(hold.memory.at as usize)) {
-                b.passed[1] = Some(std::time::Instant::now());
+                b.passed[1] = b.passed[1].max(Some(submitted));
+                b.passed[2] = Some(std::time::Instant::now());
             }
         });
     }
