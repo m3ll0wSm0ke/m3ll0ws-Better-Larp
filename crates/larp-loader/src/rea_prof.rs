@@ -528,7 +528,9 @@ fn profiler_loop(out_path: PathBuf, title_base: usize, title_size: usize) {
     let mut last_flush = Instant::now();
     let mut stall_frame = 0u64;
     let mut stall_stage = 0usize;
-    let stall_thresholds_ms: [u64; 5] = [120, 300, 700, 1500, 3000];
+    // `LARP_REA_STALL_MS`: the shortest stall snapshotted (120).
+    let first = std::env::var("LARP_REA_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(120u64).clamp(34, 299);
+    let stall_thresholds_ms: [u64; 5] = [first, 300, 700, 1500, 3000];
     let mut ow_samples_taken = 0u64;
     let mut seen_uniq: HashSet<usize> = HashSet::with_capacity(32);
 

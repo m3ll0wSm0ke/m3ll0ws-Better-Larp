@@ -3,7 +3,7 @@
 //! its variable of the same name, on unless that says `0`, `off`, `false` or `no`, and never changes.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 pub(crate) struct Live {
     name: &'static str,
@@ -14,13 +14,21 @@ pub(crate) struct Live {
 pub(crate) static KEPT_INDEX: Live = Live::new("LARP_KEPT_INDEX");
 static ALL: [&Live; 1] = [&KEPT_INDEX];
 
+/// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
+static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The file's `LARP_KEPT_MIPS_MB`, in place of the variable's.
+pub(crate) fn kept_mb() -> Option<u64> {
+    Some(KEPT_MB.load(Relaxed)).filter(|&mb| mb != u64::MAX)
+}
+
 fn word(value: &str) -> bool {
     !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
 /// What `text` says of `name`: its last line for it.
-fn said(text: &str, name: &str) -> Option<bool> {
-    text.lines().filter_map(|l| l.split_once('=')).filter(|(n, _)| n.trim() == name).next_back().map(|(_, v)| word(v))
+fn said<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().filter_map(|l| l.split_once('=')).filter(|(n, _)| n.trim() == name).next_back().map(|(_, v)| v.trim())
 }
 
 impl Live {
@@ -46,8 +54,13 @@ fn watch() {
         let _ = std::thread::Builder::new().name("larp-live".into()).spawn(move || {
             loop {
                 if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Some(mb) = said(&text, "LARP_KEPT_MIPS_MB").and_then(|v| v.parse().ok())
+                        && KEPT_MB.swap(mb, Relaxed) != mb
+                    {
+                        tracing::info!(name = "LARP_KEPT_MIPS_MB", mb, "live switches: changed");
+                    }
                     for s in ALL {
-                        if let Some(on) = said(&text, s.name)
+                        if let Some(on) = said(&text, s.name).map(word)
                             && s.on.swap(on, Relaxed) != on
                         {
                             tracing::info!(name = s.name, on, "live switches: changed");
@@ -66,8 +79,8 @@ mod tests {
 
     #[test]
     fn the_last_line_for_a_name_counts() {
-        assert_eq!(said("A=1\nB=0\r\nA = off\n", "A"), Some(false));
-        assert_eq!(said("A=0\nA=1", "A"), Some(true));
+        assert_eq!(said("A=1\nB=0\r\nA = off\n", "A"), Some("off"));
+        assert_eq!(said("A=0\nA=1\r\n", "A").map(word), Some(true));
         assert_eq!(said("AB=0\nnothing", "A"), None);
         assert!(Live::new("LARP_TEST_NOT_SET").on());
     }
