@@ -17,7 +17,8 @@ pub(crate) static KEPT_INDEX: Live = Live::new("LARP_KEPT_INDEX", true);
 /// Off: about a quarter fewer late textures over four rides, not sure.
 pub static READER_GUARD: Live = Live::new("LARP_DSTORAGE_READER_GUARD", false);
 /// Two more storage readers while reads wait too long (`larp_hle` dstorage `HELPERS`).
-pub static READ_HELPERS: Live = Live::new("LARP_DSTORAGE_HELPERS", true);
+/// Off: far fewer late textures at speed, but 1 to 3 ms on the 1% low.
+pub static READ_HELPERS: Live = Live::new("LARP_DSTORAGE_HELPERS", false);
 static ALL: [&Live; 3] = [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
