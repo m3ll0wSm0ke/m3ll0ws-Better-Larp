@@ -7,7 +7,8 @@
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
 //! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! the same calls, which do nothing, but for each phase's time while
+//! `LARP_MIP_WAITS=1` measures (`super::loads`).
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -37,6 +38,56 @@ pub(super) enum Served {
     Failed,
 }
 
+/// Each phase's own time on this thread, that of the phases inside it left out.
+pub(super) mod exclusive {
+    use super::Phase;
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    thread_local! {
+        static OWN: [Cell<u64>; 5] = const { [const { Cell::new(0) }; 5] };
+        /// Nanoseconds of the phases inside the one under way.
+        static INSIDE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(super) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        let outer = INSIDE.replace(0);
+        let began = Instant::now();
+        let out = f();
+        let all = began.elapsed().as_nanos() as u64;
+        let inside = INSIDE.replace(outer + all);
+        OWN.with(|own| own[phase as usize].set(own[phase as usize].get() + all.saturating_sub(inside)));
+        out
+    }
+
+    /// The times since the last call, in the order of [`Phase`].
+    pub(in super::super) fn take() -> [u64; 5] {
+        OWN.with(|own| own.each_ref().map(|c| c.replace(0)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_phase_inside_another_is_not_counted_twice() {
+            let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            take();
+            timed(Phase::Write, || {
+                nap(5);
+                timed(Phase::Inflate, || nap(30));
+            });
+            timed(Phase::Read, || nap(10));
+            let [read, inflate, unpack, write, store] = take().map(|ns| ns / 1_000_000);
+            assert!((10..25).contains(&read) && (30..50).contains(&inflate), "{read} {inflate}");
+            assert!((5..25).contains(&write), "{write}");
+            assert_eq!((unpack, store), (0, 0));
+            assert_eq!(take(), [0; 5]);
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
@@ -57,8 +108,11 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !larp_gpu::mipwait::on() {
+            return f();
+        }
+        super::exclusive::timed(phase, f)
     }
     pub(crate) fn started(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
