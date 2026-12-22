@@ -1639,8 +1639,9 @@ struct CachedStaticViewEntry {
     generation: u64,
     hash: u64,
     life: StaticViewLife,
-    views: Vec<larp_shader::emit::StaticView>,
-    keys: Vec<ResolvedSlotKey>,
+    /// Its views and its keys: ranges of [`StaticViewTableCache`]'s `views` and `keys`.
+    views: (u32, u32),
+    keys: (u32, u32),
     gpu: u64,
 }
 
@@ -1766,6 +1767,10 @@ struct StaticViewTableCache {
     last_heap: (usize, u64),
     multi_heap: bool,
     sets: Box<[StaticViewSet; STATIC_VIEW_CACHE_SETS]>,
+    /// The views and keys of all entries of this generation, one after another. (Two buffers in each entry were never
+    /// given back, and grew to the largest table each entry ever held: 511 MiB over all recording states after a ride.)
+    views: Vec<larp_shader::emit::StaticView>,
+    keys: Vec<ResolvedSlotKey>,
     fast_sets: Box<[StaticViewFastSet]>,
     raw_cpu: StaticRawCpuCache,
 }
@@ -1778,11 +1783,35 @@ impl Default for StaticViewTableCache {
             last_heap: (0, 0),
             multi_heap: false,
             sets: Box::new(std::array::from_fn(|_| StaticViewSet::default())),
+            views: Vec::new(),
+            keys: Vec::new(),
             fast_sets: vec![StaticViewFastSet::default(); STATIC_VIEW_FAST_SETS].into_boxed_slice(),
             raw_cpu: StaticRawCpuCache::default(),
         }
     }
 }
+
+/// `items` in `all`: in the range `old` where they fit it, else after the rest.
+fn put_run<T: Copy>(all: &mut Vec<T>, old: Option<(u32, u32)>, items: &[T]) -> (u32, u32) {
+    let len = items.len() as u32;
+    if let Some((at, room)) = old.filter(|&(_, room)| len <= room)
+        && let Some(run) = all.get_mut(at as usize..(at + room) as usize)
+    {
+        run[..items.len()].copy_from_slice(items);
+        return (at, len);
+    }
+    let at = all.len() as u32;
+    all.extend_from_slice(items);
+    (at, len)
+}
+
+fn run_of<T>(all: &[T], (at, len): (u32, u32)) -> &[T] {
+    all.get(at as usize..(at + len) as usize).unwrap_or(&[])
+}
+
+/// The most keys one generation holds before the cache starts over, and the most room kept from list to list.
+const STATIC_VIEW_KEYS_MOST: usize = 1 << 16;
+const STATIC_VIEW_KEYS_KEPT: usize = 1 << 12;
 
 impl StaticViewTableCache {
     #[inline]
@@ -1797,6 +1826,16 @@ impl StaticViewTableCache {
     }
 
     fn clear(&mut self) {
+        self.forget();
+        self.views.shrink_to(STATIC_VIEW_KEYS_KEPT);
+        self.keys.shrink_to(STATIC_VIEW_KEYS_KEPT);
+        self.raw_cpu.clear_epoch();
+    }
+
+    /// No entry answers any more.
+    fn forget(&mut self) {
+        self.views.clear();
+        self.keys.clear();
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             for set in self.sets.iter_mut() {
@@ -1814,7 +1853,6 @@ impl StaticViewTableCache {
         self.live_count = 0;
         self.last_heap = (0, 0);
         self.multi_heap = false;
-        self.raw_cpu.clear_epoch();
     }
 
     fn prune_heap(&mut self, addr: usize, live_paging_id: u64) {
@@ -1917,8 +1955,8 @@ impl StaticViewTableCache {
             if way.generation == generation
                 && way.hash == hash
                 && way.life == life
-                && way.views.as_slice() == views
-                && way.keys.as_slice() == keys
+                && run_of(&self.views, way.views) == views
+                && run_of(&self.keys, way.keys) == keys
             {
                 return Some(way.gpu);
             }
@@ -1934,6 +1972,9 @@ impl StaticViewTableCache {
         keys: &[ResolvedSlotKey],
         gpu: u64,
     ) {
+        if self.keys.len() + keys.len() > STATIC_VIEW_KEYS_MOST {
+            self.forget();
+        }
         let generation = self.generation;
         let set = &mut self.sets[(hash as usize) & (STATIC_VIEW_CACHE_SETS - 1)];
         let idx = if set.ways[0].generation != generation {
@@ -1946,13 +1987,12 @@ impl StaticViewTableCache {
             v
         };
         let entry = &mut set.ways[idx];
+        let replaced = entry.generation == generation;
         entry.generation = generation;
         entry.hash = hash;
         entry.life = life;
-        entry.views.clear();
-        entry.views.extend_from_slice(views);
-        entry.keys.clear();
-        entry.keys.extend_from_slice(keys);
+        entry.views = put_run(&mut self.views, replaced.then_some(entry.views), views);
+        entry.keys = put_run(&mut self.keys, replaced.then_some(entry.keys), keys);
         entry.gpu = gpu;
         self.note_heap(life.heap);
     }
@@ -18134,6 +18174,54 @@ mod nvapi_views_tests {
         assert_eq!(state.heap_pass_owed, 0);
         assert_eq!(state.heap_pass_heap, 0);
         assert_eq!(state.static_view_tables.as_deref().unwrap().live_len(), 0);
+    }
+
+    #[test]
+    fn static_view_tables_answer_as_before_from_one_buffer_a_list() {
+        let life = |list: u64| StaticViewLife { list, live: 1, heap: (0x1000, 1), ..Default::default() };
+        let view = |reg: u8, entry_idx: u16| larp_shader::emit::StaticView {
+            reg, table_slot: 0, entry_idx, uav: false, shape: 2, comp_ty: 9, comp_count: 4,
+        };
+        let mut cache = StaticViewTableCache::default();
+        // What each entry was given, by its place: a second list of the truth.
+        let mut truth: std::collections::HashMap<u64, (u64, Vec<_>, Vec<_>, u64)> = Default::default();
+        let mut seed = 11u64;
+        let mut next = |of: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % of
+        };
+        let (mut hits, mut most) = (0, 0);
+        for list in 1..=60u64 {
+            for step in 0..400u64 {
+                let hash = next(900);
+                let n = 1 + next(40) as usize;
+                let views: Vec<_> = (0..n).map(|i| view(i as u8, next(500) as u16)).collect();
+                let keys: Vec<_> = (0..n).map(|_| ResolvedSlotKey::Staged(next(1 << 20) as u32)).collect();
+                cache.insert(hash, life(list), &views, &keys, list << 32 | step);
+                truth.insert(hash, (list, views, keys, list << 32 | step));
+                // The last one is always there; an older one is right or gone, never another's.
+                let (_, views, keys, gpu) = &truth[&hash];
+                assert_eq!(cache.lookup(hash, life(list), views, keys), Some(*gpu));
+                let old = next(900);
+                if let Some((of, views, keys, gpu)) = truth.get(&old) {
+                    let got = cache.lookup(old, life(*of), views, keys);
+                    assert!(got.is_none() || (got == Some(*gpu) && *of == list));
+                    hits += usize::from(got.is_some());
+                }
+            }
+            most = most.max(cache.keys.len());
+            assert!(cache.keys.len() <= STATIC_VIEW_KEYS_MOST);
+            cache.clear();
+            assert_eq!((cache.live_len(), cache.keys.len(), cache.views.len()), (0, 0, 0));
+            assert!(cache.keys.capacity() <= STATIC_VIEW_KEYS_KEPT);
+        }
+        assert!(hits > 1_000 && most > 1_000, "{hits} {most}");
+        // Past the most it starts over, and still answers for the last.
+        let keys = vec![ResolvedSlotKey::Record([7; 4]); STATIC_VIEW_KEYS_MOST - 1];
+        cache.insert(1, life(99), &[], &keys, 5);
+        cache.insert(2, life(99), &[], &keys[..2], 6);
+        assert_eq!(cache.lookup(1, life(99), &[], &keys), None);
+        assert_eq!(cache.lookup(2, life(99), &[], &keys[..2]), Some(6));
     }
 
     #[test]
