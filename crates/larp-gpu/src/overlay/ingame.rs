@@ -392,10 +392,48 @@ pub fn setting_line(index: usize) -> Option<String> {
     let id = *SettingId::ALL.get(index)?;
     let state = lock();
     let o = state.as_ref()?;
-    let held = o.host.snapshot();
+    let held = lines_snapshot(index, Instant::now(), || o.host.snapshot());
     let value = held.as_ref().unwrap_or(o.shell.settings()).get(id);
     let locked = o.host.lock_reason(id).map_or("", |r| r.label());
     Some(setting_text(id, value, o.host.timing(id), locked))
+}
+
+/// How long the settings read for row 0 serve the rows after it.
+const LINES_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The settings `setting_line` shows. A mod's menu reads every row from 0 up in one go (205 rows in 1.4), and a
+/// snapshot reads `lmb.toml` again (about 2 ms): one snapshot a row held the game 3-4 s a read in 1.4, once a
+/// second while the menu was open. A new read starts at row 0, so row 0 takes a fresh one and the others reuse it.
+fn lines_snapshot(index: usize, now: Instant, take: impl FnOnce() -> Option<Settings>) -> Option<Settings> {
+    static HELD: Mutex<Option<(Instant, Option<Settings>)>> = Mutex::new(None);
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    match *held {
+        Some((at, settings)) if index != 0 && now.saturating_duration_since(at) < LINES_KEPT => settings,
+        _ => {
+            let settings = take();
+            *held = Some((now, settings));
+            settings
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_snapshot_serves_a_whole_read_of_the_rows() {
+    let start = Instant::now();
+    let mut taken = 0;
+    let mut read = |index, at| {
+        lines_snapshot(index, at, || {
+            taken += 1;
+            Some(Settings::defaults())
+        })
+    };
+    for index in 0..SettingId::ALL.len() {
+        assert!(read(index, start).is_some());
+    }
+    read(0, start);
+    read(5, start + LINES_KEPT);
+    assert_eq!(taken, 3, "row 0 takes one and the rest reuse it; a new read at row 0 and an old one take fresh ones");
 }
 
 fn setting_text(id: SettingId, value: u16, when: larp_ingame_ui::When, locked: &str) -> String {
