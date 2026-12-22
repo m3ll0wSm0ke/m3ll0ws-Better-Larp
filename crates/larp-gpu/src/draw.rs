@@ -6606,8 +6606,10 @@ impl State {
         let pso = p.bound_pso(raw_token);
         let changed_pipeline = self.host_pipeline != pso.as_raw() as usize;
         if changed_pipeline {
+            // Two threads never bind a new pipeline for the first time at once (`FirstBind`).
+            let own = std::ptr::eq(pso, &p.pso);
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(pso) };
+            p.first_binds[usize::from(!own)].run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) });
             self.host_pipeline = pso.as_raw() as usize;
             self.host_depth_bias = None;
             // The title may release the pipeline before it submits the list.
@@ -8784,7 +8786,7 @@ impl State {
         // verified guard profile. The aligned predicate slot remains live.
         unsafe {
             list.list.SetPredication(&slot, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
-            list.list.SetPipelineState(&twin.pso);
+            p.first_binds[2].run(twin.pso.as_raw() as usize, || list.list.SetPipelineState(&twin.pso));
             command();
             list.list.SetPredication(&slot, offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
             list.list.SetPipelineState(bound_pso);

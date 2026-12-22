@@ -3084,8 +3084,15 @@ fn sample_kept_ram() {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling.
+/// An explicit launch limit takes precedence over the target-based ceiling. On cards from 7 to under 10 GiB one below the
+/// ceiling counts as the ceiling (settings files carry the smaller sizes of earlier advice); 0 still keeps none.
 fn kept_limit(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -> u64 {
+    if !large_card && crate::heaps::low_end(dedicated) && dedicated >= crate::heaps::TINY_CARD {
+        // In a fast car 54 to 59 % of the levels asked for are there at once with 896 MiB, 40 to 44 % with 384, and
+        // half as many frames take over 50 ms. The store still gives way at the card's target (`Store::trim_inner`).
+        let most = (target / 7).clamp(EIGHT_GB_KEPT_LEAST, EIGHT_GB_KEPT_MOST);
+        return cap.map_or(most, |cap| if cap == 0 { 0 } else { cap.max(most) });
+    }
     cap.unwrap_or_else(|| {
         if large_card {
             KEPT_LARGE_CARD
@@ -3098,6 +3105,8 @@ fn kept_limit(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -
 }
 
 const KEPT_LARGE_CARD: u64 = 2048 << 20;
+const EIGHT_GB_KEPT_LEAST: u64 = 512 << 20;
+const EIGHT_GB_KEPT_MOST: u64 = 896 << 20;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
 
 /// `LARP_MIPS_PRECREATE` (default ON): pre-create host D3D12 textures for
@@ -3225,7 +3234,13 @@ mod kept_cap_tests {
     fn cards_under_seven_gib_keep_at_most_192_mib_unless_a_cap_is_set() {
         assert_eq!(kept_limit(4830 << 20, None, false, 6 << 30), 192 << 20);
         assert_eq!(kept_limit(4830 << 20, None, false, (7 << 30) - 1), 192 << 20);
-        assert_eq!(kept_limit(6750 << 20, None, false, 7 << 30), (6750u64 << 20) / 24);
+        assert_eq!(kept_limit(6750 << 20, None, false, 7 << 30), 896 << 20);
+        assert_eq!(kept_limit(5120 << 20, None, false, 8 << 30), (5120u64 << 20) / 7);
+        assert_eq!(kept_limit(2048 << 20, None, false, 8 << 30), 512 << 20);
+        assert_eq!(kept_limit(6750 << 20, Some(384 << 20), false, 8 << 30), 896 << 20);
+        assert_eq!(kept_limit(6750 << 20, Some(1024 << 20), false, 8 << 30), 1024 << 20);
+        assert_eq!(kept_limit(6750 << 20, Some(0), false, 8 << 30), 0);
+        assert_eq!(kept_limit(8532 << 20, Some(256 << 20), false, 10 << 30), 256 << 20);
         assert_eq!(kept_limit(4830 << 20, None, false, 0), (4830u64 << 20) / 24);
         assert_eq!(kept_limit(2048 << 20, None, false, 0), 128 << 20);
         assert_eq!(kept_limit(4830 << 20, Some(64 << 20), false, 6 << 30), 64 << 20);
