@@ -29817,6 +29817,18 @@ pub(crate) fn timeline_lines() -> String {
     crate::cardline::lines(&queues)
 }
 
+/// A title frame was presented: its input's age is taken when the card has finished what was sent for it (`crate::delay`).
+pub(crate) fn frame_presented() {
+    if !crate::delay::on() {
+        return;
+    }
+    let Some(host) = host() else { return };
+    crate::delay::presented(host.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire), move |value| {
+        // SAFETY: our fence; without an event the call returns once the value is reached.
+        unsafe { host.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) }.is_ok()
+    });
+}
+
 pub(crate) fn capture_completed(queue: usize) -> u64 {
     host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
 }
