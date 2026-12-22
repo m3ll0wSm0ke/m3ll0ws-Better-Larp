@@ -603,7 +603,48 @@ pub struct CrashDiagnosis {
     pub faulting_pipelines: Vec<String>,
     #[serde(default)]
     pub mods_active: bool,
+    /// The engine refused this copy of the game: no setting, cache or driver fix can help.
+    #[serde(default)]
+    pub unsupported_game: bool,
     pub actions: Vec<CrashAction>,
+}
+
+/// Whether the game's log ends with the engine refusing this copy of the game: its words from 2.0 on, and those of 1.x.
+pub fn refused_game(log: &str) -> bool {
+    log.lines().rev().map(str::trim).find(|l| !l.is_empty()).is_some_and(|l| {
+        l.starts_with("Error: ")
+            && (l.contains("unsupported game version") || l.contains("no table of the pieces' functions for this build"))
+    })
+}
+
+/// The unsupported game's card: what is wrong, with the files the last check found missing (`logs/system.log`).
+fn unsupported_game(code: u32, code_hex: String, root: &Path) -> CrashDiagnosis {
+    let missing = inside(root, Path::new("logs/system.log"))
+        .ok()
+        .and_then(|p| read(&p, 256 << 10).ok())
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .filter(|l| l.starts_with("check[game."))
+                .filter_map(|l| l.split_once("Game folder is missing ").map(|(_, names)| names.trim().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|names| !names.is_empty())
+        .map(|names| format!(" Missing from the game folder: {names}."))
+        .unwrap_or_default();
+    CrashDiagnosis {
+        exit_code: code,
+        code_hex,
+        title: "This copy of the game is not supported".into(),
+        summary: format!(
+            "Better Larp runs one version of the game, and the chosen game folder holds another one or an incomplete copy.{missing} Choose the right game folder, or verify or reinstall the game. Settings, the shader cache and the NVIDIA shader heap are not the cause."
+        ),
+        faulting_pipelines: Vec::new(),
+        mods_active: false,
+        unsupported_game: true,
+        actions: vec![CrashAction::CreateBugReport],
+    }
 }
 
 /// Parse 16-hex shader pipeline hashes from `logs/pipelines-in-flight.txt`.
@@ -625,6 +666,14 @@ pub fn parse_pipelines_in_flight(text: &str) -> Vec<String> {
 pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
     let code = exit_code as u32;
     let code_hex = format!("0x{code:08X}");
+    if code == 1
+        && inside(root, Path::new("logs/play.log.err"))
+            .ok()
+            .and_then(|p| fs::read(p).ok())
+            .is_some_and(|b| refused_game(&String::from_utf8_lossy(&b)))
+    {
+        return unsupported_game(code, code_hex, root);
+    }
 
     let faulting_pipelines = inside(root, Path::new("logs/pipelines-in-flight.txt"))
         .ok()
@@ -715,6 +764,7 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
         summary,
         faulting_pipelines,
         mods_active,
+        unsupported_game: false,
         actions,
     }
 }
@@ -807,6 +857,33 @@ mod tests {
             (checks[0].id.as_str(), checks[0].severity),
             ("game.files", HealthSeverity::Ok)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_game_copy_is_named_with_its_missing_files_and_only_useful_buttons() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        fs::create_dir_all(d.path().join("logs"))?;
+        let system = "gpu=x\ncheck[game.files] Critical: Game folder is missing XboxBvhBuilder.dll, MicrosoftGame.Config\ncheck[game.build] Warning: Unsupported game build\ncheck[game.appdata] Warning: Game folder is missing appdata0.rpf\n";
+        fs::write(d.path().join("logs/system.log"), system)?;
+        for last in [
+            "Error: unsupported game version: game.exe is not the version this engine is made for (its fingerprint 0, ours 1)",
+            "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound",
+        ] {
+            fs::write(d.path().join("logs/play.log.err"), format!("INFO a line\n{last}\n\n"))?;
+            let diag = decode_crash(1, d.path());
+            assert!(diag.unsupported_game, "{last}");
+            assert_eq!(diag.title, "This copy of the game is not supported");
+            assert!(diag.summary.contains("XboxBvhBuilder.dll, MicrosoftGame.Config, appdata0.rpf"), "{}", diag.summary);
+            assert_eq!(diag.actions, [CrashAction::CreateBugReport]);
+            // Another exit code is another crash, whatever the log says.
+            assert!(!decode_crash(0xC0000005_u32 as i32, d.path()).unsupported_game);
+        }
+        fs::remove_file(d.path().join("logs/system.log"))?;
+        assert!(!decode_crash(1, d.path()).summary.contains("Missing from"));
+        // The words in the middle of a log are not the reason of its end.
+        fs::write(d.path().join("logs/play.log.err"), "Error: unsupported game version\nError: something else\n")?;
+        assert!(!decode_crash(1, d.path()).unsupported_game);
         Ok(())
     }
 

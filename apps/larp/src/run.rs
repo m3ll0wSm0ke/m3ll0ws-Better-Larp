@@ -205,6 +205,15 @@ pub fn run(
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
+    // Nothing of another version can run: say so before anything is set up. (The launcher looks for "unsupported game version".)
+    if larp_game::hooks::hooks(&hash).is_none() {
+        anyhow::bail!(
+            "unsupported game version: {} is not the version this engine is made for (its fingerprint {}, ours {})",
+            exe.file_name().unwrap_or_default().to_string_lossy(),
+            &hash[..16],
+            &larp_game::KNOWN_BUILDS[0].blake3[..16]
+        );
+    }
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
