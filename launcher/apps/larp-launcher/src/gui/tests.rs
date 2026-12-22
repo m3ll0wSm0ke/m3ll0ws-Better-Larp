@@ -3038,3 +3038,38 @@ fn a_mod_is_updated_from_its_github_link_and_rolled_back() -> Result<()> {
     assert_eq!(mods::updates::load(&root).mods["menu.asi"].version, None);
     Ok(())
 }
+
+/// m3ll0w's Better Larp: with two warnings on the right (a duplicate mod and VISE missing), a selected ASI still shows
+/// its updates block, whole and clickable (the owner's Mods tab, 2026-12-21).
+#[test]
+fn the_updates_block_shows_under_two_warnings() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let file = a.root.join("bin/mods/MangoMenu.asi");
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(&file, b"MZ")?;
+    click(&mut a, NAV + 7)?;
+    a.refresh_mods();
+    let warn = |id: &str| mods::ModConflict {
+        id: id.into(),
+        kind: mods::ConflictKind::ViseMnkCollision,
+        severity: mods::ConflictSeverity::Warning,
+        title: "Duplicate mod".into(),
+        detail: "Found in two folders".into(),
+        fix_label: Some("Keep One Copy".into()),
+        fix: Some(mods::ConflictFix::DisableViseMnk),
+        related_mod_id: None,
+    };
+    a.mod_inv.conflicts = vec![warn("a"), warn("b")];
+    a.mod_selected = a.mod_inv.mods.iter().position(|m| m.path == file).context("MangoMenu.asi is not listed")?;
+    frame(&mut a)?;
+    for id in [mod_updates::LINK, mod_updates::CHECK, MOD_CONFLICT_FIX] {
+        let r = a.hits.iter().find(|h| h.node == id).with_context(|| format!("no hit {id}"))?.rect;
+        assert!(a.hits.test(r.x + r.w * 0.5, r.y + r.h * 0.5, a.displayed, a.mask).is_some_and(|h| h.node == id), "{id} covered");
+    }
+    // Nothing selected that can update: both warnings show as before.
+    a.mod_selected = usize::MAX;
+    frame(&mut a)?;
+    assert!(a.hits.iter().any(|h| h.node == MOD_CONFLICT_FIX + 1));
+    Ok(())
+}
