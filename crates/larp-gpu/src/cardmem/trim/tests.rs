@@ -1345,3 +1345,22 @@ mod hw_d3d12_tests {
         assert!(reason.is_ok(), "D3D12 device removed after remake: {reason:?}");
     }
 }
+
+#[test]
+fn kept_textures_are_left_alone_below_the_target_and_offered_from_it_on() {
+    let budget = 7_200 * MIB;
+    let of = |kind| Candidate { kind, key: [1, 1], used: 0, bytes: MIB, held: false, back: false };
+    let offered = || vec![of(Kind::Texture), of(Kind::Mips), of(Kind::Shadow), of(Kind::Mips)];
+    let load = |used| Load { used, kept: 0, budget };
+    let target = load(0).target();
+    for used in [budget * 84 / 100, budget * 87 / 100, target - 1] {
+        let mut some = offered();
+        rules::spare_kept(&mut some, &load(used));
+        assert_eq!(some.iter().map(|c| c.kind).collect::<Vec<_>>(), [Kind::Texture, Kind::Shadow]);
+    }
+    for used in [target, budget, budget + GIB] {
+        let mut all = offered();
+        rules::spare_kept(&mut all, &load(used));
+        assert_eq!(all, offered());
+    }
+}

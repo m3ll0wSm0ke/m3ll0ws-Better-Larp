@@ -38,6 +38,7 @@ mod made;
 mod heaps;
 mod drivercache;
 mod live;
+mod mipwait;
 mod quiet;
 mod ownedslab;
 mod ramtrim;

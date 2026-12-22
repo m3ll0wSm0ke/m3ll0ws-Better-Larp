@@ -12,7 +12,9 @@ pub(crate) struct Live {
 }
 
 pub(crate) static KEPT_INDEX: Live = Live::new("LARP_KEPT_INDEX");
-static ALL: [&Live; 1] = [&KEPT_INDEX];
+/// The VRAM trim leaves the kept textures alone below the card's target (`cardmem::trim::rules::spare_kept`).
+pub(crate) static TRIM_SPARES_KEPT: Live = Live::new("LARP_TRIM_SPARES_KEPT");
+static ALL: [&Live; 2] = [&KEPT_INDEX, &TRIM_SPARES_KEPT];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
