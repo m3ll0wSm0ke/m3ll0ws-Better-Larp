@@ -21,7 +21,11 @@ pub static READER_GUARD: Live = Live::new("LARP_DSTORAGE_READER_GUARD", false);
 pub static READ_HELPERS: Live = Live::new("LARP_DSTORAGE_HELPERS", false);
 /// Decoded blocks go into the buffers the working set let go (`larp_hle` dstorage `inflate_cache` `Spares`).
 pub static INFLATE_REUSE: Live = Live::new("LARP_INFLATE_REUSE", true);
-static ALL: [&Live; 4] = [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &INFLATE_REUSE];
+/// Only one of the two, and only once the next read has waited much longer (`HELPERS_LATE`).
+pub static ONE_HELPER: Live = Live::new("LARP_DSTORAGE_ONE_HELPER", false);
+pub static LATE_HELPERS: Live = Live::new("LARP_DSTORAGE_LATE_HELPERS", false);
+static ALL: [&Live; 6] =
+    [&KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
