@@ -48,7 +48,7 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
-# What fills the engine's own heap (`census.rs`): for looking into memory, never in a release.
+# What fills the engine's own heap (`heap_census.rs`): for looking into memory, never in a release.
 heap-census = []
 # Flush LLVM PGO counters before TerminateProcess during -Cprofile-generate runs.
 

@@ -56,11 +56,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// CRT `malloc` override) so multi-threaded translation and recording avoid
 /// Windows system-heap lock contention (PR #2100).
 #[cfg(feature = "heap-census")]
-mod census;
+mod heap_census;
 
 #[cfg(all(feature = "heap-census", not(feature = "diagnostics")))]
 #[global_allocator]
-static HEAP: census::Census<mimalloc::MiMalloc> = census::Census(mimalloc::MiMalloc);
+static HEAP: heap_census::Census<mimalloc::MiMalloc> = heap_census::Census(mimalloc::MiMalloc);
 
 #[cfg(not(any(feature = "diagnostics", feature = "heap-census")))]
 #[global_allocator]
@@ -552,7 +552,7 @@ fn main() -> Result<()> {
     }
     let purge_delay = tune_mimalloc_purge_delay();
     #[cfg(feature = "heap-census")]
-    census::start();
+    heap_census::start();
     larp_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
     agility::choose();
     larp_core::logging::init();
