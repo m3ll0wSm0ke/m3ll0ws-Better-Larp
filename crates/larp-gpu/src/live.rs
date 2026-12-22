@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-pub(crate) struct Live {
+pub struct Live {
     name: &'static str,
     default: bool,
     on: AtomicBool,
@@ -13,10 +13,9 @@ pub(crate) struct Live {
 }
 
 pub(crate) static KEPT_INDEX: Live = Live::new("LARP_KEPT_INDEX", true);
-/// The VRAM trim leaves the kept textures alone below the card's target (`cardmem::trim::rules::spare_kept`). Off:
-/// measured with no sure gain by itself.
-pub(crate) static TRIM_SPARES_KEPT: Live = Live::new("LARP_TRIM_SPARES_KEPT", false);
-static ALL: [&Live; 2] = [&KEPT_INDEX, &TRIM_SPARES_KEPT];
+/// One storage reader is there at once for textures and reads that waited long (`larp_hle` dstorage `ReaderGuard`).
+pub static READER_GUARD: Live = Live::new("LARP_DSTORAGE_READER_GUARD", true);
+static ALL: [&Live; 2] = [&KEPT_INDEX, &READER_GUARD];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -41,7 +40,7 @@ impl Live {
     }
 
     #[inline]
-    pub(crate) fn on(&self) -> bool {
+    pub fn on(&self) -> bool {
         self.first.get_or_init(|| {
             self.on.store(std::env::var(self.name).map_or(self.default, |v| word(&v)), Relaxed);
             watch();

@@ -37,7 +37,7 @@ mod pix;
 mod made;
 mod heaps;
 mod drivercache;
-mod live;
+pub mod live;
 mod mipwait;
 mod quiet;
 mod ownedslab;
