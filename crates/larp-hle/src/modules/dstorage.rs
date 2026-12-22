@@ -636,6 +636,7 @@ const HELPERS: usize = 2;
 const HELPERS_FROM: usize = 12;
 /// How long the next read may have waited before the helpers come.
 const BACKED_UP: std::time::Duration = std::time::Duration::from_millis(40);
+const HELPERS_LATE: std::time::Duration = std::time::Duration::from_millis(150);
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -785,7 +786,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(move || work(scheduler, i == 0, false))
+                    .spawn(move || work(scheduler, i == 0, None))
                     .is_ok()
             })
             .count();
@@ -794,7 +795,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             for i in 0..HELPERS {
                 let _ = std::thread::Builder::new()
                     .name(format!("dstorage helper {i}"))
-                    .spawn(move || work(scheduler, false, true));
+                    .spawn(move || work(scheduler, false, Some(i)));
             }
         }
         tracing::debug!(workers = started, "dstorage: workers");
@@ -844,6 +845,10 @@ fn depth_now() -> (usize, usize) {
         .lanes
         .values()
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
+fn helpers_after() -> std::time::Duration {
+    if larp_gpu::live::LATE_HELPERS.on() { HELPERS_LATE } else { BACKED_UP }
 }
 
 /// How long a read may wait before the guard reader keeps its place for it.
@@ -988,7 +993,7 @@ fn set_worker_priority(foreground: bool) {
 
 /// A worker: runs the next read of the most deserving queue.
 #[inline(never)]
-fn work(scheduler: &'static Scheduler, first: bool, helper: bool) {
+fn work(scheduler: &'static Scheduler, first: bool, helper: Option<usize>) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
     Scratch::keep_as_worker();
     #[cfg(windows)]
@@ -1013,24 +1018,31 @@ fn work(scheduler: &'static Scheduler, first: bool, helper: bool) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        if helper && !(larp_gpu::live::READ_HELPERS.on() && lanes.backed_up(std::time::Instant::now())) {
+        if let Some(i) = helper
+            && !(larp_gpu::live::READ_HELPERS.on()
+                && (i == 0 || !larp_gpu::live::ONE_HELPER.on())
+                && lanes.backed_up(std::time::Instant::now(), helpers_after()))
+        {
             lanes = scheduler.backed_up.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         }
         let Some(mut job) = lanes.start() else {
             // (A helper takes no wake meant for a usual reader.)
-            let on = if helper { &scheduler.backed_up } else { &scheduler.work };
+            let on = if helper.is_some() { &scheduler.backed_up } else { &scheduler.work };
             lanes = on.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
-        if !helper && lanes.backed_up(std::time::Instant::now()) {
+        if helper.is_none()
+            && larp_gpu::live::READ_HELPERS.on()
+            && lanes.backed_up(std::time::Instant::now(), helpers_after())
+        {
             scheduler.backed_up.notify_all();
         }
         drop(lanes);
         stats::started(job.queued);
         #[cfg(windows)]
         // (A helper gives way to the game: it takes only what processor time is left.)
-        let foreground = !helper
+        let foreground = helper.is_none()
             && mip_normal_prio
             && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_))));
         #[cfg(windows)]
@@ -1200,12 +1212,12 @@ impl Lanes {
         })
     }
 
-    /// Whether a read at the front of its queue has waited [`BACKED_UP`].
-    fn backed_up(&self, now: std::time::Instant) -> bool {
+    /// Whether a read at the front of its queue has waited `long`.
+    fn backed_up(&self, now: std::time::Instant, long: std::time::Duration) -> bool {
         self.lanes
             .values()
             .filter_map(|l| l.reads.front())
-            .any(|(_, _, (_, submitted), _)| now.saturating_duration_since(*submitted) >= BACKED_UP)
+            .any(|(_, _, (_, submitted), _)| now.saturating_duration_since(*submitted) >= long)
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -3433,16 +3445,17 @@ mod queue_tests {
         lanes.lanes.insert(1, Lane::new(1, 32));
         lanes.lanes.insert(2, Lane::new(2, 32));
         let before = std::time::Instant::now();
-        assert!(!lanes.backed_up(before + BACKED_UP * 100), "nothing waits");
+        assert!(!lanes.backed_up(before + BACKED_UP * 100, BACKED_UP), "nothing waits");
         push_read(&mut lanes, 1, 4096);
         push_read(&mut lanes, 2, 4096);
         let after = std::time::Instant::now();
-        assert!(!lanes.backed_up(before));
-        assert!(lanes.backed_up(after + BACKED_UP));
+        assert!(!lanes.backed_up(before, BACKED_UP));
+        assert!(lanes.backed_up(after + BACKED_UP, BACKED_UP));
+        assert!(!lanes.backed_up(before + BACKED_UP, HELPERS_LATE));
         while let Some(job) = lanes.start() {
             lanes.finish(&job, Ok(()));
         }
-        assert!(!lanes.backed_up(after + BACKED_UP));
+        assert!(!lanes.backed_up(after + BACKED_UP, BACKED_UP));
     }
 
     #[test]

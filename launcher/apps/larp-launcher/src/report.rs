@@ -1482,7 +1482,7 @@ mod tests {
         // 3. build.json has launcher 0.8.1 and prerelease release string.
         let build_json: Value = serde_json::from_str(&read_entry(&mut archive, "build.json")?)?;
         assert_eq!(build_json["launcher"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(build_json["launcher"], "1.4.5");
+        assert_eq!(build_json["launcher"], "2.0.0");
         assert_eq!(build_json["release"], "v0.7.0-experimental");
 
         // 4. system.json has GPU, VRAM, driver, HAGS, Dev Mode, and sanitized monitor.
