@@ -318,7 +318,8 @@ enum Job {
     ViseInstalled(mods::ViseInstallResult),
     ViseChecked(mods::ViseReleaseInfo),
     ViseRolledBack(String),
-    ModUpdatesChecked(Vec<(String, Result<mods::updates::Latest, String>)>),
+    ModUpdatesChecked(mods::updates::Book, Vec<(String, Result<mods::updates::Latest, String>)>),
+    ModsAllUpdated(mods::updates::Book, mods::updates::AllDone),
     ModUpdated(mods::updates::Book, String, mods::updates::Done),
     ModRolledBack(mods::updates::Book, String, Option<String>),
     ModsImported(mods::ImportSummary),
@@ -2245,7 +2246,8 @@ impl AppState {
                 self.vise_latest = Some(info);
                 self.toast(msg, None);
             }
-            Job::ModUpdatesChecked(results) => self.mod_updates_checked(results),
+            Job::ModUpdatesChecked(book, results) => self.mod_updates_checked(book, results),
+            Job::ModsAllUpdated(book, done) => self.mods_all_updated(book, done),
             Job::ModUpdated(book, k, done) => self.mod_updated(book, k, done),
             Job::ModRolledBack(book, k, was) => self.mod_rolled_back(book, k, was),
             Job::ViseRolledBack(ver) => {
