@@ -1533,6 +1533,7 @@ pub fn tick_begin() {
         api
     };
     begin_tick(api);
+    tick_runs();
 }
 
 fn begin_tick(api: Option<&Api>) {
@@ -1627,6 +1628,14 @@ fn slept(us: u64) {
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
+/// When the tick being run began, after its wait.
+static TICK_BEGAN: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn tick_runs() {
+    crate::delay::tick();
+    *TICK_BEGAN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+}
+
 /// The game tick [`tick_begin`] opened has returned. Only emits `SimulationEnd` on
 /// non-flip ticks that have not already closed `SIM_OPEN` at [`frame_built`].
 pub fn tick_end() {
@@ -1646,6 +1655,10 @@ pub fn tick_end() {
 /// idempotently via `SIM_OPEN` and hands the tick's frame number to the render thread.
 pub fn frame_built() {
     larp_core::phase::flip();
+    crate::delay::built();
+    if let Some(began) = TICK_BEGAN.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        crate::intime::simulated(began.elapsed().as_micros() as u64);
+    }
     let frame = TICK.load(Relaxed);
     if frame != 0 {
         if SIM_OPEN.compare_exchange(frame, 0, Relaxed, Relaxed).is_ok() {
@@ -1671,6 +1684,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
+    crate::delay::posted();
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -1687,6 +1701,7 @@ pub fn frame_posted(token: u64) {
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
     crate::intime::submission_begins();
+    crate::delay::submitting();
     larp_core::phase::submit_begin();
     let Some(api) = api() else { return };
     let frame = {

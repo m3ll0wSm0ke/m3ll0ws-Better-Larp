@@ -4,7 +4,11 @@
 //! processor's part of a frame varies by some milliseconds (a police fight), that is too late half of the time: the card has finished and
 //! stands idle until the next frame's first lists come (3.5 ms a frame measured). Here the wait shortens by [`DOWN_US`] each time the card had
 //! run dry before a frame's first lists were sent, and grows by [`UP_US`] each time it had not: about one frame in six finds the card dry, for
-//! a third of a millisecond on average, and still hardly anything queues up. While frames keep to the limit the driver's own sleep is used as before.
+//! a third of a millisecond on average, and still hardly anything queues up.
+//!
+//! The game's simulation of a frame cannot overlap the one before it: a wait and the simulation after it must fit into the frame together, or the
+//! wait makes the frame late by itself (the driver's sleep does that in fights, where the simulation takes 24 to 37 ms). So the wait is never
+//! longer than what the simulation leaves of the frame limit, less [`SPARE_US`]; in a heavy fight that is none. While frames keep to the limit the driver's own sleep is used as before.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -14,6 +18,10 @@ const DOWN_US: u32 = 500;
 const UP_US: u32 = 100;
 /// How much earlier than the driver the first wait is.
 const EARLIER_US: u32 = 2_000;
+/// What stays free of the frame beside the simulation and the wait.
+const SPARE_US: u32 = 3_000;
+/// How fast the longest simulation seen lately is forgotten, a frame.
+const FORGET_US: u32 = 150;
 /// The longest wait: a tick is never held longer than this, whatever was counted.
 const MOST_US: u32 = 25_000;
 
@@ -26,11 +34,13 @@ pub(crate) struct Guard {
     frame_us: f64,
     over: bool,
     hold_us: u32,
+    /// The longest simulation lately.
+    sim_us: u32,
 }
 
 impl Guard {
     pub(crate) const fn new() -> Self {
-        Self { last: None, frame_us: 0.0, over: false, hold_us: 0 }
+        Self { last: None, frame_us: 0.0, over: false, hold_us: 0, sim_us: 0 }
     }
 
     /// A tick is about to begin. `limit_us` is the frame limit's interval (0: none), `slept_us` what the driver slept before the last one. What to
@@ -51,7 +61,15 @@ impl Guard {
             // From where the driver stood, a little earlier.
             self.hold_us = u32::try_from(slept_us).unwrap_or(MOST_US).saturating_sub(EARLIER_US).min(MOST_US);
         }
-        self.over.then_some(self.hold_us)
+        self.over.then(|| {
+            self.hold_us = self.hold_us.min(limit_us.saturating_sub(self.sim_us).saturating_sub(SPARE_US));
+            self.hold_us
+        })
+    }
+
+    /// A tick's simulation took `us`.
+    fn simulated(&mut self, us: u32) {
+        self.sim_us = us.max(self.sim_us.saturating_sub(FORGET_US));
     }
 
     /// A frame's first lists are about to be sent; `dry`: the card had run everything sent before.
@@ -79,6 +97,13 @@ pub(crate) fn before_tick(limit_us: u32, slept_us: u64) -> Option<u32> {
         SEEN[3].fetch_add(u64::from(us), Relaxed);
     }
     hold
+}
+
+/// The tick that began (after its wait) has handed its frame on.
+pub(crate) fn simulated(us: u64) {
+    if crate::live::REFLEX_GUARD.on() {
+        GUARD.lock().unwrap_or_else(|e| e.into_inner()).simulated(u32::try_from(us).unwrap_or(u32::MAX).min(200_000));
+    }
 }
 
 /// The title's submit thread begins a frame.
@@ -153,6 +178,25 @@ mod tests {
     fn a_slow_processor_part_is_never_held_back() {
         let (frame, _, _) = run(30.0, |_| 40.0, true);
         assert!(frame < 40.1, "{frame}");
+    }
+
+    #[test]
+    fn a_wait_never_takes_time_the_simulation_needs() {
+        let (mut g, mut at) = (Guard::new(), Instant::now());
+        let mut next = |g: &mut Guard, sim: u32| {
+            at += Duration::from_micros(40_000);
+            g.simulated(sim);
+            let hold = g.tick(at, 33_333, 25_000);
+            g.sent(false);
+            hold
+        };
+        let light: Vec<_> = (0..200).map(|_| next(&mut g, 15_000)).collect();
+        assert_eq!(light.last(), Some(&Some(33_333 - 15_000 - SPARE_US)), "as much as fits");
+        assert_eq!(next(&mut g, 24_000), Some(33_333 - 24_000 - SPARE_US));
+        assert_eq!(next(&mut g, 34_000), Some(0), "a fight: none");
+        assert!(next(&mut g, 20_000).unwrap() == 0, "and not at once again");
+        let later = (0..100).map(|_| next(&mut g, 20_000)).last().unwrap().unwrap();
+        assert!((7_000..=10_333).contains(&later), "{later}");
     }
 
     #[test]
