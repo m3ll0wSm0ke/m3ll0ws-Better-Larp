@@ -8549,7 +8549,7 @@ impl State {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let st = if matches!(crate::pipeline::indirect_missing(self.pipeline as This), crate::list::indirect_drops::Reason::BeingMade) {
                     "compiling"
                 } else {
@@ -8685,7 +8685,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        if crate::mini_pix::active() {
+        if crate::mini_pix::draws_noted() {
             self.mini_pix_record_draw(list, "cs", Some(p), "ready", [x, y, z], true, None);
         }
         if let Some(c) = self.rect_indirect_cache.as_deref_mut() {
@@ -9703,7 +9703,7 @@ impl State {
                 // SAFETY: an open list with everything set; list7 inherits ID3D12GraphicsCommandList6.
                 unsafe { list.list7.DispatchMesh(x, 1, 1) };
             });
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let hp = crate::pipeline::host_pipeline(self.pipeline as This);
                 self.mini_pix_record_draw(list, "dm", hp, "ready", [x, 1, 1], false, None);
             }
@@ -13244,7 +13244,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let hp = bound_pipeline.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This));
                 self.mini_pix_record_draw(list, "di", hp, "ready", [count, instances, 1], false, None);
             }
@@ -13266,7 +13266,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let st = if matches!(crate::pipeline::indirect_missing(self.pipeline as This), crate::list::indirect_drops::Reason::BeingMade) {
                     "compiling"
                 } else {
@@ -13697,7 +13697,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let hp = pipeline.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This));
                 self.mini_pix_record_draw(list, "di", hp, "ready", [indices, instances, 1], false, None);
             }
@@ -13709,7 +13709,7 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let st = if matches!(crate::pipeline::indirect_missing(self.pipeline as This), crate::list::indirect_drops::Reason::BeingMade) {
                     "compiling"
                 } else {
@@ -13957,7 +13957,7 @@ impl State {
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             let reason = crate::pipeline::indirect_missing(pipeline);
-            if crate::mini_pix::active() {
+            if crate::mini_pix::draws_noted() {
                 let st = if matches!(reason, Reason::BeingMade) { "compiling" } else { "failed" };
                 self.mini_pix_record_draw(list, "ei", None, st, [max, 1, 1], kind == DISPATCH, Some((arguments, max, false, true)));
             }
@@ -14364,7 +14364,7 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
-        if crate::mini_pix::active() {
+        if crate::mini_pix::draws_noted() {
             self.mini_pix_record_draw(
                 list,
                 "ei",
