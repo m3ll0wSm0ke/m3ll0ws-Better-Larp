@@ -3018,17 +3018,14 @@ fn a_mod_is_updated_from_its_github_link_and_rolled_back() -> Result<()> {
         {"name": "Menu.asi", "size": new.len(), "digest": format!("sha256:{digest}"),
          "browser_download_url": "https://github.com/someone/menu/releases/download/v1.2.0/Menu.asi"}]});
     a.http = Arc::new(MapHttp(larp_settings::Map::from([
-        ("https://api.github.com/repos/someone/menu/releases/latest".into(), Ok(serde_json::to_vec(&json)?)),
+        ("https://api.github.com/repos/someone/menu/releases?per_page=10".into(), Ok(serde_json::to_vec(&serde_json::json!([json]))?)),
         ("https://github.com/someone/menu/releases/download/v1.2.0/Menu.asi".into(), Ok(new.clone())),
     ])));
     frame(&mut a)?;
+    // Update all mods: checks and installs at once.
     click(&mut a, mod_updates::CHECK_ALL)?;
     smoke::wait(&mut a)?;
-    assert!(a.message.contains("1 mod update available"), "{}", a.message);
-    frame(&mut a)?;
-    click(&mut a, mod_updates::UPDATE)?;
-    smoke::wait(&mut a)?;
-    assert!(a.message.starts_with("Updated to v1.2.0"), "{}", a.message);
+    assert!(a.message.contains("Updated Menu.asi to v1.2.0"), "{}", a.message);
     assert_eq!(fs::read(&file)?, new);
     assert_eq!(mods::updates::load(&root).mods["menu.asi"].version.as_deref(), Some("1.2.0"));
     frame(&mut a)?;
@@ -3036,6 +3033,16 @@ fn a_mod_is_updated_from_its_github_link_and_rolled_back() -> Result<()> {
     smoke::wait(&mut a)?;
     assert_eq!(fs::read(&file)?, old);
     assert_eq!(mods::updates::load(&root).mods["menu.asi"].version, None);
+    // One mod: Check, then Update.
+    frame(&mut a)?;
+    click(&mut a, mod_updates::CHECK)?;
+    smoke::wait(&mut a)?;
+    assert!(a.message.contains("1 mod update available"), "{}", a.message);
+    frame(&mut a)?;
+    click(&mut a, mod_updates::UPDATE)?;
+    smoke::wait(&mut a)?;
+    assert!(a.message.starts_with("Updated to v1.2.0"), "{}", a.message);
+    assert_eq!(fs::read(&file)?, new);
     Ok(())
 }
 

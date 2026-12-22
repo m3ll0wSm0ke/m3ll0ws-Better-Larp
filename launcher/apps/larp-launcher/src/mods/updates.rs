@@ -8,7 +8,7 @@
 
 use super::{pe, safe_rel_path};
 use crate::{clean, updater::HttpClient};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,8 +25,19 @@ const MAX_FILES: usize = 2000;
 const MAX_EXTRACTED: u64 = 512 << 20;
 /// The player's own settings in a mod's folder: an update never replaces one that is already there.
 const KEPT: &[&str] = &["ini", "cfg", "json", "toml", "yaml", "yml"];
-/// Mods whose GitHub home is known (file name, owner/repository): offered until the player sets another.
-pub const KNOWN: &[(&str, &str)] = &[("vicehook.dll", "0x000NULL/vicehook"), ("unbound.asi", "m3ll0wSm0ke/UNBOUND")];
+/// Mods whose GitHub home is known (file name, owner/repository, the release file's name when it is another mod's):
+/// used until the player sets another.
+pub const KNOWN: &[(&str, &str, &str)] = &[
+    ("vicehook.dll", "0x000NULL/vicehook", ""),
+    ("vicemenu.asi", "0x000NULL/vicehook", "ViceHook"),
+    ("unbound.asi", "m3ll0wSm0ke/UNBOUND", ""),
+    ("mangomenu.asi", "Lorkydey/MangoMenu", ""),
+    ("viper_asi.dll", "viper-community/viper", ""),
+];
+
+fn known(k: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    KNOWN.iter().find(|(n, _, _)| *n == k)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -35,6 +46,12 @@ pub struct Source {
     pub version: Option<String>,
     #[serde(default)]
     pub previous: Option<String>,
+    /// Found by a GitHub search by name only: used once the player says it is this mod.
+    #[serde(default)]
+    pub guess: bool,
+    /// Searched on GitHub and not found (searched again when the player checks this mod).
+    #[serde(default)]
+    pub not_found: bool,
 }
 
 /// Every mod's source and installed version.
@@ -78,7 +95,7 @@ impl Book {
             .get(&k)
             .map(|s| s.repo.clone())
             .filter(|r| !r.is_empty())
-            .or_else(|| KNOWN.iter().find(|(n, _)| *n == k).map(|(_, r)| (*r).to_owned()))
+            .or_else(|| known(&k).map(|(_, r, _)| (*r).to_owned()))
     }
     pub fn version(&self, mod_file: &Path) -> Option<&str> {
         self.mods.get(&key(mod_file)).and_then(|s| s.version.as_deref())
@@ -90,7 +107,22 @@ impl Book {
         if !entry.repo.eq_ignore_ascii_case(&repo) {
             *entry = Source { repo: repo.clone(), ..Default::default() };
         }
+        entry.guess = false;
+        entry.not_found = false;
         Ok(repo)
+    }
+    /// Whether the mod's repository was only guessed by its name and waits for the player's OK.
+    pub fn is_guess(&self, mod_file: &Path) -> bool {
+        self.mods.get(&key(mod_file)).is_some_and(|s| s.guess && !s.repo.is_empty())
+    }
+    pub fn not_found(&self, mod_file: &Path) -> bool {
+        self.mods.get(&key(mod_file)).is_some_and(|s| s.not_found) && self.repo(mod_file).is_none()
+    }
+    /// The player says the guessed repository is this mod.
+    pub fn confirm(&mut self, mod_file: &Path) {
+        if let Some(s) = self.mods.get_mut(&key(mod_file)) {
+            s.guess = false;
+        }
     }
 }
 
@@ -139,6 +171,11 @@ fn plain_word(w: &str) -> bool {
 /// Picks the release's file for `mod_name` (`MangoMenu.asi`): one named as the mod, else the zip, ASI or DLL named after
 /// it with the fewest other words (`ViceHook-0.28.1-windows-x64.zip`, not `ViceHook-loader-0.28.1-x64.zip`).
 pub fn parse_latest(repo: &str, mod_name: &str, json: &[u8]) -> Result<Latest> {
+    parse_latest_for(repo, mod_name, None, json)
+}
+
+/// As [`parse_latest`]; `hint` names the release file when the mod comes inside another's (ViceMenu in ViceHook's).
+fn parse_latest_for(repo: &str, mod_name: &str, hint: Option<&str>, json: &[u8]) -> Result<Latest> {
     let v: serde_json::Value = serde_json::from_slice(json).context("GitHub's answer is not a release")?;
     let tag = v["tag_name"].as_str().context("The release has no tag")?.trim().to_owned();
     ensure!(!tag.is_empty(), "The release has no tag");
@@ -147,7 +184,7 @@ pub fn parse_latest(repo: &str, mod_name: &str, json: &[u8]) -> Result<Latest> {
     let name_of = |a: &serde_json::Value| a["name"].as_str().unwrap_or_default().to_owned();
     let usable: Vec<&serde_json::Value> =
         assets.iter().copied().filter(|a| ["zip", "asi", "dll"].contains(&ext(&name_of(a)).as_str())).collect();
-    let stem = mod_name.rsplit_once('.').map_or(mod_name, |(s, _)| s).to_ascii_lowercase();
+    let stem = hint.unwrap_or(mod_name.rsplit_once('.').map_or(mod_name, |(s, _)| s)).to_ascii_lowercase();
     let chosen = if let Some(a) = usable.iter().find(|a| name_of(a).eq_ignore_ascii_case(mod_name)) {
         *a
     } else {
@@ -195,12 +232,68 @@ pub fn parse_latest(repo: &str, mod_name: &str, json: &[u8]) -> Result<Latest> {
     })
 }
 
+fn github(http: &dyn HttpClient, url: &str) -> Result<Vec<u8>> {
+    http.get_bytes_with_headers(url, MAX_RELEASE_JSON, &[("Accept", "application/vnd.github+json")]).map_err(|e| {
+        let t = format!("{e:#}");
+        if t.contains("403") || t.contains("429") {
+            anyhow!("GitHub's limit of checks per hour is reached: try again later")
+        } else {
+            e
+        }
+    })
+}
+
+/// The newest full release in a release list, else the newest pre-release (some mods only publish betas).
+pub fn newest_release(list: &[u8]) -> Result<Vec<u8>> {
+    let v: serde_json::Value = serde_json::from_slice(list).context("GitHub's answer is not a release list")?;
+    let all: Vec<&serde_json::Value> =
+        v.as_array().map(|a| a.iter().filter(|r| !r["draft"].as_bool().unwrap_or(false)).collect()).unwrap_or_default();
+    let pick = all.iter().find(|r| !r["prerelease"].as_bool().unwrap_or(false)).or(all.first()).context("No release on GitHub")?;
+    Ok(serde_json::to_vec(pick)?)
+}
+
 pub fn check(http: &dyn HttpClient, repo: &str, mod_file: &Path) -> Result<Latest> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let json = http
-        .get_bytes_with_headers(&url, MAX_RELEASE_JSON, &[("Accept", "application/vnd.github+json")])
-        .with_context(|| format!("No release of {repo} found on GitHub"))?;
-    parse_latest(repo, &mod_file.file_name().unwrap_or_default().to_string_lossy(), &json)
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let list = github(http, &url).with_context(|| format!("No release of {repo} found on GitHub"))?;
+    let release = newest_release(&list).with_context(|| format!("{repo} has no release on GitHub"))?;
+    let mod_name = mod_file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let hint = known(&key(mod_file)).map(|(_, _, a)| *a).filter(|a| !a.is_empty());
+    parse_latest_for(repo, &mod_name, hint, &release)
+}
+
+/// A mod's home found by a GitHub search by its name: `exact` when the release has a file of the mod's own name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub repo: String,
+    pub exact: bool,
+    pub latest: Latest,
+}
+
+/// Searches GitHub for the mod by its name. A repository counts when its newest release has a file of exactly the
+/// mod's name (`viper_asi.dll`), or, as a guess for the player to confirm, when the repository has the mod's name
+/// and a release file named after it.
+pub fn find(http: &dyn HttpClient, mod_file: &Path) -> Result<Option<Found>> {
+    let mod_name = mod_file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = mod_name.rsplit_once('.').map_or(mod_name.as_str(), |(s, _)| s).to_owned();
+    let q: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
+    ensure!(!q.is_empty(), "{mod_name} has no name to search for");
+    let json = github(http, &format!("https://api.github.com/search/repositories?q={q}&per_page=4"))?;
+    let v: serde_json::Value = serde_json::from_slice(&json).context("GitHub's search answer cannot be read")?;
+    let mut guess = None;
+    for item in v["items"].as_array().into_iter().flatten().take(4) {
+        let (Some(repo), Some(name)) = (item["full_name"].as_str(), item["name"].as_str()) else { continue };
+        if parse_repo(repo).is_err() {
+            continue;
+        }
+        let Ok(latest) = check(http, repo, mod_file) else { continue };
+        if latest.asset.eq_ignore_ascii_case(&mod_name) {
+            return Ok(Some(Found { repo: repo.to_owned(), exact: true, latest }));
+        }
+        if guess.is_none() && name.eq_ignore_ascii_case(&stem) {
+            guess = Some(Found { repo: repo.to_owned(), exact: false, latest });
+        }
+    }
+    Ok(guess)
 }
 
 fn numbers(v: &str) -> Vec<u64> {
@@ -244,6 +337,87 @@ pub fn download(http: &dyn HttpClient, latest: &Latest) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Where a mod's updates come from: its link or a known home; else a GitHub search by its name (once, unless `again`).
+/// A search's exact find is used and kept; a guess is kept for the player to confirm.
+pub fn source(http: &dyn HttpClient, mod_file: &Path, book: &mut Book, again: bool) -> Result<Option<(String, Option<Latest>)>> {
+    if let Some(repo) = book.repo(mod_file) {
+        return Ok(Some((repo, None)));
+    }
+    if book.not_found(mod_file) && !again {
+        return Ok(None);
+    }
+    let entry_key = key(mod_file);
+    match find(http, mod_file)? {
+        Some(f) => {
+            book.mods.insert(entry_key, Source { repo: f.repo.clone(), guess: !f.exact, ..Default::default() });
+            Ok(Some((f.repo, Some(f.latest))))
+        }
+        None => {
+            book.mods.insert(entry_key, Source { not_found: true, ..Default::default() });
+            Ok(None)
+        }
+    }
+}
+
+/// What one mod's check found.
+pub fn check_one(http: &dyn HttpClient, mod_file: &Path, book: &mut Book, again: bool) -> Result<Latest> {
+    match source(http, mod_file, book, again)? {
+        Some((_, Some(latest))) => Ok(latest),
+        Some((repo, None)) => check(http, &repo, mod_file),
+        None => bail!("Not found on GitHub: paste its link if it has one"),
+    }
+}
+
+/// What "Update all mods" did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AllDone {
+    pub updated: Vec<(String, String)>,
+    pub current: Vec<String>,
+    pub to_confirm: Vec<(String, String)>,
+    pub not_found: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub latest: Vec<(String, Result<Latest, String>)>,
+}
+
+/// Checks every mod and installs each newer one (checksum, kept settings and one step back as for one mod). A guessed
+/// home is only checked: it waits for the player's OK. `idle` is asked before each install (the game must be shut).
+pub fn update_all(
+    http: &dyn HttpClient,
+    root: &Path,
+    files: &[PathBuf],
+    book: &mut Book,
+    idle: &dyn Fn() -> Result<()>,
+) -> AllDone {
+    let mut done = AllDone::default();
+    for file in files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let latest = match check_one(http, file, book, false) {
+            Ok(l) => l,
+            Err(e) => {
+                if book.not_found(file) {
+                    done.not_found.push(name);
+                } else {
+                    done.failed.push((name, format!("{e:#}")));
+                }
+                continue;
+            }
+        };
+        done.latest.push((key(file), Ok(latest.clone())));
+        if !is_newer(book.version(file), &latest.version) {
+            done.current.push(name);
+        } else if book.is_guess(file) {
+            done.to_confirm.push((name, latest.repo.clone()));
+        } else {
+            let r = idle().and_then(|_| download(http, &latest)).and_then(|b| install(root, file, &latest, &b, book));
+            match r {
+                Ok(d) => done.updated.push((name, d.version)),
+                Err(e) => done.failed.push((name, format!("{e:#}"))),
+            }
+        }
+    }
+    done
+}
+
 /// The files of the release, as paths in the mod's folder.
 fn files_of(mod_name: &str, asset: &str, bytes: &[u8]) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let mod_ext = ext(mod_name);
@@ -278,6 +452,12 @@ fn files_of(mod_name: &str, asset: &str, bytes: &[u8]) -> Result<Vec<(PathBuf, V
                 }
                 let Some(p) = e.enclosed_name() else { bail!("The release's zip has an unsafe path") };
                 let Ok(rel) = p.strip_prefix(&base) else { continue };
+                // Another mod's program beside it (UNBOUND's zip has ViceHook.dll and ViceMenu.asi, ViceHook's has
+                // ViceLua.asi and more) is that mod's to update or to add: never put in with this one.
+                let n = rel.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if n != mod_name.to_lowercase() && (ext(&n) == "asi" || (ext(&n) == "dll" && known(&n).is_some())) {
+                    continue;
+                }
                 let rel = safe_rel_path(rel)?;
                 total += e.size();
                 ensure!(total <= MAX_EXTRACTED, "The release's zip is too large unpacked");
@@ -327,7 +507,11 @@ fn write_file(dst: &Path, data: &[u8]) -> Result<()> {
 pub fn install(root: &Path, mod_file: &Path, latest: &Latest, bytes: &[u8], book: &mut Book) -> Result<Done> {
     let mod_name = mod_file.file_name().context("no mod file")?.to_string_lossy().into_owned();
     let dir = mod_file.parent().context("no mod folder")?.to_path_buf();
-    ensure!(dir.starts_with(root) && dir != root, "{mod_name} is not in a mods folder of this copy");
+    let local = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("larp").join("mods"));
+    ensure!(
+        (dir.starts_with(root) && dir != root) || local.is_some_and(|l| dir.starts_with(l)),
+        "{mod_name} is not in a mods folder of this copy"
+    );
     let files = files_of(&mod_name, &latest.asset, bytes)?;
     let back = backup_dir(root, mod_file);
     if back.exists() {
@@ -588,5 +772,108 @@ mod tests {
         assert_eq!(book.repo(Path::new("bin/mods/Other.asi")), None);
         book.set_repo(hook, "github.com/me/hook").unwrap();
         assert_eq!(book.repo(hook).as_deref(), Some("me/hook"));
+    }
+
+    fn list(releases: &[(&str, bool, &[(&str, &[u8])])]) -> Vec<u8> {
+        let all: Vec<serde_json::Value> = releases
+            .iter()
+            .map(|(tag, pre, assets)| {
+                let mut r: serde_json::Value = serde_json::from_slice(&release(tag, assets)).unwrap();
+                r["prerelease"] = (*pre).into();
+                r
+            })
+            .collect();
+        serde_json::to_vec(&all).unwrap()
+    }
+    fn releases_url(repo: &str) -> String {
+        format!("https://api.github.com/repos/{repo}/releases?per_page=10")
+    }
+
+    #[test]
+    fn a_full_release_wins_and_a_mod_with_only_betas_gets_its_newest_beta() {
+        let (a, b) = (dll(b"a"), dll(b"b"));
+        let mixed = list(&[("v2.0-beta", true, &[("Menu.asi", &b)]), ("v1.5", false, &[("Menu.asi", &a)])]);
+        let betas = list(&[("v1.1.0-beta.25", true, &[("Menu.asi", &b)]), ("v1.1.0-beta.24", true, &[("Menu.asi", &a)])]);
+        let http = Http(BTreeMap::from([(releases_url("o/full"), mixed), (releases_url("o/betas"), betas)]));
+        assert_eq!(check(&http, "o/full", Path::new("Menu.asi")).unwrap().version, "1.5");
+        assert_eq!(check(&http, "o/betas", Path::new("Menu.asi")).unwrap().version, "1.1.0-beta.25");
+    }
+
+    #[test]
+    fn another_mods_program_in_the_zip_is_never_put_in() -> Result<()> {
+        // As UNBOUND's release: its ASI with ViceHook.dll, ViceMenu.asi and a new settings file beside it.
+        let (unb, hook, menu) = (dll(b"unbound"), dll(b"hook"), dll(b"menu"));
+        let z = zip(&[("UNBOUND-0.6/mods/UNBOUND.asi", &unb), ("UNBOUND-0.6/mods/ViceHook.dll", &hook),
+            ("UNBOUND-0.6/mods/ViceMenu.asi", &menu), ("UNBOUND-0.6/mods/UNBOUND/data.txt", b"d")]);
+        let files = files_of("UNBOUND.asi", "UNBOUND-0.6.zip", &z)?;
+        let names: Vec<String> = files.iter().map(|(p, _)| p.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(names, ["UNBOUND.asi", "UNBOUND/data.txt"]);
+        // ViceMenu comes in ViceHook's release: found by the hint, only its own file taken.
+        let vz = zip(&[("bin/ViceHook.dll", &hook), ("bin/ViceMenu.asi", &menu), ("bin/ViceLua.asi", &unb)]);
+        let rel = list(&[("v0.28.1", false, &[("ViceHook-0.28.1-windows-x64.zip", &vz), ("ViceHook-loader-0.28.1-x64.zip", b"l")])]);
+        let http = Http(BTreeMap::from([(releases_url("0x000NULL/vicehook"), rel)]));
+        let l = check(&http, "0x000NULL/vicehook", Path::new("bin/mods/ViceMenu.asi"))?;
+        assert_eq!(l.asset, "ViceHook-0.28.1-windows-x64.zip");
+        let files = files_of("ViceMenu.asi", &l.asset, &vz)?;
+        assert_eq!(files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), [PathBuf::from("ViceMenu.asi")]);
+        Ok(())
+    }
+
+    #[test]
+    fn update_all_updates_linked_mods_finds_new_ones_and_asks_before_a_guess() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        let mods = root.join("bin/mods");
+        fs::create_dir_all(&mods)?;
+        let (old, new) = (dll(b"old"), dll(b"new"));
+        let names = ["Linked.asi", "Exact.dll", "Guessed.asi", "Nowhere.asi", "Current.asi"];
+        for n in names {
+            fs::write(mods.join(n), &old)?;
+        }
+        let mut book = Book::default();
+        book.set_repo(&mods.join("Linked.asi"), "me/linked")?;
+        book.set_repo(&mods.join("Current.asi"), "me/current")?;
+        book.mods.get_mut("current.asi").unwrap().version = Some("2.0".into());
+        let search = |items: &[(&str, &str)]| {
+            let i: Vec<_> = items.iter().map(|(f, n)| serde_json::json!({"full_name": f, "name": n})).collect();
+            serde_json::to_vec(&serde_json::json!({"items": i})).unwrap()
+        };
+        let s = |q: &str| format!("https://api.github.com/search/repositories?q={q}&per_page=4");
+        let http = Http(BTreeMap::from([
+            (releases_url("me/linked"), list(&[("v1.1", false, &[("Linked.asi", &new)])])),
+            (releases_url("me/current"), list(&[("v2.0", false, &[("Current.asi", &new)])])),
+            // Exact: a repository of another name whose release has a file named exactly as the mod.
+            (s("Exact"), search(&[("x/unrelated", "unrelated"), ("frame/work", "work")])),
+            (releases_url("frame/work"), list(&[("v0.3", false, &[("Exact.dll", &new), ("core.dll", &new)])])),
+            // Guess: a repository of the mod's name with a zip named after it.
+            (s("Guessed"), search(&[("someone/Guessed", "Guessed")])),
+            (releases_url("someone/Guessed"), list(&[("v1.0", false, &[("Guessed-v1.0-win64.zip", &zip(&[("Guessed.asi", &new)]))])])),
+            (s("Nowhere"), search(&[])),
+            ("https://github.com/o/m/releases/download/v1.1/Linked.asi".into(), new.clone()),
+            ("https://github.com/o/m/releases/download/v0.3/Exact.dll".into(), new.clone()),
+            ("https://github.com/o/m/releases/download/v1.0/Guessed-v1.0-win64.zip".into(), zip(&[("Guessed.asi", &new)])),
+        ]));
+        let files: Vec<PathBuf> = names.iter().map(|n| mods.join(n)).collect();
+        let done = update_all(&http, root, &files, &mut book, &|| Ok(()));
+        assert_eq!(done.updated, [("Linked.asi".to_owned(), "1.1".to_owned()), ("Exact.dll".to_owned(), "0.3".to_owned())], "{done:?}");
+        assert_eq!(done.to_confirm, [("Guessed.asi".to_owned(), "someone/Guessed".to_owned())]);
+        assert_eq!(done.not_found, ["Nowhere.asi"]);
+        assert_eq!(done.current, ["Current.asi"]);
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        assert_eq!(fs::read(mods.join("Exact.dll"))?, new);
+        assert_eq!(fs::read(mods.join("Guessed.asi"))?, old, "a guess is never installed without the player's OK");
+        assert_eq!(book.repo(&mods.join("Exact.dll")).as_deref(), Some("frame/work"));
+        // Once confirmed, the next run updates it; the mod not found is not searched again.
+        book.confirm(&mods.join("Guessed.asi"));
+        let done = update_all(&http, root, &files, &mut book, &|| Ok(()));
+        assert_eq!(done.updated, [("Guessed.asi".to_owned(), "1.0".to_owned())]);
+        assert_eq!(fs::read(mods.join("Guessed.asi"))?, new);
+        // The game running stops every install.
+        fs::write(mods.join("Linked.asi"), &old)?;
+        book.mods.get_mut("linked.asi").unwrap().version = None;
+        let done = update_all(&http, root, &files[..1], &mut book, &|| bail!("Close the game first"));
+        assert_eq!(done.failed.len(), 1);
+        assert_eq!(fs::read(mods.join("Linked.asi"))?, old);
+        Ok(())
     }
 }

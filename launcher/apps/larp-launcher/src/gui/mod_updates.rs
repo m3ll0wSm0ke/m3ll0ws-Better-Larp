@@ -1,6 +1,8 @@
 //! m3ll0w's Better Larp: updates for the player's own mods from GitHub, in the Mods tab (owner, 2026-12-21).
 //! The selected mod's card gets its GitHub link (typed or pasted with Ctrl+V), Check, Update and Roll back; the action
-//! bar checks every mod that has a link. The work is `larp_launcher::mods::updates`.
+//! bar's Update all mods checks every ASI and DLL and installs each newer one; a mod with no link is looked for on GitHub
+//! by its name (owner, 2026-12-21: "work with any further ones added and detected"). The work is
+//! `larp_launcher::mods::updates`.
 
 use super::{
     paint::{BASE, CYAN, LINE, LIST_X, SIDE_W, SUB, WHITE, fit, label},
@@ -41,8 +43,14 @@ impl AppState {
     fn update_status(&self, file: &Path) -> String {
         let book = &self.mod_upd.book;
         let have = book.version(file);
+        if book.not_found(file) {
+            return "Not found on GitHub: paste its link if it has one".into();
+        }
+        if let (true, Some(repo)) = (book.is_guess(file), book.repo(file)) {
+            return format!("Found {repo} on GitHub: is it this mod?");
+        }
         match (book.repo(file), self.mod_upd.latest.get(&key(file))) {
-            (None, _) => "Add its GitHub link to check for updates".into(),
+            (None, _) => "Check looks for it on GitHub, or paste its link".into(),
             (Some(_), None) => have.map_or("Not checked yet".into(), |v| format!("Installed v{v} · not checked yet")),
             (Some(_), Some(Err(e))) => e.clone(),
             (Some(_), Some(Ok(l))) if updates::is_newer(have, &l.version) => match have {
@@ -77,9 +85,11 @@ impl AppState {
         let status = fit(p, &status, w, 15.);
         label(p, &status, x, top + 56., 15., SUB);
         let newer = matches!(self.mod_upd.latest.get(&key(&file)), Some(Ok(l)) if updates::is_newer(self.mod_upd.book.version(&file), &l.version));
+        let guess = self.mod_upd.book.is_guess(&file);
         let row = top + 68.;
         self.button(p, CHECK, Rect::new(x, row, 104., 32.), "Check", false);
-        self.button(p, UPDATE, Rect::new(x + 112., row, 120., 32.), "Update", newer);
+        let word = if guess { "Use & update" } else { "Update" };
+        self.button(p, UPDATE, Rect::new(x + 112., row, 120., 32.), word, newer || guess);
         if updates::can_roll_back(&self.root, &file) {
             self.button(p, BACK, Rect::new(x + 240., row, w - 240., 32.), "Roll back", false);
         }
@@ -87,7 +97,7 @@ impl AppState {
 
     /// The action bar's button for every mod.
     pub(super) fn paint_check_all(&mut self, p: &mut Painter, x: f32, top: f32) {
-        self.button(p, CHECK_ALL, Rect::new(x + LIST_X + 370., top, 176., 38.), "Check updates", false);
+        self.button(p, CHECK_ALL, Rect::new(x + LIST_X + 370., top, 176., 38.), "Update all mods", false);
     }
 
     pub(super) fn mod_update_action(&mut self, id: u32) -> Result<Action> {
@@ -100,28 +110,40 @@ impl AppState {
                         Some(self.mod_upd.book.repo(&file).map(|r| format!("https://github.com/{r}")).unwrap_or_default());
                 }
             }
-            CHECK | CHECK_ALL => {
+            CHECK => {
                 self.commit_mod_link();
-                let files: Vec<PathBuf> = if id == CHECK {
-                    vec![self.update_target().context("Select an ASI or DLL mod first")?]
-                } else {
-                    self.mod_inv.mods.iter().filter(|m| !m.is_dir && is_program(&m.path)).map(|m| m.path.clone()).collect()
-                };
-                let list: Vec<(PathBuf, String)> =
-                    files.into_iter().filter_map(|f| self.mod_upd.book.repo(&f).map(|r| (f, r))).collect();
-                ensure!(!list.is_empty(), "No mod has a GitHub link yet: select a mod and paste its link");
-                let http = self.http.clone();
-                self.start("Checking mod updates", move |_| {
-                    Ok(Job::ModUpdatesChecked(
-                        list.into_iter()
-                            .map(|(f, r)| (key(&f), updates::check(&*http, &r, &f).map_err(|e| format!("{e:#}"))))
-                            .collect(),
-                    ))
+                let file = self.update_target().context("Select an ASI or DLL mod first")?;
+                let (http, mut book) = (self.http.clone(), self.mod_upd.book.clone());
+                self.start("Checking for an update", move |_| {
+                    let r = updates::check_one(&*http, &file, &mut book, true).map_err(|e| format!("{e:#}"));
+                    Ok(Job::ModUpdatesChecked(book, vec![(key(&file), r)]))
+                })?;
+            }
+            CHECK_ALL => {
+                ensure!(self.writable(), "Read only");
+                self.commit_mod_link();
+                let files: Vec<PathBuf> =
+                    self.mod_inv.mods.iter().filter(|m| !m.is_dir && is_program(&m.path)).map(|m| m.path.clone()).collect();
+                ensure!(!files.is_empty(), "No ASI or DLL mods to update");
+                launch::ensure_idle(&root)?;
+                let (http, mut book) = (self.http.clone(), self.mod_upd.book.clone());
+                self.start("Updating all mods", move |_| {
+                    let done = updates::update_all(&*http, &root, &files, &mut book, &|| launch::ensure_idle(&root));
+                    updates::save(&root, &book)?;
+                    Ok(Job::ModsAllUpdated(book, done))
                 })?;
             }
             UPDATE => {
                 ensure!(self.writable(), "Read only");
                 let file = self.update_target().context("Select an ASI or DLL mod first")?;
+                if self.mod_upd.book.is_guess(&file) {
+                    // The player says the repository found by name is this mod.
+                    self.mod_upd.book.confirm(&file);
+                    updates::save(&root, &self.mod_upd.book)?;
+                    if !matches!(self.mod_upd.latest.get(&key(&file)), Some(Ok(_))) {
+                        return self.mod_update_action(CHECK);
+                    }
+                }
                 let latest = match self.mod_upd.latest.get(&key(&file)) {
                     Some(Ok(l)) if updates::is_newer(self.mod_upd.book.version(&file), &l.version) => l.clone(),
                     Some(Ok(_)) => bail!("Already up to date"),
@@ -207,7 +229,9 @@ impl AppState {
         }
     }
 
-    pub(super) fn mod_updates_checked(&mut self, results: Vec<(String, Result<Latest, String>)>) {
+    pub(super) fn mod_updates_checked(&mut self, book: Book, results: Vec<(String, Result<Latest, String>)>) {
+        self.mod_upd.book = book;
+        let _ = updates::save(&self.root, &self.mod_upd.book);
         let newer = results
             .iter()
             .filter(|(k, r)| matches!(r, Ok(l) if updates::is_newer(self.mod_upd.book.version(Path::new(k)), &l.version)))
@@ -224,6 +248,34 @@ impl AppState {
             msg.push_str(&format!(" · {failed} could not be checked"));
         }
         self.toast(msg, None);
+    }
+
+    pub(super) fn mods_all_updated(&mut self, book: Book, done: updates::AllDone) {
+        self.mod_upd.book = book;
+        for (k, _) in &done.updated {
+            self.mod_upd.latest.remove(&k.to_lowercase());
+        }
+        self.mod_upd.latest.extend(done.latest.into_iter().filter(|(k, _)| !done.updated.iter().any(|(n, _)| n.to_lowercase() == *k)));
+        self.refresh_mods();
+        self.recheck();
+        let names = |v: Vec<String>| v.join(", ");
+        let mut parts = Vec::new();
+        if !done.updated.is_empty() {
+            parts.push(format!("Updated {}", names(done.updated.iter().map(|(n, v)| format!("{n} to v{v}")).collect())));
+        }
+        if !done.current.is_empty() {
+            parts.push(format!("{} up to date", done.current.len()));
+        }
+        if !done.to_confirm.is_empty() {
+            parts.push(format!("check {}: select it, then Use & update", names(done.to_confirm.iter().map(|(n, _)| n.clone()).collect())));
+        }
+        if !done.not_found.is_empty() {
+            parts.push(format!("not on GitHub: {}", names(done.not_found.clone())));
+        }
+        if !done.failed.is_empty() {
+            parts.push(format!("failed: {}", names(done.failed.iter().map(|(n, e)| format!("{n} ({e})")).collect())));
+        }
+        self.toast(if parts.is_empty() { "No mods to update".into() } else { parts.join(" · ") }, None);
     }
 
     pub(super) fn mod_updated(&mut self, book: Book, k: String, done: updates::Done) {
