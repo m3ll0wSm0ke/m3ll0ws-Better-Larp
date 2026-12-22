@@ -1149,6 +1149,24 @@ fn crash_page_decodes_device_removed_with_hashes() -> Result<()> {
 }
 
 #[test]
+fn an_unsupported_game_copy_gets_its_own_page_without_useless_fixes() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (code, _) = launch(&mut a);
+    write_logs(d.path(), "session.json", &format!(r#"{{"start":{},"exit_code":1,"pending":false}}"#, unix_now()))?;
+    write_logs(d.path(), "play.log.err", "INFO x\nError: unsupported game version: game.exe\n")?;
+    *code.lock().unwrap() = Some(1);
+    poll_now(&mut a)?;
+    assert_eq!(a.page, Page::Crash);
+    assert_eq!(a.crash.clone().unwrap().title, "This copy of the game is not supported");
+    assert_eq!(a.crash_fixes(), [Fix::Report, Fix::Dismiss]);
+    frame(&mut a)?;
+    click(&mut a, CRASH + 1)?;
+    assert_eq!(a.page, Page::Home);
+    Ok(())
+}
+
+#[test]
 fn crash_page_offers_v3_for_illegal_instruction() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;

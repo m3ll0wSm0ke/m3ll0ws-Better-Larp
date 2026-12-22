@@ -148,6 +148,9 @@ impl Fix {
 }
 
 pub(crate) fn fixes(diag: &CrashDiagnosis, nvidia: bool) -> Vec<Fix> {
+    if diag.unsupported_game {
+        return vec![Fix::Report, Fix::Dismiss];
+    }
     let mut out = vec![];
     if diag.mods_active {
         out.push(Fix::CleanLaunch);
