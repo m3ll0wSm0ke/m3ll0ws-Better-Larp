@@ -1,19 +1,21 @@
 //! Switches that a running game takes from a file, for measuring a change on and off in one session
 //! (`LARP_LIVE_FILE=<path>`: lines `NAME=0` or `NAME=1`, looked at once a second). Without the file each switch is
-//! its variable of the same name, on unless that says `0`, `off`, `false` or `no`, and never changes.
+//! its variable of the same name, else its own default, and never changes.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 pub(crate) struct Live {
     name: &'static str,
+    default: bool,
     on: AtomicBool,
     first: OnceLock<()>,
 }
 
-pub(crate) static KEPT_INDEX: Live = Live::new("LARP_KEPT_INDEX");
-/// The VRAM trim leaves the kept textures alone below the card's target (`cardmem::trim::rules::spare_kept`).
-pub(crate) static TRIM_SPARES_KEPT: Live = Live::new("LARP_TRIM_SPARES_KEPT");
+pub(crate) static KEPT_INDEX: Live = Live::new("LARP_KEPT_INDEX", true);
+/// The VRAM trim leaves the kept textures alone below the card's target (`cardmem::trim::rules::spare_kept`). Off:
+/// measured with no sure gain by itself.
+pub(crate) static TRIM_SPARES_KEPT: Live = Live::new("LARP_TRIM_SPARES_KEPT", false);
 static ALL: [&Live; 2] = [&KEPT_INDEX, &TRIM_SPARES_KEPT];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
@@ -34,14 +36,14 @@ fn said<'a>(text: &'a str, name: &str) -> Option<&'a str> {
 }
 
 impl Live {
-    const fn new(name: &'static str) -> Self {
-        Self { name, on: AtomicBool::new(true), first: OnceLock::new() }
+    const fn new(name: &'static str, default: bool) -> Self {
+        Self { name, default, on: AtomicBool::new(default), first: OnceLock::new() }
     }
 
     #[inline]
     pub(crate) fn on(&self) -> bool {
         self.first.get_or_init(|| {
-            self.on.store(std::env::var(self.name).map_or(true, |v| word(&v)), Relaxed);
+            self.on.store(std::env::var(self.name).map_or(self.default, |v| word(&v)), Relaxed);
             watch();
         });
         self.on.load(Relaxed)
@@ -84,6 +86,6 @@ mod tests {
         assert_eq!(said("A=1\nB=0\r\nA = off\n", "A"), Some("off"));
         assert_eq!(said("A=0\nA=1\r\n", "A").map(word), Some(true));
         assert_eq!(said("AB=0\nnothing", "A"), None);
-        assert!(Live::new("LARP_TEST_NOT_SET").on());
+        assert!(Live::new("LARP_TEST_NOT_SET", true).on() && !Live::new("LARP_TEST_NOT_SET", false).on());
     }
 }
