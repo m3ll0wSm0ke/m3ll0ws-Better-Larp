@@ -130,35 +130,73 @@ fn of(place: Place) -> Zone {
     })
 }
 
+fn name(place: Place) -> &'static str {
+    match place {
+        Place::Lock => "submit: the submission lock",
+        Place::Plan => "submit: plan_card_order",
+        Place::Blocked => "submit: late_blocked",
+        Place::Sweep => "submit: sweep",
+        Place::Begin => "submit: make_waiting",
+        Place::AskOnce => "submit: the write-watch asking",
+        Place::Steps => "submit: steps (copies, refreshes, fills)",
+        Place::Preludes => "submit: preludes",
+        Place::Flush => "submit: flushes",
+        Place::Snapshots => "submit: snapshots",
+        Place::PiecesSend => "submit: pieces_send",
+        Place::TextureSend => "submit: texture_send",
+        Place::SmallSend => "submit: small_send",
+        Place::CardBefore => "submit: card_before",
+        Place::Execute => "submit: execute and signal",
+        Place::After => "submit: after the send",
+        Place::Sync => "submit: waited-for submission",
+        Place::Queue => "the title's ExecuteCommandLists",
+        Place::Join => "execute_late: join the line",
+        Place::Most => "execute_late: the wait under 256 lists",
+        Place::Reap => "submit: completed retirement",
+        Place::ReapWait => "submit: wait for completion reaper",
+        Place::Land => "land: lists reset",
+        Place::Release => "release_held",
+        Place::Present => "the title's present",
+        Place::Signal => "the title's queue Signal",
+        Place::Wait => "the title's queue Wait",
+        Place::FrameWait => "frame event wait",
+    }
+}
+
 /// A place's zone and the stage it interrupts, until the guard goes.
 #[must_use]
 pub(crate) struct Opened {
+    /// For the timeline of a burst (`crate::cardline`): the place and since when.
+    line: (&'static str, u64),
     zone: Option<Zone>,
     outer: Option<Zone>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let line = (name(place), crate::cardline::now());
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { line, zone: None, outer: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { line, zone: Some(zone), outer }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let line = ("submission", crate::cardline::now());
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { line, zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { line, zone: Some(zone), outer }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        crate::cardline::note(self.line.0, self.line.1, 0, 0);
         if !larp_tracy::ON {
             return;
         }
@@ -173,6 +211,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    crate::cardline::note(name(place), crate::cardline::now(), 0, 0);
     if !larp_tracy::ON {
         return;
     }

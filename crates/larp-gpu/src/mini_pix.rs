@@ -40,6 +40,12 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
+/// A burst that notes draws as well (not with `LARP_MINI_PIX_LIGHT=1`, `crate::cardline`).
+#[inline(always)]
+pub(crate) fn draws_noted() -> bool {
+    active() && !crate::cardline::light()
+}
+
 #[inline(always)]
 pub(crate) fn current_frame_index() -> u32 {
     CURRENT_FRAME_IDX.load(Ordering::Relaxed)
@@ -340,6 +346,7 @@ pub(crate) fn arm() {
     let (lock, _) = session_pair();
     let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
     *s = Session::default();
+    crate::cardline::begin();
     STAMPS_WAITING.store(0, Ordering::Relaxed);
     s.frame_seq_start = crate::descriptor::stage::seq();
     s.frame_buf_seq_start = crate::descriptor::stage::buffer_seq();
@@ -714,10 +721,16 @@ fn resolve_gpu_stamps(subs: &mut [SubRecord], pending: Vec<(usize, PendingGpuSta
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || read_stamp_pair(&stamp.readback))
-            && let Some(sub) = subs.get_mut(sub_idx)
+        let mut pair = None;
+        if let Some(us) = stamp.meta.sample(crate::host::capture_completed(stamp.meta.queue), || {
+            pair = read_stamp_pair(&stamp.readback);
+            pair
+        }) && let Some(sub) = subs.get_mut(sub_idx)
         {
             sub.gpu_us = Some(us);
+            if let (Some(pair), StampProof::Fence(fence)) = (pair, stamp.meta.proof) {
+                crate::cardline::span(sub.sub_ord, stamp.meta.list_id, stamp.meta.queue, fence, pair);
+            }
         }
     }
 }
@@ -1323,6 +1336,7 @@ fn write_burst(cfg: &AutoDumpConfig, meta: &BurstMeta) {
         .and_then(|()| std::fs::write(burst_dir.join("frame_graph.jsonl"), &out.frame_graph_jsonl))
         .and_then(|()| std::fs::write(burst_dir.join("pass_breaks.json"), &out.pass_breaks_json))
         .and_then(|()| std::fs::write(burst_dir.join("anomalies.json"), anomalies_json(&out)))
+        .and_then(|()| std::fs::write(burst_dir.join("timeline.jsonl"), crate::host::timeline_lines()))
         .and_then(|()| std::fs::write(burst_dir.join("meta.json"), &meta_json));
     match written {
         Ok(()) => {

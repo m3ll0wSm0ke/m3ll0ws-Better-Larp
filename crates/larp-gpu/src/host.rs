@@ -265,7 +265,9 @@ unsafe fn execute_lists(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12Comman
     if let Err(error) = crate::residency::gate(queue) {
         fail(format_args!("host submission blocked by GPU residency ({error})"));
     }
+    let from = crate::cardline::now();
     slow_submit::measure(slow_submit::Detail::Ecl, || unsafe { queue.ExecuteCommandLists(lists) });
+    crate::cardline::note("execute", from, queue.as_raw() as usize, lists.len() as u64);
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -11988,6 +11990,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::cardline::note("wait copy queue", crate::cardline::now(), queue, value);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -14137,6 +14140,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
+        crate::cardline::note("wait other queue", crate::cardline::now(), queue, value);
         let other = crate::queues::other(queue);
         if crate::perf_flags::precise_copy_wait() {
             let mut waits = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -14180,7 +14184,9 @@ impl Host {
             self.copy_waited.lock().unwrap_or_else(|e| e.into_inner()).signalled(queue, value);
         }
         // SAFETY: our queue and its fence.
+        let from = crate::cardline::now();
         self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
+        crate::cardline::note("signal", from, queue, value);
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -29798,6 +29804,13 @@ pub(crate) fn capture_timestamp_freq(queue: usize) -> u64 {
     *FREQ[queue].get_or_init(|| host().and_then(|h| unsafe {
         h.queues[queue].GetTimestampFrequency().ok()
     }).unwrap_or(0))
+}
+
+/// The burst's timeline (`crate::cardline`), with both queues' clocks as they stand.
+pub(crate) fn timeline_lines() -> String {
+    let queues: Vec<_> =
+        host().map(|h| h.queues.iter().enumerate().map(|(i, q)| (q.clone(), capture_timestamp_freq(i))).collect()).unwrap_or_default();
+    crate::cardline::lines(&queues)
 }
 
 pub(crate) fn capture_completed(queue: usize) -> u64 {

@@ -1545,7 +1545,9 @@ fn begin_tick(api: Option<&Api>) {
         return;
     };
     let frame = number();
+    let from = crate::cardline::now();
     let slept_us = sleep_before_tick(api, frame).inspect(|&us| slept(us)).unwrap_or(0);
+    crate::cardline::note("reflex sleep, then a tick", from, 0, frame);
     LAST_TICK_SLEEP_US.store(slept_us, Relaxed);
     record_sleep_sample(slept_us);
     larp_core::phase::tick_begin(slept_us);
