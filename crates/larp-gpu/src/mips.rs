@@ -3088,6 +3088,9 @@ fn parse_precreate_flag(value: Option<&str>) -> bool {
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
+    if let Some(mb) = crate::live::kept_mb() {
+        return Some(mb << 20);
+    }
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
