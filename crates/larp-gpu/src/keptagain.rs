@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(crate) type Key = (u32, u32, u32);
@@ -46,6 +46,9 @@ pub(crate) fn now_ms() -> u64 {
 pub(crate) struct Guard {
     dropped: HashMap<Key, u64>,
     protected: HashMap<Key, u64>,
+    /// `protected` by its last use, the longest ago first: the store asks for its share at every drop, thousands a
+    /// second in a fast car, and sorting all of them each time held everyone who needs a texture for 100 ms and more.
+    by_use: BTreeSet<(u64, Key)>,
     forced: Option<bool>,
 }
 
@@ -63,17 +66,31 @@ impl Guard {
         if self.protected.len() <= limit {
             return;
         }
+        if crate::live::KEPT_INDEX.on() {
+            while self.protected.len() > limit
+                && let Some((_, name)) = self.by_use.pop_first()
+            {
+                self.protected.remove(&name);
+            }
+            return;
+        }
         let mut by_use: Vec<(u64, Key)> = self.protected.iter().map(|(&name, &last)| (last, name)).collect();
         by_use.sort_unstable();
         let over = by_use.len() - limit;
         for (_, name) in by_use.into_iter().take(over) {
-            self.protected.remove(&name);
+            self.unprotect(&name);
+        }
+    }
+
+    fn unprotect(&mut self, name: &Key) {
+        if let Some(last) = self.protected.remove(name) {
+            self.by_use.remove(&(last, *name));
         }
     }
 
     pub(crate) fn dropped(&mut self, name: Key, now: u64) {
         add(DROPS, 1);
-        self.protected.remove(&name);
+        self.unprotect(&name);
         if self.dropped.len() >= MOST_NAMES {
             prune(&mut self.dropped, |&at| at);
         }
@@ -88,15 +105,23 @@ impl Guard {
         }
         add(AGAIN_SOON, 1);
         if self.protected.len() >= limit {
-            self.protected.retain(|_, &mut last| now.saturating_sub(last) <= PROTECT_MS);
+            while let Some(&(last, name)) = self.by_use.first()
+                && now.saturating_sub(last) > PROTECT_MS
+            {
+                self.unprotect(&name);
+            }
         }
         if self.protected.len() < limit.min(MOST_NAMES) {
+            self.unprotect(&name);
             self.protected.insert(name, now);
+            self.by_use.insert((now, name));
         }
     }
 
     pub(crate) fn found(&mut self, name: Key, now: u64) {
         if let Some(last) = self.protected.get_mut(&name) {
+            self.by_use.remove(&(*last, name));
+            self.by_use.insert((now, name));
             *last = now;
         }
     }
@@ -104,7 +129,7 @@ impl Guard {
     pub(crate) fn pass_over(&mut self, name: Key, bytes: u64, now: u64) -> bool {
         let Some(&last) = self.protected.get(&name) else { return false };
         if now.saturating_sub(last) > PROTECT_MS {
-            self.protected.remove(&name);
+            self.unprotect(&name);
             return false;
         }
         add(CHANCES, 1);
@@ -307,6 +332,98 @@ mod tests {
         assert_eq!(g.holding(), 0);
         assert!(Guard::forced(true).active());
         assert!(!Guard::forced(false).active());
+    }
+
+    /// The protections of `Guard` as they were kept before `by_use`: a map, sorted at each `hold_to`.
+    #[derive(Default)]
+    struct Sorted(HashMap<Key, u64>, HashMap<Key, u64>);
+
+    impl Sorted {
+        fn hold_to(&mut self, limit: usize) {
+            let mut all: Vec<(u64, Key)> = self.1.iter().map(|(&n, &l)| (l, n)).collect();
+            all.sort_unstable();
+            for (_, n) in all.iter().take(all.len().saturating_sub(limit)) {
+                self.1.remove(n);
+            }
+        }
+        fn asked(&mut self, n: Key, now: u64, limit: usize) {
+            let Some(at) = self.0.remove(&n) else { return };
+            if now - at > AGAIN_MS {
+                return;
+            }
+            if self.1.len() >= limit {
+                self.1.retain(|_, &mut l| now - l <= PROTECT_MS);
+            }
+            if self.1.len() < limit {
+                self.1.insert(n, now);
+            }
+        }
+        fn pass_over(&mut self, n: Key, now: u64) -> bool {
+            let Some(&l) = self.1.get(&n) else { return false };
+            if now - l > PROTECT_MS {
+                self.1.remove(&n);
+                return false;
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn the_same_textures_are_protected_as_when_all_were_sorted_each_time() {
+        let (mut g, mut old, mut now, mut seed) = (Guard::forced(true), Sorted::default(), 0u64, 7u64);
+        let mut next = |of: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % of
+        };
+        let mut most = 0;
+        for _ in 0..200_000 {
+            now += if next(4_000) == 0 { next(400_000) } else { next(40) };
+            let (n, limit) = ((next(700) as u32, 1, 0), 40 + next(400) as usize);
+            match next(8) {
+                0 | 1 => {
+                    g.dropped(n, now);
+                    old.0.insert(n, now);
+                    old.1.remove(&n);
+                }
+                2..=4 => {
+                    g.asked(n, now, limit);
+                    old.asked(n, now, limit);
+                }
+                5 => {
+                    g.found(n, now);
+                    if let Some(l) = old.1.get_mut(&n) {
+                        *l = now;
+                    }
+                }
+                6 => assert_eq!(g.pass_over(n, 0, now), old.pass_over(n, now)),
+                _ => {
+                    g.hold_to(limit);
+                    old.hold_to(limit);
+                }
+            }
+            most = most.max(old.1.len());
+            assert_eq!(g.holding(), old.1.len());
+            assert_eq!(g.by_use.len(), g.protected.len());
+        }
+        assert_eq!(g.protected, old.1);
+        assert!(most > 100, "the shares were never reached: {most}");
+    }
+
+    #[test]
+    fn the_share_is_held_without_sorting_all() {
+        let mut g = Guard::forced(true);
+        for i in 0..20_000u32 {
+            g.dropped((i, 0, 0), 0);
+            g.asked((i, 0, 0), 10, 30_000);
+        }
+        let t = std::time::Instant::now();
+        for limit in (0..20_000).rev() {
+            g.hold_to(limit);
+        }
+        let took = t.elapsed();
+        eprintln!("20,000 textures dropped one by one: {took:?}");
+        assert_eq!(g.holding(), 0);
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     #[test]
