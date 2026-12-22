@@ -370,8 +370,8 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
-    /// When it was opened, while [`crate::mipwait`] measures.
-    opened: Option<std::time::Instant>,
+    /// When it passed each step, while [`crate::mipwait`] measures.
+    steps: crate::mipwait::Steps,
 }
 
 /// A handle's record.
@@ -427,6 +427,8 @@ struct Buffer {
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
+    /// When its last request was queued, while [`crate::mipwait`] measures.
+    queued: Option<std::time::Instant>,
 }
 
 /// A transient buffer's bytes, freed with the last reference to them: the
@@ -1081,7 +1083,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
-        opened: crate::mipwait::opened(),
+        steps: crate::mipwait::Steps::opened(),
     });
 }
 
@@ -1303,6 +1305,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                     }
                     Some(c) => {
                         c.open += 1;
+                        c.steps.read();
                         Some(c.id)
                     }
                     None => {
@@ -1315,7 +1318,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check, queued: None },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
@@ -1472,7 +1475,13 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
             (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
+                let hold = Hold { memory: b.memory.clone(), from: at - a, len };
+                if crate::mipwait::on()
+                    && let Some(b) = m.buffers.get_mut(&a)
+                {
+                    b.queued = Some(std::time::Instant::now());
+                }
+                Some(Destination::Buffer(hold))
             }
             (None, None) => Some(Destination::Title),
             _ => None,
@@ -1590,6 +1599,7 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
+    let queued = b.queued;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
@@ -1662,6 +1672,7 @@ pub fn landed(into: Destination, ok: bool) {
         record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
+        c.steps.landed(queued);
         advance(&mut m.store, handle, r);
     });
 }
@@ -2253,7 +2264,7 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        crate::mipwait::complete(c.opened, c.new.0 < c.new.1, c.found);
+        crate::mipwait::complete(c.steps, c.new.0 < c.new.1, c.found);
         complete(store, handle, r, c, exchange);
     }
 }
