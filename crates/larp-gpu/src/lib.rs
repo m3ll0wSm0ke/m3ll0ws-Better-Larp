@@ -37,6 +37,7 @@ mod pix;
 mod made;
 mod heaps;
 mod drivercache;
+mod quiet;
 mod ownedslab;
 mod ramtrim;
 mod bufahead;
