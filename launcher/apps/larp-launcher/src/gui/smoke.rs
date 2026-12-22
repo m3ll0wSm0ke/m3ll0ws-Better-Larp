@@ -231,6 +231,12 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.refresh_mods();
     a.mod_selected = a.mod_inv.mods.iter().position(|m| m.name.contains("ViceHook")).context("ViceHook.dll is not listed")?;
     draw(&mut a, "07b_mod_updates")?;
+    // Under two warnings (a duplicate and VISE missing) the block still fits.
+    let warn = a.mod_inv.conflicts.first().cloned().context("no warning in the smoke mods")?;
+    let dup = mods::ModConflict { title: "Duplicate mod 'ViceMenu.asi' in two folders".into(), fix_label: Some("Keep One Copy".into()), fix: warn.fix.clone().or(Some(mods::ConflictFix::DisableViseMnk)), ..warn.clone() };
+    a.mod_inv.conflicts = vec![dup, warn];
+    draw(&mut a, "07c_mod_updates_two_warnings")?;
+    a.refresh_mods();
     click(&mut a, NAV + 8)?;
     ensure!(a.page == Page::Tools);
     a.until = 0.;
@@ -476,7 +482,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
         "Missing achievements.png"
     );
     // Screens, smoke.txt and cut.txt.
-    ensure!(fs::read_dir(&out)?.count() == 17);
+    ensure!(fs::read_dir(&out)?.count() == 18);
     Ok(())
 }
 #[test]

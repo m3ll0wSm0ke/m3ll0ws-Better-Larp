@@ -25,6 +25,9 @@ pub(crate) enum ModFilter {
     Dlls,
 }
 
+/// m3ll0w's Better Larp: the shortest inspector card that still holds a mod's name, its line and the updates block.
+const UPDATES_MIN_H: f32 = 196.;
+
 impl ModFilter {
     pub const ALL: [ModFilter; 6] = [
         ModFilter::All,
@@ -547,6 +550,12 @@ impl AppState {
         let max_mid_y = y + 636.;
 
         let conflicts = self.mod_inv.conflicts.clone();
+        // m3ll0w's Better Larp: a selected ASI or DLL keeps room for its updates block; a warning that would squeeze it
+        // out waits (the count above still has it).
+        let sel_updatable = self.mod_inv.mods.get(self.mod_selected).is_some_and(|m| {
+            !m.is_dir && m.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi") || e.eq_ignore_ascii_case("dll"))
+        });
+        let keep = if sel_updatable { UPDATES_MIN_H } else { 0. };
         for (c_idx, conflict) in conflicts.iter().take(2).enumerate() {
             let color = match conflict.severity {
                 ConflictSeverity::Error => PINK,
@@ -555,7 +564,7 @@ impl AppState {
             };
             let has_fix = conflict.fix.is_some() && conflict.fix_label.is_some();
             let card_h = if has_fix { 126. } else { 88. };
-            if cursor_y + card_h > max_mid_y {
+            if cursor_y + card_h + if c_idx > 0 { keep + 10. } else { 0. } > max_mid_y {
                 break;
             }
             let cr = Rect::new(x + SIDE_X, cursor_y, SIDE_W, card_h);
@@ -610,14 +619,17 @@ impl AppState {
                 );
                 let loc = format!("Folder: {}  ({})", sel.display_dir, sel.loader);
                 let loc_fit = fit(p, &loc, SIDE_W - 36., 16.5);
-                label(p, &loc_fit, ir.x + 18., ir.y + 84., 16.5, SUB);
+                if !sel_updatable || rem_h >= 236. {
+                    label(p, &loc_fit, ir.x + 18., ir.y + 84., 16.5, SUB);
+                }
                 // m3ll0w's Better Larp: an ASI or DLL gets its updates block at the bottom; the text above stays short.
-                let updatable = rem_h >= 236.
-                    && !sel.is_dir
-                    && sel.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi") || e.eq_ignore_ascii_case("dll"));
+                let updatable = sel_updatable && rem_h >= UPDATES_MIN_H;
                 if updatable {
-                    let d = fit(p, &sel.description, SIDE_W - 36., 16.5);
-                    label(p, &d, ir.x + 18., ir.y + 110., 16.5, WHITE);
+                    // A short card keeps only the name and its line above the updates block.
+                    if rem_h >= 236. {
+                        let d = fit(p, &sel.description, SIDE_W - 36., 16.5);
+                        label(p, &d, ir.x + 18., ir.y + 110., 16.5, WHITE);
+                    }
                     self.paint_mod_updates(p, ir);
                 } else if rem_h >= 168. {
                     p.wrap(
