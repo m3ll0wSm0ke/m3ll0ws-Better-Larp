@@ -55,7 +55,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// The process's global allocator: mimalloc v3 (bundled by `mimalloc`, no
 /// CRT `malloc` override) so multi-threaded translation and recording avoid
 /// Windows system-heap lock contention (PR #2100).
-#[cfg(not(feature = "diagnostics"))]
+#[cfg(feature = "heap-census")]
+mod census;
+
+#[cfg(all(feature = "heap-census", not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: census::Census<mimalloc::MiMalloc> = census::Census(mimalloc::MiMalloc);
+
+#[cfg(not(any(feature = "diagnostics", feature = "heap-census")))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -544,6 +551,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let purge_delay = tune_mimalloc_purge_delay();
+    #[cfg(feature = "heap-census")]
+    census::start();
     larp_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
     agility::choose();
     larp_core::logging::init();

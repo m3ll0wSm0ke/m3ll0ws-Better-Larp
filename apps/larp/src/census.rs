@@ -1,124 +1,158 @@
-//! Which imports do titles need, and which do we cover?
+//! What fills the engine's own heap (`--features heap-census`, never in a release): one allocation is remembered for
+//! about every [`EVERY`] bytes asked for, with its caller's stack, until it is freed, so what is remembered stands for
+//! what is held. `LARP_HEAP_CENSUS=<file>`: the held bytes by stack, written every 30 s as addresses in `larp.exe`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
-use anyhow::Result;
-use larp_hle::{HleResolver, HostPolicy};
-use larp_loader::Provenance;
-use larp_pe::{ImageInfo, ImportSymbol};
+const EVERY: usize = 256 << 10;
+const DEPTH: usize = 24;
+/// Addresses that may be remembered, by a hash: most frees see a zero and go on.
+const MARKS: usize = 1 << 22;
 
-#[derive(Default)]
-struct DllStats {
-    functions: BTreeSet<ImportSymbol>,
-    hle: usize,
-    host: usize,
-    missing: usize,
-    images: BTreeSet<PathBuf>,
+pub(crate) struct Census<A>(pub(crate) A);
+
+type Stack = [usize; DEPTH];
+struct Held {
+    by: HashMap<usize, (u64, u32)>,
+    stacks: Vec<(Stack, u64, u64)>,
+    index: HashMap<Stack, u32>,
 }
 
-pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> {
-    let paths = crate::default_paths(paths)?;
-    let resolver = HleResolver::new(if strict {
-        HostPolicy::none()
-    } else {
-        HostPolicy::default()
+static MARK: [AtomicU8; MARKS] = [const { AtomicU8::new(0) }; MARKS];
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static LEFT: Cell<usize> = const { Cell::new(EVERY) };
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn mark(at: usize) -> &'static AtomicU8 {
+    &MARK[(at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 42]
+}
+
+fn outside<R>(f: impl FnOnce() -> R) -> Option<R> {
+    INSIDE
+        .try_with(|inside| {
+            if inside.replace(true) {
+                return None;
+            }
+            let r = f();
+            inside.set(false);
+            Some(r)
+        })
+        .ok()
+        .flatten()
+}
+
+fn made(at: *mut u8, size: usize) {
+    if at.is_null() {
+        return;
+    }
+    let due = LEFT.try_with(|left| match left.get().checked_sub(size) {
+        Some(n) => {
+            left.set(n);
+            false
+        }
+        None => {
+            left.set(EVERY);
+            true
+        }
     });
-
-    let mut images = 0usize;
-    let mut failed = Vec::new();
-    let mut dlls: BTreeMap<String, DllStats> = BTreeMap::new();
-    let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
-
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if !entry.file_type().is_file() || !looks_like_pe(path) {
-                continue;
-            }
-            let info = match std::fs::read(path)
-                .map_err(anyhow::Error::from)
-                .and_then(|d| ImageInfo::parse(&d).map_err(anyhow::Error::from))
-            {
-                Ok(info) => info,
-                Err(e) => {
-                    failed.push((path.to_path_buf(), e.to_string()));
-                    continue;
-                }
-            };
-            images += 1;
-            for module in info.imports.iter().chain(&info.delay_imports) {
-                let key = module.dll.to_ascii_lowercase();
-                let stats = dlls.entry(key.clone()).or_default();
-                stats.images.insert(path.to_path_buf());
-                for e in &module.entries {
-                    let class = resolver.classify(&module.dll, &e.symbol);
-                    if class.is_none() {
-                        missing
-                            .entry((key.clone(), e.symbol.to_string()))
-                            .or_default()
-                            .insert(path.to_path_buf());
-                    }
-                    // Count each dll!function once across all images.
-                    if stats.functions.insert(e.symbol.clone()) {
-                        match class {
-                            Some(Provenance::Hle) => stats.hle += 1,
-                            Some(Provenance::Host) => stats.host += 1,
-                            Some(Provenance::Title) => unreachable!("census maps no title DLLs"),
-                            None => stats.missing += 1,
-                        }
-                    }
-                }
-            }
+    if due != Ok(true) {
+        return;
+    }
+    outside(|| {
+        ASKED.fetch_add(1, Relaxed);
+        let mut stack = [0; DEPTH];
+        // SAFETY: room for `DEPTH` frames.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+                2, DEPTH as u32, stack.as_mut_ptr().cast(), std::ptr::null_mut(),
+            )
+        };
+        let weight = size.max(EVERY) as u64;
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let held = held.get_or_insert_with(|| Held { by: HashMap::new(), stacks: Vec::new(), index: HashMap::new() });
+        let next = held.stacks.len() as u32;
+        let i = *held.index.entry(stack).or_insert(next);
+        if i == next {
+            held.stacks.push((stack, 0, 0));
         }
-    }
-
-    println!("{images} images scanned, {} unreadable", failed.len());
-    for (p, e) in &failed {
-        println!("  skipped {}: {e}", p.display());
-    }
-    println!(
-        "\n{:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
-        "dll", "funcs", "hle", "host", "missing", "images"
-    );
-    let (mut f, mut h, mut o, mut m) = (0, 0, 0, 0);
-    for (dll, s) in &dlls {
-        println!(
-            "{dll:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
-            s.functions.len(),
-            s.hle,
-            s.host,
-            s.missing,
-            s.images.len()
-        );
-        f += s.functions.len();
-        h += s.hle;
-        o += s.host;
-        m += s.missing;
-    }
-    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
-
-    if list_missing {
-        let mut rows: Vec<_> = missing.into_iter().collect();
-        rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-        println!("\nmissing (by number of images using it)");
-        for ((dll, sym), users) in rows {
-            println!("  {:>4}  {dll}!{sym}", users.len());
-        }
-    }
-    Ok(())
+        held.stacks[i as usize].1 += weight;
+        held.stacks[i as usize].2 += 1;
+        held.by.insert(at as usize, (weight, i));
+        mark(at as usize).store(1, Relaxed);
+    });
 }
 
-/// Cheap pre-filter: an `MZ` header, regardless of extension (console
-/// packages do not always use .exe/.dll).
-fn looks_like_pe(path: &Path) -> bool {
-    let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ"
+fn freed(at: *mut u8) {
+    if mark(at as usize).load(Relaxed) == 0 {
+        return;
+    }
+    outside(|| {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = held.as_mut()
+            && let Some((weight, i)) = held.by.remove(&(at as usize))
+        {
+            let s = &mut held.stacks[i as usize];
+            (s.1, s.2) = (s.1 - weight, s.2 - 1);
+        }
+    });
+}
+
+// SAFETY: every call goes to the allocator inside; the rest only takes notes.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Census<A> {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { self.0.alloc(l) };
+        made(p, l.size());
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let p = unsafe { self.0.alloc_zeroed(l) };
+        made(p, l.size());
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        freed(p);
+        unsafe { self.0.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+        freed(p);
+        let n = unsafe { self.0.realloc(p, l, size) };
+        made(if n.is_null() { p } else { n }, if n.is_null() { l.size() } else { size });
+        n
+    }
+}
+
+pub(crate) fn start() {
+    let Some(path) = std::env::var_os("LARP_HEAP_CENSUS").filter(|p| !p.is_empty()) else { return };
+    // SAFETY: the running module.
+    let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+    let _ = std::thread::Builder::new().name("larp-census".into()).spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let text = outside(|| {
+                let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(held) = held.as_ref() else { return String::new() };
+                let mut all: Vec<_> = held.stacks.iter().filter(|s| s.1 > 0).collect();
+                all.sort_by_key(|s| std::cmp::Reverse(s.1));
+                let total: u64 = all.iter().map(|s| s.1).sum();
+                let mut text = format!("held {} MB in {} stacks\n", total >> 20, all.len());
+                for (stack, bytes, n) in all.into_iter().take(400) {
+                    let at: Vec<String> =
+                        stack.iter().take_while(|&&a| a != 0).map(|a| format!("{:x}", a.wrapping_sub(base))).collect();
+                    text += &format!("{:.1} {n} {}\n", *bytes as f64 / 1048576.0, at.join(" "));
+                }
+                text
+            });
+            if let Some(text) = text {
+                let _ = std::fs::write(&path, text);
+            }
+        }
+    });
 }
