@@ -14206,6 +14206,10 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            if queue == crate::queues::GRAPHICS {
+                // SAFETY: a plain query.
+                crate::intime::sending(|| unsafe { self.fences[queue].GetCompletedValue() } >= submitted[queue]);
+            }
             // SAFETY: closed lists and our queue.
             self.with_queue(queue, |q| unsafe { execute_lists(q, lists) });
         }

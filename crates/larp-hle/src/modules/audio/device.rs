@@ -12,6 +12,8 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use windows::Win32::Foundation::E_FAIL;
 
+#[path = "endpoints.rs"]
+pub(crate) mod endpoints;
 #[path = "spatial.rs"]
 mod spatial;
 
@@ -265,6 +267,7 @@ fn probe() -> Result<(), String> {
             if hr < 0 {
                 return Err(format!("no device enumerator ({hr:#x})"));
             }
+            let kept = endpoints::install(enumerator);
             let hr = std::mem::transmute::<usize, GetDefaultFn>(*table(enumerator).add(4))(enumerator, 0, 0, &mut device);
             if hr < 0 {
                 return Err(format!("no default render device ({hr:#x})"));
@@ -281,7 +284,7 @@ fn probe() -> Result<(), String> {
             let wasapi = hr >= 0 && !client.is_null()
                 && AUDIO_CLIENT.install(table(client), INITIALIZE, h_initialize as InitFn as usize);
             if spatial || wasapi {
-                tracing::info!(spatial, wasapi, "audio endpoint hooks");
+                tracing::info!(spatial, wasapi, kept, "audio endpoint hooks");
                 Ok(())
             } else {
                 Err(format!("endpoint hooks unavailable (WASAPI {hr:#x})"))
