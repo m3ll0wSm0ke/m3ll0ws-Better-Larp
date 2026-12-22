@@ -70,6 +70,18 @@ fn values(s: &State) -> BTreeMap<String, String> {
     s.store.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
 }
 
+/// Runs `f` with the menu's own file read once for all its `value` calls, then leaves the cache as it was (with no
+/// cached values every `value` reads the file again, which stays so outside `f`).
+pub(super) fn with_values_read_once<R>(s: &mut State, f: impl FnOnce(&State) -> R) -> R {
+    if s.store.values.is_some() {
+        return f(s);
+    }
+    s.store.values = Some(super::menu_values(&s.path));
+    let out = f(s);
+    s.store.values = None;
+    out
+}
+
 /// A value of the menu's own file.
 pub(super) fn value(s: &State, key: &str) -> Option<String> {
     match &s.store.values {
