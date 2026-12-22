@@ -231,10 +231,12 @@ pub(crate) fn trims() -> u64 {
 
 pub(crate) fn gameplay_entered() {
     GAMEPLAY.open();
+    crate::quiet::start();
 }
 
 pub(crate) fn gameplay_entered_unheld() {
     GAMEPLAY.mark();
+    crate::quiet::start();
 }
 
 fn config() -> Option<TrimConfig> {
