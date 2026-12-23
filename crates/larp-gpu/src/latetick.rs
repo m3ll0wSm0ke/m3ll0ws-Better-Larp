@@ -3,21 +3,22 @@
 //! at 30 fps. Here the wait goes to the front: a game tick begins later by what its frame would
 //! have waited, so that a frame is ready [`READY_US`] before its turn.
 //!
-//! The hold grows slowly and is halved at once when a frame comes close to its turn or misses
-//! it. Where frames do not hold the limit nothing lies waiting, and no tick is held.
+//! The hold grows slowly, and only after three seconds without a tight frame; it is halved at
+//! once when a frame comes close to its turn or misses it. Where frames do not hold the limit nothing lies waiting, and no tick is held.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Instant;
 
 /// How long before its turn a frame should be ready: room for a frame that takes longer.
-const READY_US: u32 = 6_000;
+const READY_US: u32 = 9_000;
 /// Closer than this to its turn: the hold is halved.
-const TIGHT_US: u32 = 2_500;
+const TIGHT_US: u32 = 4_000;
 /// The most the hold grows by a frame.
-const UP_US: u32 = 200;
-/// The shortest wait of this many frames counts.
-const LOOK: usize = 12;
+const UP_US: u32 = 100;
+/// The shortest wait of this many frames counts: three seconds at 30 fps. With 12 frames the
+/// hold was back at its longest right after each tight frame, and a drive lost 0.4 fps.
+const LOOK: usize = 90;
 /// The longest hold, and of the frame's time the share it never passes.
 const MOST_US: u32 = 20_000;
 const SHARE: (u32, u32) = (3, 5);
@@ -144,12 +145,27 @@ mod tests {
     }
 
     #[test]
+    fn after_a_tight_frame_the_hold_does_not_grow_for_three_seconds() {
+        let mut hold = new();
+        run(&mut hold, 900, 33_333, |_| 15_000);
+        let before = hold.us;
+        hold.took(1_000, 33_333);
+        assert_eq!(hold.us, before / 2);
+        for _ in 0..LOOK - 1 {
+            hold.took(20_000, 33_333);
+        }
+        assert_eq!(hold.us, before / 2);
+        hold.took(20_000, 33_333);
+        assert!(hold.us > before / 2);
+    }
+
+    #[test]
     fn uneven_frames_leave_room_for_the_longer_ones() {
         let mut hold = new();
         // Every tenth frame takes 5 ms more.
         let late = run(&mut hold, 2_000, 33_333, |i| if i % 10 == 0 { 20_000 } else { 15_000 });
         assert_eq!(late, 0);
-        assert!(hold.us > 4_000, "{}", hold.us);
+        assert!(hold.us > 2_000, "{}", hold.us);
     }
 
     #[test]
