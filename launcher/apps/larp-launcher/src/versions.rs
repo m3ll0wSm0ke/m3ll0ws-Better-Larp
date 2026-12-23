@@ -477,11 +477,11 @@ mod tests {
     }
 
     #[test]
-    fn one_point_oh_is_listed_as_the_newest() {
+    fn one_and_two_point_oh_are_listed_newest_first() {
         let zip = [];
         let pick = |v: &str| online(v, &zip).online.unwrap();
-        let list = merge("v0.7.0-better.9.9", vec![], vec![pick("0.7.0-better.9.9"), pick("1.0.0"), pick("2.0.0-other")]);
+        let list = merge("v0.7.0-better.9.9", vec![], vec![pick("0.7.0-better.9.9"), pick("1.0.0"), pick("0.9.0"), pick("2.0.0")]);
         let names: Vec<_> = list.iter().map(|e| e.version.as_str()).collect();
-        assert_eq!(names.first().copied(), Some("1.0.0"), "{names:?}");
+        assert_eq!(names, ["2.0.0", "1.0.0", "0.7.0-better.9.9"]);
     }
 }

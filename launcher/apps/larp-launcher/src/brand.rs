@@ -17,7 +17,7 @@ pub fn shown(version: &str) -> String {
     let Some(own) = plain.strip_prefix("0.7.0-better.") else {
         // From 1.0 on the id is the number itself: `1.0.0` is shown as `1.0`.
         return match plain.strip_suffix(".0") {
-            Some(short) if plain.starts_with("1.") && short.matches('.').count() == 1 => short.into(),
+            Some(short) if !plain.starts_with("0.") && short.matches('.').count() == 1 => short.into(),
             _ => plain.into(),
         };
     };
@@ -40,8 +40,18 @@ fn own_versions_are_shown_by_their_own_number() {
         ("v1.0.0", "1.0"),
         ("1.0.1", "1.0.1"),
         ("1.2.0", "1.2"),
+        ("2.0.0", "2.0"),
+        ("v2.0.1", "2.0.1"),
         ("", ""),
     ] {
         assert_eq!(shown(id), text);
     }
+}
+
+/// The number a release goes out under must be one its own launcher starts.
+#[cfg(test)]
+#[test]
+fn the_launcher_starts_its_own_release_number() {
+    let own = env!("CARGO_PKG_VERSION");
+    assert!(larp_settings::legacy::check_engine_version(own).is_native(), "{own}");
 }

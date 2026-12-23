@@ -58,8 +58,8 @@ pub fn check_engine_version(tag: &str) -> EngineCompat {
         Some(v) if v.major == 0 && v.minor == 8 => EngineCompat::V08(v),
         Some(v) if v.major == 0 && v.minor == 7 => EngineCompat::V07(v),
         // m3ll0w's Better Larp from 1.0 on, under its own number (owner, 2026-12-20): 1.0 to 1.3 run the 0.7 engine,
-        // 1.4 on the 0.8 engine.
-        Some(v) if v.major == 1 && v.minor >= 4 => EngineCompat::V08(v),
+        // 1.4 on (2.0 and later too) the 0.8 engine.
+        Some(v) if v.major >= 2 || v.major == 1 && v.minor >= 4 => EngineCompat::V08(v),
         Some(v) if v.major == 1 => EngineCompat::V07(v),
         Some(v) if v.major == 0 && v.minor == 6 => EngineCompat::V06Legacy(v),
         _ => EngineCompat::Unsupported(tag.trim().to_string()),
@@ -359,12 +359,12 @@ mod tests {
             );
             assert_eq!(identify(tag, "larp.exe", "anyhash"), None, "{tag}");
         }
-        for (tag, v08) in [("1.3.0", false), ("v1.4.0", true), ("1.12.2", true)] {
+        for (tag, v08) in [("1.3.0", false), ("v1.4.0", true), ("1.12.2", true), ("2.0.0", true), ("v2.1.3", true)] {
             let compat = check_engine_version(tag);
             assert!(compat.is_native(), "{tag}");
             assert_eq!(matches!(compat, EngineCompat::V08(_)), v08, "{tag}");
         }
-        for tag in ["v0.5.0", "v0.9.0", "2.0.0", "v2.8.0", "v0.80.0", "garbage"] {
+        for tag in ["v0.5.0", "v0.9.0", "v0.80.0", "garbage"] {
             let compat = check_engine_version(tag);
             assert!(matches!(compat, EngineCompat::Unsupported(_)), "{tag}");
             assert!(!compat.is_native(), "{tag}");
