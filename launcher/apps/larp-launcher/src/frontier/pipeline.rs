@@ -201,6 +201,10 @@ pub(super) fn pipeline_guardrails(pipeline: &EffectivePipeline, cfg: &LmbConfig)
             if id == "latency_mode" && truth.status == pipeline.frame_warp.status {
                 return None;
             }
+            // Frame generation brings Reflex by itself: nothing for the player to do.
+            if id == "latency_mode" && matches!(truth.status, FeatureStatus::Adjusted { .. }) {
+                return None;
+            }
             let (severity, detail, fix) = match &truth.status {
                 FeatureStatus::Blocked { reason, fix } => {
                     (GuardrailSeverity::Conflict, reason.clone(), *fix)
@@ -266,6 +270,26 @@ fn fix_value(patch: FixPatch) -> &'static str {
     }
 }
 
+/// Turns on what the setting `key`, just changed, needs beside it (`pipeline::needs`), and
+/// says so: `Also turned on: Reflex`.
+pub fn bring_needs(cfg: &mut LmbConfig, caps: &SystemCaps, key: &str) -> Option<String> {
+    let needs = pipeline::needs(&PipelineIntent::from_lmb(&cfg.document()), caps, key);
+    let mut brought = Vec::new();
+    for patch in needs {
+        let def = setting(fix_setting(patch));
+        if override_for(def, &cfg.overrides).is_some() {
+            continue;
+        }
+        apply_pipeline_fix(cfg, patch);
+        brought.push(match patch {
+            FixPatch::SetLatencyMode(_) => "Reflex".to_owned(),
+            FixPatch::SetUpscaler(value) => format!("{} upscaling", value.as_str().to_uppercase()),
+            _ => def.label.to_owned(),
+        });
+    }
+    (!brought.is_empty()).then(|| format!("Also turned on: {}", brought.join(", ")))
+}
+
 pub(super) fn apply_pipeline_fix(cfg: &mut LmbConfig, patch: FixPatch) {
     cfg.edit_document(|doc| {
         let mut intent = PipelineIntent::from_lmb(doc);
@@ -293,6 +317,37 @@ mod tests {
         pipeline::{FgBackend, FgMultiplier, GpuVendor, LatencyMode, Upscaler},
         toml::LmbValue,
     };
+
+    #[test]
+    fn a_setting_turned_on_brings_what_it_needs_and_nothing_else() {
+        let rtx = SystemCaps {
+            gpu_vendor: GpuVendor::Nvidia,
+            nvidia_arch: NvidiaArch::Blackwell50,
+            has_streamline_dll: true,
+            has_dlssg_dll: true,
+            hags_enabled: true,
+            ..SystemCaps::default()
+        };
+        let cfg = |text: &str| LmbConfig::from_document(LmbDoc::parse(&format!("[graphics]\nupscaler = \"dlss\"\n{text}\n")));
+        let latency = |cfg: &LmbConfig| PipelineIntent::from_lmb(&cfg.document()).latency_mode;
+        let mut fg = cfg("fg_backend = \"auto\"\nfg_multiplier = \"2x\"\nlatency_mode = \"off\"");
+        assert_eq!(bring_needs(&mut fg, &rtx, "fg_multiplier").as_deref(), Some("Also turned on: Reflex"));
+        assert_eq!(latency(&fg), LatencyMode::Reflex);
+        assert_eq!(bring_needs(&mut fg, &rtx, "fg_multiplier"), None, "once");
+        // FSR's frame generation runs without Reflex; off needs nothing; a player's Boost stays.
+        for text in [
+            "fg_backend = \"fsr\"\nfg_multiplier = \"2x\"\nlatency_mode = \"off\"",
+            "fg_backend = \"auto\"\nfg_multiplier = \"off\"\nlatency_mode = \"off\"",
+            "fg_backend = \"auto\"\nfg_multiplier = \"2x\"\nlatency_mode = \"reflex_boost\"",
+        ] {
+            let mut cfg = cfg(text);
+            let before = latency(&cfg);
+            assert_eq!(bring_needs(&mut cfg, &rtx, "fg_multiplier"), None, "{text}");
+            assert_eq!(latency(&cfg), before, "{text}");
+        }
+        let mut other = cfg("fg_multiplier = \"2x\"\nlatency_mode = \"off\"");
+        assert_eq!(bring_needs(&mut other, &rtx, "sharpening"), None);
+    }
 
     #[test]
     fn rtx_20_and_30_need_the_mfg_unlocker_from_2x_and_rtx_40_from_3x() {

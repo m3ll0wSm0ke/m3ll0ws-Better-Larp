@@ -1867,7 +1867,12 @@ fn notice_message(
         (ToastKind::SettingSaved(_, When::Start), _, _) => Line::format(format_args!("Saved — restart to apply")),
         (ToastKind::SettingSaved(_, When::Reset), _, _) => Line::format(format_args!("Saved — applies at the next frame reset")),
         (ToastKind::SettingSaved(_, When::Now), _, _) => Line::format(format_args!("Applied live")),
-        (ToastKind::Undone, _, _) => Line::format(format_args!("Auto-Fix undone")),
+        (ToastKind::Undone, _, _) => Line::format(format_args!("Undone")),
+        (ToastKind::AlsoOn(id), _, _) => Line::format(format_args!(
+            "Also turned on: {} ({})",
+            settings.label(id),
+            id.spec().label
+        )),
         (ToastKind::BundleCapturing, _, _) => Line::format(format_args!("Capturing bug bundle...")),
         (ToastKind::PresetExported(name), _, _) => Line::format(format_args!("Preset exported to presets\\{}", name.as_str())),
         (ToastKind::ExportFailed, _, _) => Line::format(format_args!("Couldn't export the preset")),
@@ -1900,7 +1905,7 @@ fn notice_message(
 fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
     let msg = notice_message(v.notice_kind, v.fixed.get(0), v.fixed.len(), &v.settings);
     let mw = p.measure(msg.as_str(), ty::LABEL, false);
-    let undo = v.undo_live && v.notice_kind == ToastKind::AutoFixed;
+    let undo = v.undo_live && matches!(v.notice_kind, ToastKind::AutoFixed | ToastKind::AlsoOn(_));
     let gw = glyph_width(p, v.device, Cue::Fix);
     let uw = p.measure("Undo", ty::LABEL, false);
     let tail = if undo { 24.0 + gw + 8.0 + uw } else { 0.0 };

@@ -519,7 +519,13 @@ impl OverlayShell {
         if self.is_locked(id) || usize::from(v) >= id.spec().options.len() {
             return Err(HostError::Rejected);
         }
-        self.write(id, v, false, t, host)?;
+        let old = self.settings.get(id);
+        if self.write(id, v, false, t, host)? {
+            if self.pipeline.is_none() {
+                self.pipeline = host.pipeline_base();
+            }
+            self.bring_needs(id, old, t, host);
+        }
         self.undo = None;
         Ok(self.effective(id))
     }
@@ -628,7 +634,7 @@ impl OverlayShell {
     pub fn undo_available(&self) -> bool {
         self.sheet_open
             && self.undo.is_some()
-            && self.notice.kind == ToastKind::AutoFixed
+            && matches!(self.notice.kind, ToastKind::AutoFixed | ToastKind::AlsoOn(_))
             && self.notice.shown(self.now)
     }
 
@@ -1132,9 +1138,52 @@ impl OverlayShell {
     }
 
     fn edit(&mut self, id: SettingId, v: u16, t: f64, host: &mut dyn OverlayHost) {
+        let old = self.settings.get(id);
         if let Ok(true) = self.write(id, v, true, t, host) {
             self.undo = None;
+            self.bring_needs(id, old, t, host);
         }
+    }
+
+    /// Turns on what the setting just changed needs beside it (`pipeline::needs`, the launcher's
+    /// rule too) and says so. Undo takes the change itself back as well: one step.
+    fn bring_needs(&mut self, id: SettingId, old: u16, t: f64, host: &mut dyn OverlayHost) {
+        let Some(key) = id.canon().map(|canon| canon.key) else {
+            return;
+        };
+        let mut record = UndoRecord::default();
+        record.push(id, old, self.settings.get(id));
+        let mut last = None;
+        let needs = self.pipeline.as_ref().map_or_else(Vec::new, |base| {
+            let intent = crate::truth::intent(&self.settings, base, &self.locked);
+            larp_settings_core::pipeline::needs(&intent, &base.caps, key)
+        });
+        for patch in needs {
+            let Some((need, v)) = crate::truth::row_fix(patch, &self.settings) else {
+                continue;
+            };
+            let was = self.settings.get(need);
+            if was == v || host.fixed(need) {
+                continue;
+            }
+            match self.write(need, v, false, t, host) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return,
+            }
+            record.push(need, was, self.settings.get(need));
+            self.flash[need.index()] = t;
+            last = Some(need);
+        }
+        let Some(need) = last else {
+            return;
+        };
+        if self.notice.shown(t) && matches!(self.notice.kind, ToastKind::SaveFailed(_)) {
+            return;
+        }
+        self.fixed = record;
+        self.undo = Some(record);
+        self.notify(ToastKind::AlsoOn(need), UNDO_SECONDS, t, host);
     }
 
     fn export_preset(&mut self, t: f64, host: &mut dyn OverlayHost) {
@@ -2346,6 +2395,29 @@ mod tests {
             .collect();
         assert_eq!(writes, [1, 2, 0]);
         assert_eq!(r.host.persisted.len(), 3);
+    }
+
+    #[test]
+    fn frame_generation_brings_reflex_says_so_and_undo_takes_both_back() {
+        let mut r = Rig::quiet();
+        r.key(Key::F10);
+        r.shell.edit(SettingId::FrameGen, value::FG_2X, r.t, &mut r.host);
+        assert_eq!(r.shell.settings.get(SettingId::Reflex), 1, "Reflex came along");
+        assert_eq!(r.host.toasts.last(), Some(&ToastKind::AlsoOn(SettingId::Reflex)));
+        assert!(r.shell.undo_available());
+        r.shell.undo_fix(r.t, &mut r.host);
+        assert_eq!(r.shell.settings.get(SettingId::Reflex), 0);
+        assert_eq!(r.shell.settings.get(SettingId::FrameGen), value::FG_OFF);
+        // Turned off again: nothing comes along.
+        r.shell.edit(SettingId::FrameGen, value::FG_2X, r.t, &mut r.host);
+        r.shell.edit(SettingId::Reflex, 0, r.t, &mut r.host);
+        assert_eq!(r.shell.settings.get(SettingId::Reflex), 0, "the player's own choice stands");
+        r.shell.edit(SettingId::FrameGen, value::FG_OFF, r.t, &mut r.host);
+        assert_eq!(r.shell.settings.get(SettingId::Reflex), 0);
+        // The multiplayer menu, with the sheet closed.
+        let mut r = Rig::quiet();
+        assert!(r.shell.change_from_menu(SettingId::FrameGen, value::FG_2X, r.t, &mut r.host).is_ok());
+        assert_eq!(r.shell.settings.get(SettingId::Reflex), 1);
     }
 
     #[test]

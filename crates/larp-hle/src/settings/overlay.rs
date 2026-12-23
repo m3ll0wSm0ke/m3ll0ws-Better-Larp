@@ -991,7 +991,7 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
                 if let Some(mode) = canon_doc(s).get("graphics", "latency_mode").and_then(core::LmbValue::as_str) {
                     return match mode.trim().to_ascii_lowercase().as_str() {
                         "frame_warp" => Some(value::ON),
-                        "reflex" => Some(value::OFF),
+                        "off" => Some(value::OFF),
                         _ => None,
                     };
                 }

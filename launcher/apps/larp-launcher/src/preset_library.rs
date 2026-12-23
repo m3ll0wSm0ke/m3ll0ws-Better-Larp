@@ -156,7 +156,52 @@ pub fn apply(cfg: &mut LmbConfig, preset: &Preset) {
         doc.set("meta", "launcher_preset", preset.name.as_str());
         let fingerprint = settings_fingerprint(doc);
         doc.set("meta", "launcher_preset_settings", fingerprint.as_str());
+        // The preset as it is now: nothing left for [`adopt_reflex_off`].
+        doc.set(LATENCY_ADOPTED.0, LATENCY_ADOPTED.1, LATENCY_ADOPTED.2);
     });
+}
+
+/// Says in a settings file that [`adopt_reflex_off`] has seen it.
+const LATENCY_ADOPTED: (&str, &str, &str) = ("meta", "latency_default", "off");
+
+/// 2.0 has Reflex off by default. Once for each settings file: whoever still has a built-in
+/// preset with the latency mode that preset had before gets the new one. A latency mode
+/// chosen by hand, or beside other settings than a preset's, stays. True if the file changed.
+pub fn adopt_reflex_off(cfg: &mut LmbConfig) -> bool {
+    const DONE: (&str, &str, &str) = LATENCY_ADOPTED;
+    let mut changed = false;
+    cfg.edit_document(|doc| {
+        if doc.get(DONE.0, DONE.1).and_then(LmbValue::as_str) == Some(DONE.2) {
+            return;
+        }
+        changed = true;
+        let on_preset = doc
+            .get("meta", "launcher_preset_settings")
+            .and_then(LmbValue::as_str)
+            .is_some_and(|fingerprint| fingerprint == settings_fingerprint(doc));
+        let named = doc.get("meta", "launcher_preset").and_then(LmbValue::as_str).map(str::to_owned);
+        let mode = doc.get("graphics", "latency_mode").and_then(LmbValue::as_str).map(str::to_owned);
+        let mut with_off = doc.clone();
+        with_off.set("graphics", "latency_mode", "off");
+        let before = |preset: &str| match preset {
+            "ps5_pro" | "series_x" | "high_end_pc" => "reflex_boost",
+            _ => "reflex",
+        };
+        let still_on = BUILTIN_PRESETS.iter().any(|preset| {
+            named.as_deref().is_none_or(|name| name == preset.name)
+                && mode.as_deref() == Some(before(&preset.name))
+                && presets::detect_active_preset(&with_off, std::slice::from_ref(preset)) == preset.name
+        });
+        if still_on {
+            doc.set("graphics", "latency_mode", "off");
+            if on_preset {
+                let fingerprint = settings_fingerprint(doc);
+                doc.set("meta", "launcher_preset_settings", fingerprint.as_str());
+            }
+        }
+        doc.set(DONE.0, DONE.1, DONE.2);
+    });
+    changed
 }
 
 /// Match the exact template name, display name, or an older CLI spelling.
@@ -187,4 +232,65 @@ pub fn find<'a>(presets: &'a [Preset], name: &str) -> Option<&'a Preset> {
             };
             presets.iter().find(|preset| preset.name == id)
         })
+}
+
+#[cfg(test)]
+mod reflex_off_tests {
+    use super::*;
+
+    /// A settings file as an older launcher left it: the preset, with its latency mode of then.
+    fn older(preset: &str, latency: &str) -> LmbConfig {
+        let mut cfg = LmbConfig::default();
+        apply(&mut cfg, find(&BUILTIN_PRESETS[..], preset).unwrap());
+        cfg.edit_document(|doc| {
+            doc.set("graphics", "latency_mode", latency);
+            doc.remove("meta", "latency_default");
+            let fingerprint = settings_fingerprint(doc);
+            doc.set("meta", "launcher_preset_settings", fingerprint.as_str());
+        });
+        cfg
+    }
+
+    fn latency(cfg: &LmbConfig) -> String {
+        cfg.document().get("graphics", "latency_mode").and_then(LmbValue::as_str).unwrap_or("-").to_owned()
+    }
+
+    #[test]
+    fn a_preset_as_it_was_gets_reflex_off_once_and_stays_that_preset() {
+        for (preset, was) in [
+            ("ps5_pro", "reflex_boost"),
+            ("series_x", "reflex_boost"),
+            ("series_s", "reflex"),
+            ("low_spec_8gb", "reflex"),
+            ("high_end_pc", "reflex_boost"),
+        ] {
+            let mut cfg = older(preset, was);
+            assert!(adopt_reflex_off(&mut cfg));
+            assert_eq!(latency(&cfg), "off", "{preset}");
+            let doc = cfg.document();
+            assert_eq!(presets::detect_active_preset(&doc, &BUILTIN_PRESETS[..]), preset);
+            assert_eq!(
+                doc.get("meta", "launcher_preset_settings").and_then(LmbValue::as_str),
+                Some(settings_fingerprint(&doc).as_str()),
+                "{preset}: still shown as the preset"
+            );
+            // Turned on by hand afterwards: never taken away again.
+            cfg.edit_document(|doc| doc.set("graphics", "latency_mode", was));
+            assert!(!adopt_reflex_off(&mut cfg));
+            assert_eq!(latency(&cfg), was, "{preset}");
+        }
+    }
+
+    #[test]
+    fn a_latency_mode_chosen_by_hand_stays() {
+        // Another mode than the preset had.
+        let mut cfg = older("series_s", "reflex_boost");
+        assert!(adopt_reflex_off(&mut cfg));
+        assert_eq!(latency(&cfg), "reflex_boost");
+        // Other settings than the preset's.
+        let mut cfg = older("series_s", "reflex");
+        cfg.edit_document(|doc| doc.set("graphics", "upscaler", "fsr"));
+        assert!(adopt_reflex_off(&mut cfg));
+        assert_eq!(latency(&cfg), "reflex");
+    }
 }
