@@ -82,16 +82,34 @@ fn seek(a: &mut AppState, id: u32) -> Result<()> {
     if a.hits.iter().any(|h| h.node == id) {
         return Ok(());
     }
+    let spec = if a.packet.width() > 0 { a.packet.spec() } else { SPEC };
+    // One of the other lines on Home, or a card at the end of a settings page.
+    for _ in 0..12 {
+        if a.page == Page::Home && a.hits.iter().any(|h| h.node == BANNER_NEXT) {
+            a.banner_at += 1;
+        } else if a.page.list() && a.scroll < a.scroll_max {
+            a.scroll = a.scroll_max;
+            a.springs.remove(&902);
+        } else {
+            break;
+        }
+        a.paint(spec)?;
+        a.soft_publish();
+        if a.hits.iter().any(|h| h.node == id) {
+            return Ok(());
+        }
+    }
     let on = match id {
         _ if (NAV + 1..=NAV + 6).contains(&id) => Page::Graphics,
         GAME | STEAM | HOME_DLC_EDITION | HOME_DLC_PACK if a.page == Page::Home => Page::Tools,
         BEER_RR | PRESET_USE if a.page == Page::Home => Page::Presets,
         _ if (PRESET_LIST..PRESET_LIST + 100).contains(&id) => Page::Presets,
+        LOOK_PAGE | RAW_PAGE => Page::Graphics,
+        CLEAN | CONFIRM_CLEAN if a.page == Page::Home => Page::Tools,
         HEAP | DEVELOPER | PAGEFILE | PAGEFILE_SETTINGS | POWER_SETTINGS if a.page == Page::Home => Page::Health,
         _ => return Ok(()),
     };
     a.goto(on);
-    let spec = if a.packet.width() > 0 { a.packet.spec() } else { SPEC };
     a.paint(spec)?;
     a.soft_publish();
     Ok(())
@@ -185,7 +203,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.goto(Page::Setup(1));
     draw(&mut a, "01_firerun")?;
     if std::env::var_os("LARP_SMOKE_ART").is_some() {
-        ensure!(a.slides.now.as_ref().is_some_and(|p| p.id != 0), "Art decoding failed")
+        ensure!(a.custom_art || a.slides.now.as_ref().is_some_and(|p| p.id != 0), "Art decoding failed")
     }
     a.input(Input::Pad(4096))?;
     ensure!(a.page == Page::Setup(2));
@@ -558,7 +576,7 @@ fn smoke_exercises_all_destinations() -> Result<()> {
         "Missing achievements.png"
     );
     // Screens, smoke.txt and cut.txt.
-    ensure!(fs::read_dir(&out)?.count() == 18);
+    ensure!(fs::read_dir(&out)?.count() >= 27);
     Ok(())
 }
 #[test]

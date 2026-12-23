@@ -622,7 +622,8 @@ impl AppState {
     }
     fn setup(&mut self, p: &mut Painter, x: f32, y: f32, n: u8) {
         let left = x + 96.;
-        label(p, "M3LL0W'S BETTER LARP · SETUP", left, y + 113., 17., PINK);
+        self.pane(p, 0, Rect::new(x + 48., y + 40., 1184., 720.), 32., 0.55, None);
+        self.title(p, lettering::Words::Both, left, y + 112., 34.);
         for i in 0..3 {
             p.rect(
                 Rect::new(left + i as f32 * 83., y + 145., 73., 5.),
@@ -1138,6 +1139,7 @@ impl AppState {
     }
     fn shader(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.back(p, x, y, "Shader cache");
+        self.pane(p, 0, Rect::new(x + 28., y + 150., 1224., 400.), 26., 0.5, None);
         let dir = self.cache_dir();
         let r = Rect::new(x + 48., y + 170., 1184., 92.);
         boxy(p, r, PANEL.with_alpha(235));
@@ -1226,6 +1228,7 @@ impl AppState {
     }
     fn saves(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.back(p, x, y, "Save manager");
+        self.pane(p, 0, Rect::new(x + 28., y + 150., 1224., 570.), 26., 0.5, None);
         label(p, "Found save folders", x + 48., y + 190., 17., PINK);
         let sources = self.save_sources.clone();
         if sources.is_empty() {
@@ -1297,6 +1300,7 @@ impl AppState {
     }
     fn history(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.back(p, x, y, "Snapshots");
+        self.pane(p, 0, Rect::new(x + 28., y + 150., 1224., 572.), 26., 0.5, None);
         let rows: Vec<_> = self
             .snapshots
             .iter()
@@ -1365,7 +1369,8 @@ impl AppState {
         let pre = self.cfg.ui.prereleases;
         for (id, text, on) in [(VERSION_PAGE, "Release page", false), (VERSION_CHECK, "Check again", false), (PRERELEASES, if pre { "Test versions: on" } else { "Test versions: off" }, pre)] {
             let w = p.measure(text, tx(15.5, true), false) + 34.;
-            self.button(p, id, Rect::new(right - w, y + 112., w, 40.), text, on);
+            let _ = on;
+            self.soft_button(p, id, Rect::new(right - w, y + 112., w, 40.), text, true);
             right -= w + 10.;
         }
         let left = Rect::new(x + 48., y + 176., 404., 536.);
@@ -1544,6 +1549,7 @@ impl AppState {
         let Some(diag) = self.crash.clone() else {
             return;
         };
+        self.pane(p, 0, Rect::new(x + 24., y + 92., 1232., 560.), 28., 0.55, None);
         label(
             p,
             "The game closed unexpectedly",

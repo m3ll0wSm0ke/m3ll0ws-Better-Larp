@@ -41,11 +41,14 @@ fn card_name(gpu: &str) -> String {
 impl AppState {
     pub(super) fn home(&mut self, p: &mut Painter, x: f32, y: f32) {
         let list = self.banners();
-        if let Some(b) = list.first() {
-            self.banner_strip(p, Rect::new(x + 48., y + 92., 1184., 42.), b);
-            if list.len() > 1 {
-                let more = format!("{} more after this one", list.len() - 1);
-                say(p, &more, x + 62., y + 156., 14., WHITE.alpha(0.9));
+        if !list.is_empty() {
+            // One line at a time, the most important first; the others one press away.
+            let at = self.banner_at % list.len();
+            let more = list.len() > 1;
+            self.banner_strip(p, Rect::new(x + 48., y + 92., if more { 1080. } else { 1184. }, 42.), &list[at]);
+            if more {
+                let r = Rect::new(x + 1136., y + 92., 96., 42.);
+                self.soft_button(p, BANNER_NEXT, r, &format!("{} of {}  ›", at + 1, list.len()), true);
             }
         }
         let ready = if self.game_running {
@@ -55,11 +58,11 @@ impl AppState {
         } else {
             "Ready to play"
         };
-        say(p, ready, x + 50., y + 384., 17., WHITE);
-        self.title(p, false, x + 52., y + 441., 64.);
+        say(p, ready, x + 50., y + 401., 17., WHITE);
+        self.title(p, lettering::Words::Build, x + 51., y + 437., 30.);
         let version = if self.version.is_empty() { String::new() } else { format!("  ·  Version {}", core::brand::shown(&self.version)) };
         let line = cut(p, &format!("{}{version}", self.subtitle()), 640., tx(17., false));
-        say(p, &line, x + 50., y + 474., 17., WHITE);
+        say(p, &line, x + 50., y + 473., 17., WHITE);
         self.main_button(p, PLAY, Rect::new(x + 48., y + 496., 196., 60.), "Play", true);
         self.soft_button(p, HOME_CHANGE, Rect::new(x + 260., y + 496., 178., 60.), "Change preset", true);
         self.tray(p, Rect::new(x + 48., y + 584., 1184., 132.));
@@ -337,9 +340,11 @@ impl AppState {
     fn compare(&mut self, p: &mut Painter, r: Rect, preset: &Preset) {
         self.fill(p, 0, r, 16.);
         let mut list = vec![];
+        // Better ray tracing has its own switch above.
+        let rays = self.shown_rays() && !beer_rr::in_preset(preset);
         for row in ROWS.iter().filter(|row| row.listed()) {
             let (section, key) = row.location();
-            if preset.settings.get(section, key).is_none() || matches!(row.kind, Kind::Preset) {
+            if preset.settings.get(section, key).is_none() || matches!(row.kind, Kind::Preset) || (rays && beer_rr::KEYS.contains(&key)) {
                 continue;
             }
             let (mine, theirs) = (row.value(&self.settings), row.value(&preset.settings));

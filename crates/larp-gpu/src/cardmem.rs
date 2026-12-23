@@ -1464,8 +1464,9 @@ fn by_card() -> Option<&'static str> {
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
-                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE)",
-                if decision.share { "on" } else { "off" }
+                "alias pool: host memory sharing {} ({})",
+                if decision.share { "on" } else { "off" },
+                if share_said().is_some() { "LARP_ALIAS_SHARE" } else { "raw reflections need each texture's own copy" }
             ),
             ShareSource::Uma => {
                 tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
@@ -1493,9 +1494,35 @@ fn by_card() -> Option<&'static str> {
 
 /// What `LARP_ALIAS_SHARE` says, if anything.
 fn share_asked() -> Option<bool> {
+    share_said().or_else(raw_keeps_copies)
+}
+
+fn share_said() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     *ASKED
+}
+
+/// The budget from which raw reflections may have the pool's textures unshared, which they need
+/// (`larp_hle::rrtitle` refuses them otherwise). m3ll0w's Better Larp, measured 2026-12-23 on a card of 8 GB
+/// (budget 7.1 GB) as a Series S.
+const RAW_COPIES_FROM: u64 = 6656 << 20;
+
+fn raw_copies(raw_on_rr: bool, uma: bool, budget: u64) -> bool {
+    raw_on_rr && !uma && budget >= RAW_COPIES_FROM
+}
+
+/// `Some(false)` when raw reflections (`rr_raw`) are asked for, Ray Reconstruction runs, and the card has the room.
+fn raw_keeps_copies() -> Option<bool> {
+    static KEEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if KEEPS.get().is_none() {
+        if !crate::rrraw::requested() || crate::dlss::effective_upscaler() != crate::dlss::DLSS_RR {
+            return None;
+        }
+        let budget = figures()?.budget;
+        KEEPS.get_or_init(|| raw_copies(true, crate::host::is_uma_if_ready(), budget));
+    }
+    KEEPS.get().filter(|keeps| **keeps).map(|_| false)
 }
 
 /// Whether a native Windows card may still share based on the pool's size
@@ -1818,6 +1845,15 @@ mod share_tests {
         assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
         assert_eq!(why(None, false, Some(gib(12)), false), None);
         assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
+    }
+
+    #[test]
+    fn raw_reflections_get_their_own_copies_on_cards_of_8_gb_and_more() {
+        let mb = |n: u64| n << 20;
+        assert!(super::raw_copies(true, false, mb(7128)), "a card of 8 GB");
+        assert!(!super::raw_copies(true, false, mb(5200)), "a card of 6 GB");
+        assert!(!super::raw_copies(false, false, mb(20000)), "not asked for");
+        assert!(!super::raw_copies(true, true, mb(20000)), "the system's own memory");
     }
 
     #[test]

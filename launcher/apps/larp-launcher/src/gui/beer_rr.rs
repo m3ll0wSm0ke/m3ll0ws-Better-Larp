@@ -19,7 +19,7 @@ pub(crate) fn note() -> String {
     "Better ray tracing on · also DLSS and Ray Reconstruction · with the next launch".into()
 }
 
-const KEYS: [&str; 5] = ["upscaler", "ray_reconstruction", "rt_ultra", "rr_rt_blend", "rr_raw"];
+pub(crate) const KEYS: [&str; 5] = ["upscaler", "ray_reconstruction", "rt_ultra", "rr_rt_blend", "rr_raw"];
 
 /// Whether the preset brings it by itself.
 pub(crate) fn in_preset(preset: &Preset) -> bool {

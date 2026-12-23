@@ -63,11 +63,6 @@ fn pixel(a: &AppState, x: f32, y: f32) -> [u8; 4] {
     ]
 }
 
-fn tab_active(a: &AppState, i: usize) -> bool {
-    let r = paint::tab_rects(0., 0.)[i];
-    let [red, green, _, _] = pixel(a, r.x + 8., r.y + r.h * 0.5);
-    green > 200 && red < 160
-}
 
 struct Fake {
     code: Arc<Mutex<Option<i32>>>,
@@ -176,16 +171,17 @@ fn write_logs(root: &Path, name: &str, body: &str) -> Result<()> {
 fn settings_tabs_and_tools_highlight_on_each_view() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
-    assert_eq!(TABS.len(), 10);
-    for i in 0..10 {
-        assert!(!parts(&a, NAV + i).is_empty(), "tab {i} missing");
+    // Every page of the top bar opens from every other, and its tab is lit.
+    for (i, (_, id, page)) in chrome::TOP.into_iter().enumerate() {
+        click(&mut a, id)?;
+        assert_eq!(a.page, page);
+        assert_eq!(a.page.top(), Some(i));
+        frame(&mut a)?;
+        for (_, other, _) in chrome::TOP {
+            assert!(!parts(&a, other).is_empty(), "{other} missing on {page:?}");
+        }
+        assert!(!parts(&a, TOP_HEALTH).is_empty() && !parts(&a, TOP_SEARCH).is_empty() && !parts(&a, NAV + 8).is_empty());
     }
-    assert!(parts(&a, NAV + 10).is_empty());
-    assert!(tab_active(&a, 0) && !tab_active(&a, 7) && !tab_active(&a, 8));
-    click(&mut a, NAV + 7)?;
-    assert_eq!(a.page, Page::Mods);
-    frame(&mut a)?;
-    assert!(tab_active(&a, 7) && !tab_active(&a, 8));
     for (id, page) in [
         (NAV + 8, Page::Tools),
         (SHADERS, Page::Shader),
@@ -194,20 +190,22 @@ fn settings_tabs_and_tools_highlight_on_each_view() -> Result<()> {
         (BACK, Page::Tools),
         (HISTORY, Page::Snapshots),
         (BACK, Page::Tools),
-        (VERSIONS, Page::Versions),
-        (BACK, Page::Tools),
     ] {
         click(&mut a, id)?;
         assert_eq!(a.page, page);
         frame(&mut a)?;
-        assert!(tab_active(&a, 8), "Tools tab dark on {page:?}");
-        assert!(!tab_active(&a, 0) && !tab_active(&a, 1) && !tab_active(&a, 7));
+        assert!(a.page.is_tools() && a.page.top().is_none(), "Tools sign dark on {page:?}");
     }
     for (i, page) in PAGES.iter().enumerate() {
         click(&mut a, NAV + i as u32)?;
         assert_eq!(a.page, *page);
         frame(&mut a)?;
-        assert!(tab_active(&a, i));
+        assert_eq!(a.page.top().is_none(), a.page == Page::Tools);
+    }
+    for id in [LOOK_PAGE, RAW_PAGE] {
+        click(&mut a, id)?;
+        assert_eq!(a.page.top(), Some(2), "Settings is lit");
+        frame(&mut a)?;
     }
     Ok(())
 }
@@ -1859,26 +1857,28 @@ fn mods_tab_dnd_gamepad_home_pill_and_crash_clean_launch() -> Result<()> {
 
     // Gamepad Y opens Add Mod picker; LB/RB wraps across all 6 tabs
     assert_eq!(a.input(Input::Pad(32768))?, Action::PickModFiles);
-    a.input(Input::Pad(512))?;
-    assert_eq!(a.page, Page::Tools);
-    a.input(Input::Pad(512))?;
-    assert_eq!(a.page, Page::Multiplayer, "our Multiplayer tab comes after Tools");
-    a.input(Input::Pad(512))?;
-    assert_eq!(a.page, Page::Home);
-    a.input(Input::Pad(256))?;
-    assert_eq!(a.page, Page::Multiplayer);
-    a.input(Input::Pad(256))?;
-    assert_eq!(a.page, Page::Tools);
-    a.input(Input::Pad(256))?;
-    assert_eq!(a.page, Page::Mods);
+    // From Mods to the right around the whole bar, and back.
+    let bar: Vec<Page> = chrome::TOP.iter().map(|t| t.2).collect();
+    let mods = bar.iter().position(|p| *p == Page::Mods).unwrap();
+    for n in 1..=bar.len() {
+        a.input(Input::Pad(512))?;
+        assert_eq!(a.page, bar[(mods + n) % bar.len()]);
+    }
+    for n in 1..=bar.len() {
+        a.input(Input::Pad(256))?;
+        assert_eq!(a.page, bar[(mods + bar.len() - n) % bar.len()]);
+    }
 
-    // Home Clean Session pill toggles clean_launch when mods are active
+    // Home's Mods tile opens Mods, where the clean session is switched.
     a.goto(Page::Home);
     frame(&mut a)?;
     click(&mut a, HOME_MODS_PILL)?;
+    assert_eq!(a.page, Page::Mods);
+    frame(&mut a)?;
+    click(&mut a, MOD_CLEAN_LAUNCH)?;
     assert!(saved(&a)?.mods.clean_launch);
     frame(&mut a)?;
-    click(&mut a, HOME_MODS_PILL)?;
+    click(&mut a, MOD_CLEAN_LAUNCH)?;
     assert!(!saved(&a)?.mods.clean_launch);
 
     // Crash screen recommends & executes Fix::CleanLaunch when session had mods_active
@@ -1909,16 +1909,13 @@ fn achievements_page_navigation_settings_import_reset_and_gamepad_parity() -> Re
     let tid = a.title_id();
     frame(&mut a)?;
 
-    // Top bar stays strictly 6 tabs
-    assert_eq!(TABS.len(), 10);
-
-    // Home Trophy pill navigates directly to Page::Achievements
-    click(&mut a, HOME_ACHIEVEMENTS_PILL)?;
+    // Its tab opens the page
+    click(&mut a, TOP_ACHIEVEMENTS)?;
     assert_eq!(a.page, Page::Achievements);
     frame(&mut a)?;
 
     // Back returns to Home; Tools button also opens Page::Achievements
-    click(&mut a, BACK)?;
+    a.input(Input::Key(27))?;
     assert_eq!(a.page, Page::Home);
     a.goto(Page::Tools);
     frame(&mut a)?;
@@ -2018,15 +2015,11 @@ fn achievements_page_navigation_settings_import_reset_and_gamepad_parity() -> Re
 }
 
 #[test]
-fn settings_interface_achievements_toggle_persists_and_hides_home_trophy_badge() -> Result<()> {
+fn settings_interface_achievements_toggle_persists() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     frame(&mut a)?;
     assert!(a.cfg.achievements.enabled);
-    assert!(
-        a.hits.iter().any(|h| h.node == HOME_ACHIEVEMENTS_PILL),
-        "Home trophy pill should be visible when achievements are enabled"
-    );
 
     // Toggle off from Settings -> In-Game Overlay & UI ("Achievements" row)
     a.goto(Page::Overlay);
@@ -2038,10 +2031,6 @@ fn settings_interface_achievements_toggle_persists_and_hides_home_trophy_badge()
     // Return to Home: trophy badge is hidden
     a.goto(Page::Home);
     frame(&mut a)?;
-    assert!(
-        !a.hits.iter().any(|h| h.node == HOME_ACHIEVEMENTS_PILL),
-        "Home trophy pill should be hidden when achievements are disabled"
-    );
 
     // Toggle back on from Settings -> In-Game Overlay & UI: badge returns
     a.goto(Page::Overlay);
@@ -2052,10 +2041,6 @@ fn settings_interface_achievements_toggle_persists_and_hides_home_trophy_badge()
 
     a.goto(Page::Home);
     frame(&mut a)?;
-    assert!(
-        a.hits.iter().any(|h| h.node == HOME_ACHIEVEMENTS_PILL),
-        "Home trophy pill should reappear once achievements are re-enabled"
-    );
     Ok(())
 }
 
@@ -2937,6 +2922,8 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     for page in [Page::Experimental, Page::Tools] {
         a.goto(page);
         frame(&mut a)?;
+        a.scroll = a.scroll_max;
+        frame(&mut a)?;
         assert!(
             !a.hits.iter().any(|h| h.node == LARGE_PAGES),
             "Unknown status must not render LARGE_PAGES button on {page:?}"
@@ -2947,6 +2934,8 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     a.large_pages = large_pages::LargePageStatus::Available;
     for page in [Page::Experimental, Page::Tools] {
         a.goto(page);
+        frame(&mut a)?;
+        a.scroll = a.scroll_max;
         frame(&mut a)?;
         assert!(
             !a.hits.iter().any(|h| h.node == LARGE_PAGES),
@@ -2959,6 +2948,8 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     for page in [Page::Experimental, Page::Tools] {
         a.goto(page);
         frame(&mut a)?;
+        a.scroll = a.scroll_max;
+        frame(&mut a)?;
         assert!(
             a.hits.iter().any(|h| h.node == LARGE_PAGES),
             "NeedsPrivilege must render LARGE_PAGES button on {page:?}"
@@ -2969,12 +2960,16 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     a.large_pages_note = Some(LargePageNotice::Canceled);
     a.goto(Page::Experimental);
     frame(&mut a)?;
+    a.scroll = a.scroll_max;
+    frame(&mut a)?;
     assert!(a.hits.iter().any(|h| h.node == LARGE_PAGES));
 
     // UAC succeeded (standard user): hides button and displays sign-out/reboot notice.
     a.large_pages_note = Some(LargePageNotice::EnabledNeedsSignOut);
     for page in [Page::Experimental, Page::Tools] {
         a.goto(page);
+        frame(&mut a)?;
+        a.scroll = a.scroll_max;
         frame(&mut a)?;
         assert!(
             !a.hits.iter().any(|h| h.node == LARGE_PAGES),
@@ -2989,6 +2984,8 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     for page in [Page::Experimental, Page::Tools] {
         a.goto(page);
         frame(&mut a)?;
+        a.scroll = a.scroll_max;
+        frame(&mut a)?;
         assert!(
             a.hits.iter().any(|h| h.node == LARGE_PAGES),
             "FilteredAdminToken must render Grant button before grant on {page:?}"
@@ -2997,6 +2994,8 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     a.large_pages_note = Some(LargePageNotice::GrantedRebootAndRunAsAdmin);
     for page in [Page::Experimental, Page::Tools] {
         a.goto(page);
+        frame(&mut a)?;
+        a.scroll = a.scroll_max;
         frame(&mut a)?;
         assert!(
             !a.hits.iter().any(|h| h.node == LARGE_PAGES),

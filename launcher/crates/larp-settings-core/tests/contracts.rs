@@ -1760,7 +1760,7 @@ fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
     let rr_raw = setting(SettingId::RrRaw);
     assert_eq!(rr_raw.section, "graphics");
     assert_eq!(rr_raw.key, "rr_raw");
-    assert_eq!(rr_raw.label, "Beer RR (Raw Reflections)");
+    assert_eq!(rr_raw.label, "Better ray tracing (Beer RR, Raw Reflections)");
     assert_eq!(rr_raw.when, When::Restart);
     assert_eq!(rr_raw.surface, Surface::Both);
     assert_eq!(rr_raw.preset_scope, PresetScope::Quality);

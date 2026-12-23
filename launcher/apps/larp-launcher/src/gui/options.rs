@@ -74,6 +74,16 @@ impl AppState {
         let choices = self.choices(i);
         (2..=4).contains(&choices.len()) && choices.iter().map(|(_, l)| l.chars().count()).sum::<usize>() <= 34
     }
+    /// The value in force, as its choices spell it.
+    fn token(&self, i: usize) -> String {
+        let v = ROWS[i].value(&self.settings);
+        let known = self.choices(i).iter().any(|(c, _)| c.eq_ignore_ascii_case(&v));
+        match v.as_str() {
+            "true" if !known => "on".into(),
+            "false" if !known => "off".into(),
+            _ => v,
+        }
+    }
     /// The value a setting goes back to: the preset's in use, else its default.
     fn usual(&self, i: usize) -> String {
         let row = ROWS[i];
@@ -256,7 +266,7 @@ impl AppState {
                     }
                     Item::Choice(i, j) => {
                         let (value, label) = self.choices(i)[j].clone();
-                        let on = ROWS[i].value(&self.settings).eq_ignore_ascii_case(&value);
+                        let on = self.token(i).eq_ignore_ascii_case(&value);
                         self.list_option(p, x, top, CHOICE + j as u32, &label, on);
                     }
                     Item::Guard(i) => self.setting_guard(p, x, top, i),
@@ -334,7 +344,7 @@ impl AppState {
         let mut right = r.right() - 8.;
         if self.writable() {
             for (j, fix) in guard.fixes.iter().enumerate().rev() {
-                let w = (p.measure(&fix.label, tx(14.5, true), false) + 30.).min(330.);
+                let w = (p.measure(&fix.label, tx(15.5, true), false) + 34.).min(430.);
                 let b = Rect::new(right - w, r.y + 8., w, 32.);
                 self.soft_button(p, GUARD + i as u32 * 4 + j as u32, b, &fix.label, false);
                 right -= w + 8.;
@@ -468,7 +478,7 @@ impl AppState {
     }
     fn segments(&mut self, p: &mut Painter, i: usize, right: f32, mid: f32) -> f32 {
         let choices = self.choices(i);
-        let now = ROWS[i].value(&self.settings);
+        let now = self.token(i);
         let widths: Vec<f32> = choices.iter().map(|(_, l)| p.measure(l, tx(15., true), false) + 26.).collect();
         let r = Rect::new(right - widths.iter().sum::<f32>() - 6., mid - 17., widths.iter().sum::<f32>() + 6., 34.);
         p.rect(r, BASE.alpha(0.5), 17.);
@@ -633,11 +643,6 @@ impl AppState {
                 self.goto(Page::Experimental);
                 self.raw_tweaks = true;
                 self.focus = RAW_TOGGLE;
-                self.reveal = true;
-                // Straight to the raw list, under the other settings of the page.
-                let items = self.items();
-                let above: f32 = items.iter().take_while(|i| **i != Item::Head(Section::Raw)).map(|i| Self::item_height(*i)).sum();
-                (self.scroll, self.scroll_max) = (above, above.max(self.scroll_max));
             }
             PRESET_USE => {
                 let (i, rays) = (self.shown_preset(), self.shown_rays());
@@ -648,6 +653,7 @@ impl AppState {
                 (self.preset_shown, self.preset_rays) = (Some(i), None);
                 self.focus = PRESET_LIST + i as u32;
             }
+            BANNER_NEXT => self.banner_at += 1,
             PRESET_COMPARE => self.preset_compare = !self.preset_compare,
             RAYS_UNDO => self.toggle_beer_rr()?,
             SLIDE_PAUSE => {

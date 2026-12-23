@@ -37,7 +37,7 @@ cbuffer Scene : register(b0)
     uint titles;
     uint2 pad;
     Piece piece[MAX_PIECES];
-    Title title[2];
+    Title title[3];
 };
 
 Texture2D<float4> pic[6] : register(t0); // sharp, near, soft of the first; of the second
@@ -197,7 +197,7 @@ float4 ps_scene(float4 pos : SV_Position) : SV_Target
         if (piece[i].shape.z > 0.0 && all(p > r.xy - reach) && all(p < r.zw + reach))
             c = glass(c, p, piece[i]);
     }
-    for (uint j = 0; j < min(titles, 2u); j++)
+    for (uint j = 0; j < min(titles, 3u); j++)
         c = name(c, p, title[j]);
     // Half a step of noise, so that the wide blurs show no bands.
     float noise = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));

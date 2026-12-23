@@ -43,7 +43,7 @@ struct Raw {
     tint: [f32; 4],
     pieces: [u32; 4],
     piece: [RawPiece; MAX_PIECES],
-    title: [[[f32; 4]; 4]; 2],
+    title: [[[f32; 4]; 4]; 3],
 }
 const RAW_BYTES: u64 = (size_of::<Raw>() as u64).next_multiple_of(256);
 
@@ -312,7 +312,7 @@ impl SceneRenderer {
                 dark_left: [scene.dark.left[0], scene.dark.left[1].max(1.), scene.dark.left[2], scene.dark.all],
                 dark_low: [scene.dark.low[0], scene.dark.low[1].max(1.), scene.dark.low[2], 0.],
                 tint: [0x17 as f32 / 255., 0x13 as f32 / 255., 0x2b as f32 / 255., bend],
-                pieces: [scene.pieces.len().min(MAX_PIECES) as u32, scene.titles.len().min(2) as u32, 0, 0],
+                pieces: [scene.pieces.len().min(MAX_PIECES) as u32, scene.titles.len().min(3) as u32, 0, 0],
                 ..Default::default()
             };
             for (to, g) in raw.piece.iter_mut().zip(&scene.pieces) {
@@ -363,7 +363,7 @@ mod tests {
             assert!(larp_ui_d3d12::shaders::is_signed_dxil(b));
         }
         assert!(larp_ui_d3d12::shaders::root_signature(VS).is_some());
-        // As the shader lays it out: 2 rows, 2 places, 3 rows, the count, then the pieces of 6 rows and two titles of 4.
-        assert_eq!(size_of::<Raw>(), 16 * (1 + 2 + 3 + 1 + 6 * MAX_PIECES + 2 * 4));
+        // As the shader lays it out: 2 rows, 2 places, 3 rows, the count, then the pieces of 6 rows and three titles of 4.
+        assert_eq!(size_of::<Raw>(), 16 * (1 + 2 + 3 + 1 + 6 * MAX_PIECES + 3 * 4));
     }
 }

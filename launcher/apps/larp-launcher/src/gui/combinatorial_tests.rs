@@ -152,9 +152,8 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
         assert_eq!(row.value(&default), def.default);
         assert_eq!(row.title, def.label);
         let help = match def.when {
-            registry::When::Live => "Can be changed in F10 during play.",
-            registry::When::FrameReset => "Takes effect when the game resets the renderer.",
-            registry::When::Restart => "Takes effect on game restart.",
+            registry::When::Live | registry::When::FrameReset => "Works right away.",
+            registry::When::Restart => "Needs a restart.",
         };
         assert_eq!(row.help, help, "{}", def.key);
         let page = PAGES
@@ -215,7 +214,7 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
     for raw in RAW_BLOCK_REGISTRY {
         let i = key(raw.key);
         assert!(a.items().contains(&Item::Row(i)), "{}", raw.key);
-        assert_eq!(ROWS[i].help, "Takes effect on game restart.", "{}", raw.key);
+        assert_eq!(ROWS[i].help, "Needs a restart.", "{}", raw.key);
         a.set_row(i, raw.choices[0].text)?;
         assert!(a.settings.get("raw_block", raw.key).is_some());
     }
@@ -255,7 +254,7 @@ fn controls_follow_shared_search_and_unified_dropdowns() -> Result<()> {
     ] {
         a.settings_search = name.into();
         let i = key(name);
-        a.row_activate(i, 1, None)?;
+        a.row_activate(i, 0, None)?;
         let j = a
             .choices(i)
             .iter()
@@ -743,11 +742,11 @@ fn rr_raw_gui_row_roundtrips_through_save_lmb_checked_and_keeps_v07_env_minimal(
     rtx(&mut a);
     let idx = key("rr_raw");
     let row = ROWS[idx];
-    assert_eq!(row.title, "Beer RR (Raw Reflections)");
+    assert_eq!(row.title, "Better ray tracing (Beer RR, Raw Reflections)");
     assert_eq!(row.section, rows::Section::Core);
     assert!(matches!(row.kind, rows::Kind::Toggle));
     assert_eq!(row.default(), "off");
-    assert_eq!(row.help, "Takes effect on game restart.");
+    assert_eq!(row.help, "Needs a restart.");
     assert_eq!(row.value(&a.settings), "off");
 
     a.goto(Page::Graphics);
@@ -841,11 +840,7 @@ fn beer_rr_sits_beside_ray_reconstruction_on_the_graphics_page_and_is_searchable
         a.settings_search = query.into();
         assert!(a.items().contains(&Item::Row(idx)), "{query}");
     }
-    assert!(
-        ROWS[idx]
-            .about
-            .contains("DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections")
-    );
+    assert!(ROWS[idx].also().contains("DLSS and Ray Reconstruction"));
     Ok(())
 }
 
@@ -869,16 +864,16 @@ fn turning_beer_rr_on_wires_the_whole_combo_and_turning_it_off_only_clears_rr_ra
     a.goto(Page::Graphics);
     a.row_activate(key("rr_raw"), 1, None)?;
     a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "true"]);
+    assert_eq!(combo(root)?, ["dlss", "true", "off", "off", "true"]);
     assert_eq!(
         a.message,
-        "Beer RR enabled: DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections"
+        beer_rr::note()
     );
     let on_disk = fs::read_to_string(root.join("lmb.toml"))?;
     for line in [
         "upscaler = \"dlss\"",
         "ray_reconstruction = true",
-        "rt_ultra = \"crisp\"",
+        "rt_ultra = \"off\"",
         "rr_rt_blend = \"off\"",
         "rr_raw = true",
     ] {
@@ -888,7 +883,7 @@ fn turning_beer_rr_on_wires_the_whole_combo_and_turning_it_off_only_clears_rr_ra
 
     a.row_activate(key("rr_raw"), 1, None)?;
     a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "false"]);
+    assert_eq!(combo(root)?, ["dlss", "true", "off", "off", "false"]);
     Ok(())
 }
 
@@ -905,13 +900,7 @@ fn beer_rr_keeps_a_ray_tracing_quality_that_is_already_set() -> Result<()> {
         a.flush()?;
         assert_eq!(graphics(root, "rt_ultra")?.as_deref(), Some(kept));
         assert_eq!(graphics(root, "rr_raw")?.as_deref(), Some("true"), "{kept}");
-        assert_eq!(
-            a.message,
-            format!(
-                "Beer RR enabled: DLSS + Ray Reconstruction + RT Quality ({}) + Raw Reflections",
-                ROWS[key("rt_ultra")].label(kept)
-            )
-        );
+        assert_eq!(a.message, beer_rr::note());
     }
     Ok(())
 }
@@ -930,7 +919,7 @@ fn beer_rr_leaves_an_amd_or_intel_setup_untouched() -> Result<()> {
         assert_eq!(format!("{refused}"), beer_rr::NEEDS_RTX);
         a.flush()?;
         assert_eq!(combo(root)?, before, "{vendor:#x}");
-        a.goto(Page::Home);
+        a.goto(Page::Presets);
         frame(&mut a)?;
         assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR), "{vendor:#x}");
     }
@@ -957,7 +946,7 @@ fn beer_rr_treats_gtx_16_series_cards_as_non_rtx() -> Result<()> {
         assert_eq!(format!("{refused}"), beer_rr::NEEDS_RTX, "{gpu}");
         a.flush()?;
         assert_eq!(combo(root)?, before, "{gpu}");
-        a.goto(Page::Home);
+        a.goto(Page::Presets);
         frame(&mut a)?;
         assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR), "{gpu}");
 
@@ -991,20 +980,20 @@ fn home_quick_pill_toggles_the_beer_rr_combo_for_rtx_owners() -> Result<()> {
         &mut a,
         &[("upscaler", "xess".into()), ("rr_rt_blend", "auto".into())],
     )?;
-    a.goto(Page::Home);
+    a.goto(Page::Presets);
     frame(&mut a)?;
     click(&mut a, BEER_RR)?;
     a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "true"]);
+    assert_eq!(combo(root)?, ["dlss", "true", "", "off", "true"]);
     assert!(
         a.message
-            .starts_with("Beer RR enabled: DLSS + Ray Reconstruction")
+            .starts_with("Better ray tracing on")
     );
 
     frame(&mut a)?;
     click(&mut a, BEER_RR)?;
     a.flush()?;
-    assert_eq!(combo(root)?, ["dlss", "true", "crisp", "off", "false"]);
+    assert_eq!(combo(root)?, ["dlss", "false", "off", "off", ""]);
     Ok(())
 }
 
@@ -1139,7 +1128,7 @@ fn dualsense_ps5_feel_is_a_controls_choice_that_defaults_to_auto_and_saves() -> 
         ROWS[feel].about,
         "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
     );
-    assert_eq!(ROWS[feel].help, "Takes effect on game restart.");
+    assert_eq!(ROWS[feel].help, "Needs a restart.");
     assert_eq!(
         a.choices(feel),
         [
@@ -1321,7 +1310,7 @@ fn beer_rr_row_says_it_is_inactive_off_rtx_and_can_still_be_turned_off() -> Resu
         ],
     )?;
     assert_eq!(a.row_badge(idx), Some(beer_rr::INACTIVE));
-    a.goto(Page::Home);
+    a.goto(Page::Presets);
     frame(&mut a)?;
     assert!(!a.hits.iter().any(|hit| hit.node == BEER_RR));
 
@@ -1341,8 +1330,6 @@ fn beer_rr_row_says_it_is_inactive_off_rtx_and_can_still_be_turned_off() -> Resu
 }
 
 fn low_commit_limit(a: &mut AppState) {
-    // m3ll0w's Better Larp: Home shows What's new first; the health checks are its second tab.
-    a.home_tab = 1;
     a.hw.pagefile_mib = Some(18_432);
     a.hw.ram_mib = 16_384;
     a.health = Some(preflight::HealthReport {
@@ -1364,7 +1351,7 @@ fn low_commit_limit_row_offers_the_one_click_fix_and_the_manual_route() -> Resul
     let dir = tempfile::tempdir()?;
     let mut a = app(dir.path())?;
     low_commit_limit(&mut a);
-    a.goto(Page::Home);
+    a.goto(Page::Health);
     frame(&mut a)?;
     for id in [PAGEFILE, PAGEFILE_SETTINGS, HEALTH_ROW] {
         assert!(a.hits.iter().any(|hit| hit.node == id), "{id}");
@@ -1411,7 +1398,7 @@ fn applied_pagefile_fix_turns_the_warning_into_a_reboot_reminder_without_buttons
     assert_eq!(row.severity, preflight::HealthSeverity::Tip);
     assert_eq!(row.title, a.message);
     assert_eq!(a.health.as_ref().unwrap().issue_count(), 0);
-    a.goto(Page::Home);
+    a.goto(Page::Health);
     frame(&mut a)?;
     for id in [PAGEFILE, PAGEFILE_SETTINGS] {
         assert!(!a.hits.iter().any(|hit| hit.node == id), "{id}");

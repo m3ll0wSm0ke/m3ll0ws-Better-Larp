@@ -57,6 +57,8 @@ struct Chain {
     atlas: u64,
     occluded: bool,
     kind: AdapterKind,
+    /// What the last `Present` took.
+    shown_in: Duration,
 }
 impl Drop for Chain {
     fn drop(&mut self) {
@@ -139,6 +141,7 @@ impl Chain {
                 atlas: 0,
                 occluded: false,
                 kind,
+                shown_in: Duration::ZERO,
             })
         }
     }
@@ -247,7 +250,9 @@ impl Chain {
                 None
             };
             if let Destination::Window(swap) = &self.swap {
+                let began = Instant::now();
                 let hr = swap.Present(1, DXGI_PRESENT(0));
+                self.shown_in = began.elapsed();
                 hr.ok()?;
                 self.occluded = hr == DXGI_STATUS_OCCLUDED;
             }
@@ -523,6 +528,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 pub struct Surface {
+    /// What the last frame's drawing took, without the wait for the screen.
+    busy: Duration,
     hwnd: HWND,
     chain: Option<Chain>,
     tier: u8,
@@ -607,6 +614,7 @@ impl Surface {
                 errors: String::new(),
                 rebuilt: false,
                 logged: false,
+                busy: Duration::ZERO,
             })
         }
     }
@@ -710,7 +718,10 @@ impl Surface {
                         "DXGI wait timeout"
                     )
                 }
-                c.draw(a, capture)
+                let began = Instant::now();
+                let done = c.draw(a, capture);
+                self.busy = began.elapsed().saturating_sub(c.shown_in);
+                done
             })();
             match result {
                 Ok(img) => {
@@ -1094,6 +1105,21 @@ struct View {
     last_error: Option<String>,
     exit: CloseGate,
 }
+/// `LARP_GUI_FRAMES=<file>`: when each frame began (ms), and what its painting and its drawing took (us), for the
+/// speed checks of a release. The drawing time is without the wait for the screen.
+fn frame_log(began: Instant, painted: Duration, drawn: Duration) {
+    use std::io::Write;
+    static LOG: std::sync::LazyLock<Option<(std::sync::Mutex<std::fs::File>, Instant)>> = std::sync::LazyLock::new(|| {
+        let file = std::fs::File::create(std::env::var_os("LARP_GUI_FRAMES")?).ok()?;
+        Some((std::sync::Mutex::new(file), Instant::now()))
+    });
+    if let Some((file, zero)) = &*LOG
+        && let Ok(mut file) = file.lock()
+    {
+        let at = began.saturating_duration_since(*zero).as_secs_f64() * 1000.;
+        let _ = writeln!(file, "{at:.2},{},{}", painted.as_micros(), drawn.as_micros());
+    }
+}
 impl View {
     fn dispatch(&mut self, event: Event) -> Option<Action> {
         if self.exit.closing() {
@@ -1163,8 +1189,11 @@ impl View {
                 self.spec = self.spec.resized(size.0, size.1);
             }
             if dirty || self.app.tick() {
+                let began = Instant::now();
                 self.app.paint(self.spec)?;
+                let painted = began.elapsed();
                 self.surface.draw(&mut self.app, false)?;
+                frame_log(began, painted, self.surface.busy);
             }
             Ok(true)
         })();
