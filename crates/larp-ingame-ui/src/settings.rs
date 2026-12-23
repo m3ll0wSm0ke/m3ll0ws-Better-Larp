@@ -759,7 +759,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::RrRaw,
-        label: "Beer RR (Raw Reflections)",
+        label: "Better ray tracing (Beer RR, Raw Reflections)",
         home: Tab::Graphics,
         advanced: false,
         when: When::Start,

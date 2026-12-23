@@ -304,7 +304,7 @@ registry! {
         DlssNrScale, "graphics", "dlss_nr_scale", "DLSS 5 working size", Live, Quality, choices!("auto", "100", "75", "50", "25"), "auto", Engine("LARP_DLSS_NR_SCALE");
         DlssNrFg, "graphics", "dlss_nr_fg", "DLSS 5 frame generation", Live, Quality, choices!("dlss", "fsr"), "dlss", Engine("dlss_nr_fg");
         RtGiUltra, "graphics", "rt_gi_ultra", "Ultra ray-traced GI", Restart, Quality, Kind::Bool, "off", Engine("LARP_RT_GI_ULTRA");
-        RrRaw, "graphics", "rr_raw", "Beer RR (Raw Reflections)", Restart, Quality, Kind::Bool, "off", Engine("LARP_RR_RAW");
+        RrRaw, "graphics", "rr_raw", "Better ray tracing (Beer RR, Raw Reflections)", Restart, Quality, Kind::Bool, "off", Engine("LARP_RR_RAW");
         FrameWarpWithFg, "graphics", "frame_warp_with_fg", "Allow Frame Warp with frame generation", Restart, Quality, Kind::Bool, "off", Engine("LARP_FRAME_WARP_WITH_FG");
         MfgUnlocker, "graphics", "mfg_unlocker", "MFG Unlocker", Restart, Quality, choices!("auto", "off"), "auto", Engine("LARP_MFG_UNLOCKER");
         FirstPersonFov, "controls", "first_person_fov", "First-person FOV (Experimental)", Live, UserPersonal, int(60, 120, 1, "°"), "0", Engine("first_person_fov");

@@ -29,22 +29,40 @@ const WHITE_PART: f32 = 661.;
 const WHOLE: f32 = 1458.5;
 const EM: f32 = 133.;
 
+/// Which words of the title.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Words {
+    Name,
+    Build,
+    Both,
+}
+
 impl AppState {
-    /// The build's name; `whole` with "m3ll0w's" before it.
-    pub(super) fn title(&mut self, p: &mut Painter, whole: bool, x: f32, baseline: f32, size: f32) {
+    /// The build's name, or one of its two halves, with `x` at its first letter.
+    pub(super) fn title(&mut self, p: &mut Painter, words: Words, x: f32, baseline: f32, size: f32) {
         if self.level() == scenery::Level::Solid {
-            return title(p, if whole { "m3ll0w's " } else { "" }, "Better LARP", x, baseline, size);
+            let (white, colored) = match words {
+                Words::Name => ("m3ll0w's", ""),
+                Words::Build => ("", "Better LARP"),
+                Words::Both => ("m3ll0w's ", "Better LARP"),
+            };
+            return title(p, white, colored, x, baseline, size);
         }
         let at = p.px(Rect::new(x, baseline, 1., 1.));
         let k = size * p.s / EM;
-        // From a little left of the first letter shown to the picture's end.
-        let from = if whole { 0. } else { PAD + WHITE_PART - 14. };
-        let (left, top) = (at.x + (from - PAD - if whole { 0. } else { WHITE_PART }) * k, at.y - FOOT * k);
+        // The part of the distance picture with these words, cut in the gap between them, and its first letter's place.
+        let gap = PAD + WHITE_PART - 14.;
+        let (from, to, first) = match words {
+            Words::Name => (0., gap, PAD),
+            Words::Build => (gap, PICTURE[0], PAD + WHITE_PART),
+            Words::Both => (0., PICTURE[0], PAD),
+        };
+        let (left, top) = (at.x - (first - from) * k, at.y - FOOT * k);
         let unit = 0.72 * EM * k / 164.;
-        let color = at.x + if whole { WHITE_PART * k } else { 0. };
+        let color = at.x + (PAD + WHITE_PART - first) * k;
         self.scene.titles.push(scenery::Title {
-            rect: [left, top, left + (PICTURE[0] - from) * k, top + PICTURE[1] * k],
-            part: [from / PICTURE[0], 0., 1., 1.],
+            rect: [left, top, left + (to - from) * k, top + PICTURE[1] * k],
+            part: [from / PICTURE[0], 0., to / PICTURE[0], 1.],
             more: [k, (14. * unit).max(1.4), 6. * unit, 8. * unit],
             color: [color - 2. * k, color + (WHOLE - WHITE_PART) * k, at.y - 0.72 * EM * k, at.y],
         });
@@ -65,6 +83,9 @@ fn title(p: &mut Painter, white: &str, colored: &str, x: f32, baseline: f32, siz
         }
     }
     let from = if white.is_empty() { x } else { x + p.lettering(white, x, baseline, size, WHITE) };
+    if colored.is_empty() {
+        return;
+    }
     let bands = if size > 30. { 24 } else { 10 };
     let width = p.lettering(colored, from, baseline, size, GRAD[1]);
     let step = width / bands as f32;

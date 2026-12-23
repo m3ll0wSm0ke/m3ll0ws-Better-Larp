@@ -365,7 +365,9 @@ impl AppState {
     // ---- top bar and bottom row -------------------------------------------------------------------------------
 
     pub(super) fn header(&mut self, p: &mut Painter, x: f32, y: f32) {
-        self.title(p, true, x + 49., y + 49.5, 17.5);
+        // Two lines, as the artwork has it.
+        self.title(p, lettering::Words::Name, x + 49., y + 39., 34.);
+        self.title(p, lettering::Words::Build, x + 49., y + 73., 34.);
         if matches!(self.page, Page::Launching | Page::Crash) {
             return;
         }

@@ -210,6 +210,7 @@ const LOOK_DRIFT: u32 = 5320;
 const LOOK_FOLDER: u32 = 5321;
 const LOOK_TIPS: u32 = 5322;
 const LOOK_PAGE: u32 = 5323;
+const BANNER_NEXT: u32 = 5324;
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -535,6 +536,8 @@ pub struct AppState {
     preset_shown: Option<usize>,
     preset_rays: Option<bool>,
     preset_compare: bool,
+    /// Which of the lines on Home is shown.
+    banner_at: usize,
     /// The version shown on the right of its page.
     version_shown: usize,
     last_session: options::LastSession,
@@ -630,7 +633,10 @@ impl AppState {
         let root = core::resolved_root(root)?;
         let changes = core::changelog::installed(&root);
         let last_session = options::LastSession::read(&root);
-        let slides = scenery::slide_files(&root);
+        let slides = match std::env::var_os("LARP_SMOKE_SLIDES").filter(|_| smoke) {
+            Some(other) => scenery::slide_files(Path::new(&other)),
+            None => scenery::slide_files(&root),
+        };
         let last_slide = fs::read_to_string(root.join(scenery::LAST)).ok();
         #[cfg(windows)]
         let (verified, probe) = match nv_heap::open(&root) {
@@ -800,6 +806,7 @@ impl AppState {
             preset_shown: None,
             preset_rays: None,
             preset_compare: false,
+            banner_at: 0,
             version_shown: 0,
             last_session,
             tip: (0, 0.),
@@ -1718,6 +1725,10 @@ impl AppState {
                 && section != current
                 && !(current == Section::Advanced && section == Section::Raw)
             {
+                continue;
+            }
+            // Opened, the raw settings are a page of their own.
+            if query.is_empty() && self.raw_tweaks && current == Section::Advanced && section == Section::Advanced {
                 continue;
             }
             let matched = ROWS
@@ -3088,9 +3099,12 @@ impl AppState {
             return Ok(Action::None);
         }
         match id {
-            NAV..=29 => self.goto(PAGES[(id - NAV) as usize]),
+            NAV..=29 => {
+                self.raw_tweaks = false;
+                self.goto(PAGES[(id - NAV) as usize])
+            }
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS | TOP_ACHIEVEMENTS => self.goto(Achievements),
-            VERSION_LIST..=LOOK_PAGE | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
+            VERSION_LIST..=BANNER_NEXT | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {
@@ -3243,24 +3257,7 @@ impl AppState {
                 }
             }
             BEER_RR => self.toggle_beer_rr()?,
-            HOME_MODS_PILL => {
-                if self.cfg.mods.clean_launch || self.mod_inv.mods_active(false) {
-                    let next = !self.cfg.mods.clean_launch;
-                    self.save_now(
-                        if next {
-                            "Clean Session ON · Mods bypassed"
-                        } else {
-                            "Clean Session OFF · Mods enabled"
-                        },
-                        |c| {
-                            c.mods.clean_launch = next;
-                            Ok(())
-                        },
-                    )?;
-                } else {
-                    self.goto(Mods);
-                }
-            }
+            HOME_MODS_PILL => self.goto(Mods),
             MOD_CLEAN_LAUNCH => {
                 let next = !self.cfg.mods.clean_launch;
                 self.save_now(
@@ -4146,6 +4143,12 @@ impl AppState {
             Some(n) => {
                 self.focus = ids[n];
                 self.reveal = true;
+                true
+            }
+            // Past the last setting: the card at the page's end, if it has one.
+            None if key == 40 && self.scroll < self.scroll_max && matches!(self.page, Page::Experimental | Page::PreLaunch) => {
+                self.scroll = self.scroll_max;
+                self.focus = if self.page == Page::PreLaunch { UPDATE_CHECK } else { LARGE_PAGES };
                 true
             }
             None => false,
