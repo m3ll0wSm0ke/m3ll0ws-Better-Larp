@@ -156,6 +156,10 @@ pub(super) fn toggle_first_person(s: &mut State) {
 /// session only so tapping a pad shortcut never writes `first_person = true`
 /// into `lmb.toml` / `settings.ini` for the next launch.
 pub(super) fn toggle_first_person_session(s: &mut State) {
+    first_person_session(s, !crate::firstperson::on());
+}
+
+pub(super) fn first_person_session(s: &mut State, on: bool) {
     let Some(o) = first_person_opt(s) else {
         return;
     };
@@ -163,9 +167,9 @@ pub(super) fn toggle_first_person_session(s: &mut State) {
         return;
     }
     let was = s.opts[o].text(s.opts[o].wanted);
-    let to = Some(usize::from(!crate::firstperson::on()));
+    let to = Some(usize::from(on));
     let _ = apply_pick(s, o, to);
-    println!("settings       pad: {} {} -> {}, session only (not written)", s.opts[o].def.key, was, s.opts[o].text(to));
+    println!("settings       camera: {} {} -> {}, session only (not written)", s.opts[o].def.key, was, s.opts[o].text(to));
 }
 
 pub(super) fn apply_pick(s: &mut State, o: usize, to: Pick) -> When {

@@ -2136,6 +2136,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        distances_at: [0xac, 0xb4],
+        second_distance_at: 0xd0,
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
@@ -2645,6 +2647,10 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    /// The two camera distances the camera button steps (u32: 0, 1, 2), and the byte that is 1
+    /// while the second is in force, as the title's own getter reads them (title+0x50A0BF0).
+    pub distances_at: [usize; 2],
+    pub second_distance_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

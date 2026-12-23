@@ -926,6 +926,8 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    /// The camera button over all pads and keys (`crate::firstperson`).
+    camera_button: crate::firstperson::Button,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -984,6 +986,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                camera_button: Default::default(),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1140,6 +1143,9 @@ impl Hub {
             if pad_camera::poll(camera_bind, connections, raw_pads, &mut pads, grips, in_play) {
                 crate::settings::toggle_first_person_session();
             }
+        }
+        if let Some(on) = crate::firstperson::switched() {
+            crate::settings::first_person_session(on);
         }
         #[cfg(windows)]
         mouse::refresh_overlay_cursor();
@@ -1354,6 +1360,7 @@ impl State {
                 self.update(devices, slot, None, now, &mut events);
             }
         }
+        let mut pressed = 0;
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             let Some(pad) = pad else { continue };
             let pad = if slot < PADS && !isolated {
@@ -1375,8 +1382,10 @@ impl State {
                 let keys = self.taps[slot].poll(typed, capture, now);
                 with_keys(pad, &keys)
             };
+            pressed |= pad.buttons;
             self.update(devices, slot, Some(Value::Pad(pad)), now, &mut events);
         }
+        self.camera_button.poll(pressed & VIEW != 0, pressed == VIEW, now / 1_000);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         let mut enumerated = Vec::new();
         for registration in self.pending.drain(..) {
@@ -2630,6 +2639,7 @@ mod bench_lock_tests {
     fn isolated_poll_quarantines_hotplugged_slots_held_buttons_and_keys_while_normal_play_passes() {
         let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
         let mut state = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -2701,6 +2711,7 @@ mod bench_lock_tests {
         // Pre-3D-world menu accept (`menu_enter = true`) allows ONLY pad A on slot 0
         // while keeping slots 1..3, keyboard device, and fallback pad hermetically sealed.
         let mut menu_state = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -2735,6 +2746,7 @@ mod bench_lock_tests {
         let _guard = MIXED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
         let mut state = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -2862,6 +2874,7 @@ mod bench_lock_tests {
 
         let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
         let mut state = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -2958,6 +2971,7 @@ mod bench_lock_tests {
 
         let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
         let mut state = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -3097,6 +3111,7 @@ mod bench_lock_tests {
         // 1. Standard non-TrueKeys session with M&K ON: #48 strips virtual-pad keys (E, Tab, F)
         //    from the title keyboard while keeping movement (W).
         let mut stock = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -3115,6 +3130,7 @@ mod bench_lock_tests {
         // 2. TrueKeys active with M&K ON (default v0.5.0-compatible setup, #117):
         //    ZERO keys are stripped from the title keyboard (W, E, Tab, F all pass through).
         let mut tk_on = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
@@ -3133,6 +3149,7 @@ mod bench_lock_tests {
         // 3. TrueKeys active with M&K OFF (`Enabled = 0` / F10 disabled, #117a):
         //    Virtual pad stays completely neutral AND all keys pass unstripped to title keyboard.
         let mut tk_off = State {
+            camera_button: Default::default(),
             mapped: true,
             taps: Default::default(),
             slots: Default::default(),
