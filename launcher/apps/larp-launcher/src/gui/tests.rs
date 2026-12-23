@@ -3278,3 +3278,51 @@ fn a_controller_alone_opens_picks_and_closes_lists() -> Result<()> {
     assert!(tried >= 2, "lists tried on {tried} pages");
     Ok(())
 }
+
+/// The holiday look (owner, 2026-12-23): snow and lights on December 24, none in June; fireworks on New Year's night,
+/// only for a launcher that was open before twelve.
+#[test]
+fn the_holiday_look_follows_the_date() -> Result<()> {
+    use super::holiday::Local;
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.smoke = false; // motion as on a player's PC
+    frame(&mut a)?;
+    assert!(!a.holiday_live, "June: nothing");
+    let quads = a.packet.quads().len();
+    a.holiday.clock = Some(Local { year: 2026, month: 12, day: 24, hour: 20, minute: 0, second: 0 });
+    for _ in 0..3 {
+        frame(&mut a)?;
+    }
+    assert!(a.holiday_live, "December 24: snow and lights move");
+    assert!(a.packet.quads().len() > quads + 300, "snow and lights are drawn");
+    shot(&a, "holiday_home.png")?;
+    click(&mut a, NAV + 9)?; // Multiplayer
+    frame(&mut a)?;
+    shot(&a, "holiday_multiplayer.png")?;
+    // Behind another window: drawn, but still.
+    a.in_front = false;
+    frame(&mut a)?;
+    assert!(!a.holiday_live);
+    a.in_front = true;
+    // New Year's Eve, then twelve: the fireworks.
+    a.goto(Page::Home);
+    a.holiday.clock = Some(Local { year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 58 });
+    frame(&mut a)?;
+    a.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 1 });
+    frame(&mut a)?;
+    assert!(a.holiday_live, "twelve: the show plays");
+    for (n, ago) in [(1, 2.4), (2, 5.0), (3, 9.0), (4, 15.5), (5, 26.2), (6, 27.4)] {
+        // The clock now, not when the loop began: drawing a picture takes seconds in a debug build.
+        a.holiday.begin_show(a.now() - ago, 2027);
+        frame(&mut a)?;
+        shot(&a, &format!("holiday_fireworks_{n}.png"))?;
+    }
+    // A launcher opened after twelve: no show, and after the season nothing.
+    let mut b = app(&d.path().join("b"))?;
+    b.smoke = false;
+    b.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 5 });
+    frame(&mut b)?;
+    assert!(!b.holiday_live);
+    Ok(())
+}

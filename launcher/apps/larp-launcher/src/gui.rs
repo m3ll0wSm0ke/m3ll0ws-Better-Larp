@@ -37,6 +37,7 @@ mod achievements_view;
 mod beer_rr;
 mod chrome;
 mod front;
+pub(crate) mod holiday;
 #[cfg(windows)]
 mod desktop;
 mod launching;
@@ -561,6 +562,9 @@ pub struct AppState {
     springs: std::collections::HashMap<u32, Spring>,
     pub animate: bool,
     pub os_reduce: bool,
+    /// Snow, lights and New Year's fireworks by the date (holiday.rs); whether they move, for the next frame.
+    pub(crate) holiday: holiday::Holiday,
+    pub holiday_live: bool,
 }
 
 #[cfg(not(windows))]
@@ -824,6 +828,8 @@ impl AppState {
             resampled: true,
             springs: Default::default(),
             animate: false,
+            holiday: Default::default(),
+            holiday_live: false,
             os_reduce: false,
         };
         s.check_game_owner();
@@ -2023,7 +2029,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.holiday_live || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
     }
     fn start(
         &mut self,

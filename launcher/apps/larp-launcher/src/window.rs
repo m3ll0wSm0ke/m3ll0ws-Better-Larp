@@ -1389,6 +1389,10 @@ fn interact(root: &Path) -> Result<()> {
             if v.app.tip_due {
                 wait = wait.min(60);
             }
+            if visible && v.app.holiday_live {
+                // Snow and lights at 30 fps: smooth, and light on the PC.
+                wait = wait.min(33);
+            }
             wait = wait.min(750);
             if active {
                 wait = wait.min(
