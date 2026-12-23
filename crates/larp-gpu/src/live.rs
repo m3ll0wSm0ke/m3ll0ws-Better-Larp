@@ -29,8 +29,10 @@ pub(crate) static REFLEX_GUARD: Live = Live::new("LARP_REFLEX_GUARD", false);
 /// Tests of `larp_hle`'s sound device filter in the running game: a controller seems to drop, through the filter and past it.
 pub static SOUND_DROP_TEST: Live = Live::new("LARP_SOUND_DROP_TEST", false);
 pub static SOUND_DROP_DIRECT: Live = Live::new("LARP_SOUND_DROP_DIRECT", false);
-static ALL: [&Live; 9] =
-    [&SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &REFLEX_GUARD, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
+/// With `LARP_TUPDATE_JOB_TRACE=1`: each time it goes on, the update jobs' rolling trace is saved as it stands (`apps/larp` `tupdate_trace`).
+pub static JOB_TRACE_SAVE: Live = Live::new("LARP_TUPDATE_SAVE", false);
+static ALL: [&Live; 10] =
+    [&JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &REFLEX_GUARD, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
