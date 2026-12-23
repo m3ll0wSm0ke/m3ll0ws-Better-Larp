@@ -45,6 +45,13 @@ pub extern "C" fn LarpMenuHoldInput(on: u32) {
     let _ = catch_unwind(|| ingame::hold_input(on != 0));
 }
 
+/// Whole wheel notches turned over a mod's menu since the last call (away from the player positive). While a mod
+/// holds the input the engine gives it Windows' cursor and keeps the game's clicks: the wheel only comes here.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpMenuWheel() -> i32 {
+    catch_unwind(larp_hle::modules::gameinput::mouse::take_mod_menu_wheel).unwrap_or(0)
+}
+
 /// 1 when F10 or Start+Select was pressed since the last call.
 #[unsafe(no_mangle)]
 pub extern "C" fn LarpMenuAsked() -> u32 {
