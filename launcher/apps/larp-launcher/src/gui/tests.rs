@@ -3107,7 +3107,7 @@ fn every_new_page_works_with_keys_or_a_controller_alone() -> Result<()> {
     a.hw.gpu_arch = Some("ampere".into());
     a.hw.dedicated_mib = Some(8192);
     a.hw.ram_mib = 32 << 10;
-    for page in [Page::Home, Page::Presets, Page::Health, Page::Look, Page::Versions, Page::Tools, Page::Graphics] {
+    for page in [Page::Home, Page::Presets, Page::Health, Page::Look, Page::Versions, Page::Tools] {
         a.goto(page);
         frame(&mut a)?;
         // Tab reaches everything that can be pressed and comes round again, and what is focused is on the page.
@@ -3120,6 +3120,24 @@ fn every_new_page_works_with_keys_or_a_controller_alone() -> Result<()> {
             seen.insert(a.focus);
         }
         let missed: Vec<_> = ids.difference(&seen).collect();
+        assert!(missed.is_empty(), "{page:?}: {missed:?} cannot be reached");
+    }
+    // The settings, longer than the page: down goes through every one, and each is then on the page.
+    for page in [Page::Graphics, Page::Display, Page::Controls, Page::Overlay, Page::Experimental, Page::PreLaunch] {
+        a.goto(page);
+        a.springs.clear();
+        frame(&mut a)?;
+        let rows: std::collections::BTreeSet<u32> =
+            a.items().iter().filter_map(|i| if let Item::Row(i) = i { Some(ROW + *i as u32) } else { None }).collect();
+        let mut seen = std::collections::BTreeSet::from([a.focus]);
+        for _ in 0..rows.len() + 12 {
+            a.input(Input::Pad(2))?;
+            a.springs.remove(&902);
+            frame(&mut a)?;
+            assert!(a.hits.iter().any(|h| h.node == a.focus), "{page:?}: focus {} is not on the page", a.focus);
+            seen.insert(a.focus);
+        }
+        let missed: Vec<_> = rows.difference(&seen).collect();
         assert!(missed.is_empty(), "{page:?}: {missed:?} cannot be reached");
     }
     // A controller alone picks Series S with better ray tracing and uses it.
