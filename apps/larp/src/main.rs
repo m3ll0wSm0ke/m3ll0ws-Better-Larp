@@ -37,6 +37,7 @@ mod shader_cert;
 mod bench_route;
 mod route_record;
 mod spawn_spot;
+mod a1split;
 mod subrender;
 mod thread_policy;
 mod title_opt;
