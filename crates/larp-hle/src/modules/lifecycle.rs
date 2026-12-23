@@ -518,6 +518,8 @@ fn end() {
     super::gameinput::shutdown();
     // A DLSS 5 start under way did not stop the game: the next run tries DLSS 5 again.
     larp_gpu::nr::closing();
+    // A debounced edit on the game's own Settings screen is written first.
+    crate::native_settings::flush_staged_reset();
     // Stop live settings inbox poller and flush any coalesced settings writes before terminating.
     crate::settings::inbox::stop();
     if let Err(error) = crate::settings::lmb_config::flush_lmb_writes_sync() {
