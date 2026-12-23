@@ -767,8 +767,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Feeds the raw reflection signal into DLSS Ray Reconstruction.",
-            "Requires DLSS Ray Reconstruction and a restart.",
+            "Cleaner, sharper ray-traced reflections. Needs an RTX card.",
+            "Also turns on DLSS and Ray Reconstruction.",
         ],
     },
     SettingSpec {
