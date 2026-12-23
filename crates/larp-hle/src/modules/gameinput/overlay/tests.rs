@@ -194,7 +194,9 @@ fn the_controls_toggle_turns_the_chord_on_and_off_live() {
     let t = g.tap(t, 0, B);
     assert!(!g.open());
 
-    assert_eq!(g.game_buttons(t, MENU), MENU, "solo Start passes immediately with 0 ms lag even with chord on");
+    assert_eq!(g.game_buttons(t, MENU), 0, "a lone Start waits a moment for Select");
+    assert_eq!(g.game_buttons(t + 0.05, 0), MENU, "and is the game's when let go");
+    let t = t + 0.1;
     assert_eq!(g.game_buttons(t + 0.05, 0), 0);
     assert_eq!(g.game_buttons(t + 0.1, MENU | VIEW), 0, "simultaneous Start+Select suppresses both buttons");
     assert!(g.open(), "Start+Select opens the sheet without a restart");
@@ -228,11 +230,18 @@ fn start_held_while_the_chord_is_turned_off_is_released_and_never_sticks() {
 }
 
 #[test]
-fn a_lone_start_while_playing_passes_immediately_and_select_replays_after_window() {
+fn a_lone_start_or_select_reaches_the_game_at_its_release_or_after_its_window() {
     let mut g = Game::new(GamePauseState::Playing, true);
-    assert_eq!(g.game_buttons(1.00, MENU), MENU, "solo Start reaches the game on the exact same poll");
-    assert_eq!(g.game_buttons(1.10, MENU), MENU, "and stays held while held");
-    assert_eq!(g.game_buttons(1.20, 0), 0, "released with the button");
+    assert_eq!(g.game_buttons(1.00, MENU), 0, "Start waits up to 150 ms for Select");
+    assert_eq!(g.game_buttons(1.14, MENU), 0);
+    assert_eq!(g.game_buttons(1.16, MENU), MENU, "then it is the game's");
+    assert_eq!(g.game_buttons(1.30, MENU), MENU, "and stays held while held");
+    assert_eq!(g.game_buttons(1.40, 0), 0, "released with the button");
+
+    assert_eq!(g.game_buttons(1.50, MENU), 0);
+    assert_eq!(g.game_buttons(1.56, 0), MENU, "a quick Start tap is the game's when let go");
+    assert_eq!(g.game_buttons(1.60, 0), MENU, "long enough for a frame of the game to see it");
+    assert_eq!(g.game_buttons(1.63, 0), 0, "and is not left held");
 
     assert_eq!(g.game_buttons(2.00, VIEW), 0, "Select waits up to 80 ms for Start");
     assert_eq!(g.game_buttons(2.05, VIEW), 0);
@@ -317,7 +326,7 @@ fn a_second_pad_dropping_out_keeps_the_first_pads_select_waiting_and_then_delive
     assert_eq!(g.poll_pads(2.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0));
     assert_eq!(g.poll_pads(2.02, &[Some(VIEW), None], &[]).0[0], Some(0));
     assert_eq!(g.poll_pads(2.05, &[Some(0), None], &[]).0[0], Some(VIEW), "a tap is replayed to the pad that made it");
-    assert_eq!(g.poll_pads(2.10, &[Some(0), None], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(2.11, &[Some(0), None], &[]).0[0], Some(0));
     assert!(!g.open());
 }
 
@@ -393,4 +402,18 @@ fn f2_opens_the_sheet_when_no_mod_draws_the_menu_and_is_the_mods_key_when_one_do
     let (_, keys) = g.poll(2.0, 0, &[0x71]);
     assert_eq!(keys, [0x71]);
     assert!(!g.open());
+}
+
+#[test]
+fn start_a_moment_before_select_never_reaches_the_game() {
+    // Owner, 2026-12-23: opening our menu sometimes paused the game as well.
+    for gap in [0.002, 0.03, 0.08, 0.14] {
+        let mut g = Game::new(GamePauseState::Playing, true);
+        assert_eq!(g.game_buttons(1.0, MENU), 0);
+        assert_eq!(g.game_buttons(1.0 + gap, MENU | VIEW), 0, "{gap}");
+        assert!(g.open(), "{gap}: our menu is open");
+        assert_eq!(g.game_buttons(1.2, MENU), 0);
+        assert_eq!(g.game_buttons(1.3, 0), 0);
+        assert_eq!(g.game_buttons(1.4, 0), 0);
+    }
 }

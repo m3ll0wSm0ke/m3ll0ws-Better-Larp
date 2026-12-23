@@ -1244,6 +1244,9 @@ fn interact(root: &Path) -> Result<()> {
     QUEUE.with_borrow_mut(VecDeque::clear);
     let surface = Surface::new(false)?;
     let hwnd = surface.hwnd;
+    // From the first frame on, so that no ready picture is made for a window that needs none.
+    let on_card = surface.tier < 2;
+    (app.on_card, app.slides.on_card, app.weak_card) = (on_card, on_card, surface.tier == 1);
     let state = Rc::new(RefCell::new(View {
         app,
         surface,

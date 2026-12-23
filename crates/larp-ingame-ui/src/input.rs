@@ -3,6 +3,14 @@ use larp_ui::primitives::Stamp;
 use crate::host::GamePauseState;
 
 pub const CHORD_WINDOW_S: f64 = 0.080;
+/// How long Start alone waits for Select while the game is played. m3ll0w's Better Larp (owner, 2026-12-23): passed on
+/// at once, a Start that came a hair before Select also opened the game's pause menu under ours. A tap goes to the
+/// game when it is let go, so only a held Start waits this long.
+pub const START_WINDOW_S: f64 = 0.150;
+
+fn chord_window(first: PadButton) -> f64 {
+    if first == PadButton::Start { START_WINDOW_S } else { CHORD_WINDOW_S }
+}
 pub const REPEAT_DELAY_S: f64 = 0.320;
 pub const REPEAT_SLOW_S: f64 = 0.095;
 pub const REPEAT_FAST_S: f64 = 0.045;
@@ -808,8 +816,8 @@ impl InputController {
         let chord = match button {
             // Holding Select and pressing Start triggers the chord at any hold duration.
             PadButton::Start => partner_t.is_some(),
-            // Pressing Select shortly after Start still triggers if within CHORD_WINDOW_S.
-            PadButton::Select => partner_t.is_some_and(|p| t - p <= CHORD_WINDOW_S),
+            // Pressing Select shortly after Start still triggers if within START_WINDOW_S.
+            PadButton::Select => partner_t.is_some_and(|p| t - p <= START_WINDOW_S),
             _ => false,
         };
         if ctx.sheet_open {
@@ -829,10 +837,10 @@ impl InputController {
             }
             return (Verdict::Pass, replays);
         }
-        // Reclaim a pending partner (Select pressed simultaneously or <= CHORD_WINDOW_S ago)
+        // Reclaim a pending partner (pressed simultaneously or within its window)
         // so neither button leaks to the game.
         if let Some(p) = self.pending {
-            if p.button == partner && t - p.t <= CHORD_WINDOW_S {
+            if p.button == partner && t - p.t <= chord_window(partner) {
                 self.pending = None;
                 self.pads.claim(partner.index(), Verdict::Consume);
                 out.push(Action::ToggleSheet);
@@ -846,12 +854,8 @@ impl InputController {
             out.push(Action::ToggleSheet);
             return (Verdict::Consume, replays);
         }
-        // Never defer solo Start: pass straight to the title with 0 ms latency.
-        if button == PadButton::Start {
-            return (Verdict::Pass, self.flush_pending());
-        }
-        // Solo Select defers briefly (<= CHORD_WINDOW_S = 80 ms) so simultaneous Start+Select
-        // or Select+Start suppresses both buttons cleanly.
+        // Either button alone waits briefly for the other (`chord_window`), so that Start+Select, in whichever order,
+        // gives the game neither of them.
         let replays = self.flush_pending();
         self.pending = Some(Pending { button, family, t });
         (Verdict::Defer, replays)
@@ -872,7 +876,7 @@ impl InputController {
 
     pub fn tick(&mut self, t: f64, ctx: RouteCtx) -> (Actions, Replays) {
         let mut out = Actions::default();
-        let replays = if self.pending.is_some_and(|p| t - p.t > CHORD_WINDOW_S) {
+        let replays = if self.pending.is_some_and(|p| t - p.t > chord_window(p.button)) {
             self.flush_pending()
         } else {
             Replays::default()
@@ -897,7 +901,7 @@ impl InputController {
     }
 
     pub fn pending_deadline(&self) -> Option<f64> {
-        self.pending.map(|p| p.t + CHORD_WINDOW_S)
+        self.pending.map(|p| p.t + chord_window(p.button))
     }
 }
 
@@ -968,22 +972,46 @@ mod tests {
     }
 
     #[test]
-    fn solo_start_passes_with_zero_deferral_while_pad_chord_stays_on_by_default() {
+    fn solo_start_reaches_the_game_at_its_release_or_after_a_moment_and_at_once_in_the_pause_menu() {
         let defaults = crate::settings::Settings::defaults();
         assert!(
             defaults.is_on(crate::settings::SettingId::PadChord),
             "PadChord stays ON by default for Start+Select"
         );
-        for ctx in [PLAYING, PAUSED] {
+        // A tap: at its release.
+        let mut c = InputController::new();
+        let (r, a) = c.route(pad(1.0, PadButton::Start, true), PLAYING);
+        assert_eq!((r.verdict, toggles(&a)), (Verdict::Defer, 0));
+        let (r, _) = c.route(pad(1.06, PadButton::Start, false), PLAYING);
+        assert_eq!((r.verdict, replayed(&r.replays)), (Verdict::Pass, vec![PadButton::Start]));
+        assert!(!c.game_holds_anything());
+        // Held: after its window, once.
+        let mut c = InputController::new();
+        c.route(pad(1.0, PadButton::Start, true), PLAYING);
+        assert!(c.tick(1.149, PLAYING).1.is_empty());
+        assert_eq!(replayed(&c.tick(1.151, PLAYING).1), [PadButton::Start]);
+        assert!(c.tick(1.3, PLAYING).1.is_empty());
+        assert_eq!(verdict(&mut c, pad(1.4, PadButton::Start, false), PLAYING), Verdict::Pass);
+        assert!(!c.game_holds_anything());
+        // In the game's own pause menu nothing waits.
+        let mut c = InputController::new();
+        let (r, a) = c.route(pad(1.0, PadButton::Start, true), PAUSED);
+        assert_eq!((r.verdict, toggles(&a), c.pending_deadline()), (Verdict::Pass, 0, None));
+    }
+
+    #[test]
+    fn start_a_moment_before_select_opens_our_menu_and_never_the_games_pause_menu() {
+        for dt in [0.0, 0.016, 0.05, 0.1, 0.149] {
             let mut c = InputController::new();
-            let (r, a) = c.route(pad(1.0, PadButton::Start, true), ctx);
-            assert_eq!(r.verdict, Verdict::Pass, "{ctx:?}: solo Start must never defer");
-            assert!(r.replays.is_empty());
-            assert_eq!(toggles(&a), 0);
-            assert_eq!(c.pending_deadline(), None);
-            let (r_rel, _) = c.route(pad(1.05, PadButton::Start, false), ctx);
-            assert_eq!(r_rel.verdict, Verdict::Pass);
-            assert!(r_rel.replays.is_empty());
+            assert_eq!(verdict(&mut c, pad(1.0, PadButton::Start, true), PLAYING), Verdict::Defer);
+            assert!(c.tick(1.0 + dt, PLAYING).1.is_empty(), "{dt}");
+            let (r, a) = c.route(pad(1.0 + dt, PadButton::Select, true), PLAYING);
+            assert_eq!((r.verdict, toggles(&a)), (Verdict::Consume, 1), "{dt}");
+            assert!(r.replays.is_empty(), "{dt}: the game hears neither button");
+            assert!(c.tick(2.0, OPEN).1.is_empty());
+            for b in [PadButton::Start, PadButton::Select] {
+                assert_eq!(verdict(&mut c, pad(2.1, b, false), OPEN), Verdict::Consume);
+            }
             assert!(!c.game_holds_anything());
         }
     }
@@ -1039,14 +1067,12 @@ mod tests {
 
     #[test]
     fn a_late_partner_after_release_is_two_native_presses_not_a_chord() {
-        // Start pressed alone passes immediately; Select arriving after CHORD_WINDOW_S defers alone.
+        // Start alone goes to the game after its window; Select arriving later waits alone.
         let mut c = InputController::new();
-        assert_eq!(
-            verdict(&mut c, pad(1.0, PadButton::Start, true), PLAYING),
-            Verdict::Pass
-        );
+        c.route(pad(1.0, PadButton::Start, true), PLAYING);
+        assert_eq!(replayed(&c.tick(1.151, PLAYING).1), [PadButton::Start]);
         assert_eq!(c.pad_owner(PadButton::Start), Some(Owner::Game));
-        let (r, a) = c.route(pad(1.081, PadButton::Select, true), PLAYING);
+        let (r, a) = c.route(pad(1.2, PadButton::Select, true), PLAYING);
         assert_eq!(r.verdict, Verdict::Defer);
         assert_eq!(toggles(&a), 0);
 
@@ -1062,7 +1088,7 @@ mod tests {
         assert_eq!(replayed(&r), [PadButton::Select]);
         assert_eq!(verdict(&mut c, pad(1.082, PadButton::Select, false), PLAYING), Verdict::Pass);
         let (r, a) = c.route(pad(1.085, PadButton::Start, true), PLAYING);
-        assert_eq!(r.verdict, Verdict::Pass);
+        assert_eq!(r.verdict, Verdict::Defer);
         assert_eq!(toggles(&a), 0);
     }
 
@@ -1092,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_lone_taps_deliver_start_immediately_and_replay_select_once() {
+    fn repeated_lone_taps_deliver_each_button_once() {
         let mut c = InputController::new();
         let mut t = 0.0;
         let mut downs = 0;
@@ -1103,13 +1129,8 @@ mod tests {
                 PadButton::Select
             };
             let (r, _) = c.route(pad(t, b, true), PLAYING);
-            if b == PadButton::Start {
-                assert_eq!(r.verdict, Verdict::Pass);
-                downs += 1;
-            } else {
-                assert_eq!(r.verdict, Verdict::Defer);
-                downs += r.replays.as_slice().len();
-            }
+            assert_eq!(r.verdict, Verdict::Defer);
+            downs += r.replays.as_slice().len();
             t += 0.3;
             let (_, rep) = c.tick(t, PLAYING);
             downs += rep.as_slice().len();

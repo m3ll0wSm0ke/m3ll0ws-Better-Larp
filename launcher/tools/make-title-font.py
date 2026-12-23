@@ -160,7 +160,13 @@ def font(art):
         names += struct.pack('>HHHHHH', 3, 1, 0x409, i, len(b), len(text))
         text += b
     head = struct.pack('>IIIIHHQQhhhhHHhhh', 0x10000, 0x10000, 0, 0x5F0F3CF5, 3, EM, 0, 0, 0, 0, 700, 800, 0, 8, 2, 1, 0)
+    # Windows' own text drawing wants these two as well.
+    chars = [c for c, _ in codes]
+    os2 = struct.pack('>HhHHHhhhhhhhhhhh10sIIII4sHHHhhhHH', 0, 700, 900, 5, 0, 700, 650, 0, 140, 700, 650, 0, 480, 50, 300, 0,
+                      b'\0' * 10, 1, 0, 0, 0, b'M3LW', 0x40, min(chars), max(chars), 820, -120, 0, 900, 200)
+    post = struct.pack('>IIhhIIIII', 0x30000, 0, -100, 50, 0, 0, 0, 0, 0)
     tables = sorted([
+        table(b'OS/2', os2), table(b'post', post),
         table(b'cmap', cmap), table(b'glyf', glyf), table(b'head', head), table(b'hmtx', hmtx),
         table(b'hhea', struct.pack('>IhhhHhhhhhhhhhhhH', 0x10000, 820, -120, 0, 700, 0, 0, 700, 1, 0, 0, 0, 0, 0, 0, 0, len(order))),
         table(b'loca', struct.pack(f'>{len(loca)}I', *loca)),
