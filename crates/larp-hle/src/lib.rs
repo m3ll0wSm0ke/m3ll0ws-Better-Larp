@@ -44,9 +44,13 @@ pub mod runtime;
 pub mod scriptevents;
 pub mod mapmouse;
 pub mod native_pause;
+// The game's own Settings screen with the PC graphics rows (Larp More Better 0.7.0; 0.8.0 dropped it, owner
+// 2026-12-23 wants it back). LARP_NATIVE_SETTINGS=0 turns it off.
+pub mod native_settings;
 pub mod settings;
 pub mod spin_floor;
 pub mod water_order;
+pub mod ui_text;
 pub mod vehicle;
 
 pub use host::HostPolicy;

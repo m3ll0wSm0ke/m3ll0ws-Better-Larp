@@ -826,8 +826,10 @@ pub(crate) fn sync_menu_fg_pause() {
     use larp_ingame_ui::GamePauseState;
     let pause = pause_state();
     larp_gpu::qa_remote::set_pause_state(pause);
-    let in_menu = matches!(pause, GamePauseState::NativePauseMenu | GamePauseState::Frontend);
-    larp_gpu::slfg::set_menu_fg_pause(in_menu);
+    // The game's own Settings screen pauses it too, unless Live Preview shows the scene behind it.
+    let in_menu = matches!(pause, GamePauseState::NativePauseMenu | GamePauseState::Frontend)
+        || crate::native_settings::settings_open();
+    larp_gpu::slfg::set_menu_fg_pause(in_menu && !crate::native_settings::preview_active());
 }
 
 /// Whether any UI overlay, pause/shop menu, or weapon/item radial wheel is open.
