@@ -1257,6 +1257,8 @@ fn interact(root: &Path) -> Result<()> {
     VIEW.with_borrow_mut(|v| *v = Rc::downgrade(&state));
     let mut pad = 0u16;
     let mut next_pad = Instant::now();
+    // Controllers through the game's SDL3.dll (DualSense without Steam and the rest), XInput without it.
+    let pads = crate::pads::Pads::start(root);
     let mut repeat = next_pad;
     let mut dirty = true;
     unsafe {
@@ -1286,9 +1288,17 @@ fn interact(root: &Path) -> Result<()> {
                 v.app.in_front = active;
                 dirty = true;
             }
+            // The game takes the pads while it starts and runs: the launcher lets go of them then.
+            pads.want(active && !v.exit.closing() && !v.app.launch_hides());
             if active && now >= next_pad && !v.exit.closing() {
                 let mut input = XINPUT_STATE::default();
-                let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
+                let connected = match pads.read() {
+                    Some(s) => {
+                        (input.Gamepad.wButtons, input.Gamepad.sThumbLX, input.Gamepad.sThumbLY) = (s.buttons, s.left_x, s.left_y);
+                        true
+                    }
+                    None => (0..4).any(|i| XInputGetState(i, &mut input) == 0),
+                };
                 let b = if connected { buttons(&input) } else { 0 };
                 let mut pressed = b & !pad;
                 if b & 15 != pad & 15 {

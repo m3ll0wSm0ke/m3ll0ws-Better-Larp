@@ -4462,6 +4462,24 @@ impl AppState {
             return Ok(Action::None);
         }
         let i = ids.iter().position(|v| *v == self.focus);
+        // Buttons side by side in one item of a list (the MFG Unlocker's, a warning's fixes): up and down go from item
+        // to item, left and right from button to button (owner, 2026-12-23: everything with a controller).
+        if matches!(key, 37 | 39) {
+            let side: Vec<u32> = match self.focus {
+                MFG_DOWNLOAD | MFG_INSTALL | MFG_REMOVE => vec![MFG_DOWNLOAD, MFG_INSTALL, MFG_REMOVE],
+                f if (GUARD..CRASH).contains(&f) => (0..4).map(|k| GUARD + (f - GUARD) / 4 * 4 + k).collect(),
+                _ => vec![],
+            };
+            let side: Vec<u32> = side.into_iter().filter(|id| ids.contains(id)).collect();
+            if let Some(at) = side.iter().position(|id| *id == self.focus) {
+                let to = if key == 37 { at.checked_sub(1) } else { Some(at + 1).filter(|n| *n < side.len()) };
+                if let Some(to) = to {
+                    self.focus = side[to];
+                    self.reveal = true;
+                }
+                return Ok(Action::None);
+            }
+        }
         if i.is_some()
             && (key == 13
                 || key == 32

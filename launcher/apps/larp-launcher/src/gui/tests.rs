@@ -3169,3 +3169,61 @@ fn every_new_page_works_with_keys_or_a_controller_alone() -> Result<()> {
     assert_eq!(a.page, Page::Home, "B goes back");
     Ok(())
 }
+
+#[test]
+fn a_controller_alone_reaches_everything_on_every_page() -> Result<()> {
+    // Owner, 2026-12-23: every page, button, list and popup with a controller. A pad has no Tab: only the d-pad moves.
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 3060 Ti".into());
+    a.hw.gpu_arch = Some("ampere".into());
+    a.hw.dedicated_mib = Some(8192);
+    a.hw.ram_mib = 32 << 10;
+    let pages = [
+        Page::Home, Page::Graphics, Page::Display, Page::Controls, Page::Mods, Page::Tools, Page::Achievements, Page::Shader,
+        Page::Saves, Page::Snapshots, Page::Versions, Page::Overlay, Page::Multiplayer, Page::Experimental, Page::PreLaunch,
+        Page::Presets, Page::Health, Page::Look, Page::Setup(1), Page::Setup(2), Page::Setup(3), Page::Crash,
+    ];
+    let mut report = vec![];
+    for page in pages {
+        a.goto(page);
+        a.springs.clear();
+        frame(&mut a)?;
+        let mut ids: std::collections::BTreeSet<u32> = a.hits.iter().filter(|h| h.part != Part::Label).map(|h| h.node).collect();
+        if a.page.list() {
+            ids.extend(a.items().iter().filter_map(|i| if let Item::Row(i) = i { Some(ROW + *i as u32) } else { None }));
+        }
+        // A setting's choices side by side are the mouse's way to what left and right do on the setting: not counted.
+        ids.retain(|id| !(SEGMENT..SEGMENT_END).contains(id));
+        let mut seen = std::collections::BTreeSet::from([a.focus]);
+        for button in [2u16, 1] {
+            for _ in 0..ids.len() * 2 + 300 {
+                a.input(Input::Pad(button))?;
+                a.springs.remove(&902);
+                frame(&mut a)?;
+                seen.insert(a.focus);
+                if a.page != page {
+                    a.goto(page);
+                    frame(&mut a)?;
+                }
+            }
+        }
+        // Buttons side by side in one item: left and right from the one up and down stops on.
+        for (from, side) in [(MFG_DOWNLOAD, MFG_INSTALL), (MFG_INSTALL, MFG_REMOVE)] {
+            if seen.contains(&from) && ids.contains(&side) {
+                a.focus = from;
+                a.input(Input::Pad(8))?;
+                frame(&mut a)?;
+                seen.insert(a.focus);
+            }
+        }
+        let missed: Vec<_> = ids.difference(&seen).copied().collect();
+        if !missed.is_empty() {
+            report.push(format!("{page:?}: {missed:?}"));
+        }
+    }
+    assert!(report.is_empty(), "not reached with the d-pad:\n{}", report.join("\n"));
+    Ok(())
+}
+
