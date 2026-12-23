@@ -33,6 +33,8 @@ pub struct DisplayInfo {
 pub enum ToastKind {
     BootHint,
     AutoFixed,
+    /// A setting turned on another one it needs: that one.
+    AlsoOn(SettingId),
     Undone,
     SettingSaved(SettingId, When),
     BeerRrEnabled,

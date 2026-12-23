@@ -11,6 +11,7 @@ use larp_settings::{
     resolve::{Layers, resolve},
     store::Ini,
 };
+pub use pipeline::bring_needs;
 pub use pipeline::{
     beer_rr_active, beer_rr_requested, effective_pipeline, override_for, pipeline_features,
     pipeline_intent, rtx_capable, system_caps,

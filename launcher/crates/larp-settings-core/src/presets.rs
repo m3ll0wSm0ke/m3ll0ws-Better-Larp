@@ -53,15 +53,14 @@ impl std::error::Error for PresetError {}
 
 pub static BUILTIN_PRESETS: LazyLock<[Preset; 5]> = LazyLock::new(|| {
     [
-        builtin("ps5_pro", "series-x", "balanced", true, true, PS5_PRO_GAME),
-        builtin("series_x", "series-x", "quality", false, true, &[]),
-        builtin("series_s", "series-s", "balanced", false, false, &[]),
-        builtin("low_spec_8gb", "series-s", "quality", false, false, &[]),
+        builtin("ps5_pro", "series-x", "balanced", true, PS5_PRO_GAME),
+        builtin("series_x", "series-x", "quality", false, &[]),
+        builtin("series_s", "series-s", "balanced", false, &[]),
+        builtin("low_spec_8gb", "series-s", "quality", false, &[]),
         builtin(
             "high_end_pc",
             "series-x",
             "balanced",
-            true,
             true,
             HIGH_END_GAME,
         ),
@@ -88,7 +87,6 @@ fn builtin(
     console: &str,
     mode: &str,
     rr: bool,
-    boost: bool,
     game: &[(&'static str, &str)],
 ) -> Preset {
     let mut doc = LmbDoc::new();
@@ -102,10 +100,9 @@ fn builtin(
         ("fg_backend", "auto"),
         // m3ll0w's Better Larp: presets leave frame generation off; the player turns it on.
         ("fg_multiplier", "off"),
-        (
-            "latency_mode",
-            if boost { "reflex_boost" } else { "reflex" },
-        ),
+        // Off: smoother where the processor is the limit. DLSS frame generation brings
+        // Reflex by itself (`pipeline::resolve_pipeline`).
+        ("latency_mode", "off"),
         ("low_memory", if low_spec { "on" } else { "auto" }),
         ("ui_half", "default"),
         ("vram_limit", if low_spec { "85" } else { "off" }),
@@ -232,7 +229,16 @@ pub fn detect_active_preset<'a>(doc: &LmbDoc, presets: &'a [Preset]) -> &'a str 
                     let [section] = path.as_slice() else {
                         return false;
                     };
-                    let actual = doc.get(section, key);
+                    // A setting the file leaves out is its default: the plain defaults are a
+                    // preset too (Series X).
+                    let left_out = || {
+                        REGISTRY
+                            .iter()
+                            .find(|def| def.section == *section && def.key == key)
+                            .map(|def| LmbValue::from(def.default))
+                    };
+                    let actual = doc.get(section, key).cloned().or_else(left_out);
+                    let actual = actual.as_ref();
                     actual == Some(expected)
                         || actual.is_some_and(|actual| {
                             let expected = validated(section, key, expected);

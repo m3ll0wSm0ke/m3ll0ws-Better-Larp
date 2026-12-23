@@ -21,7 +21,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::ReduceMotion => Some(&Canon { section: "ui", key: "reduce_motion", tokens: &["off", "on"] }),
         SettingId::BootHint => Some(&Canon { section: "ui", key: "boot_hint", tokens: &["off", "on"] }),
         SettingId::PadChord => Some(&Canon { section: "ui", key: "pad_chord", tokens: &["off", "on"] }),
-        SettingId::FrameWarp => Some(&Canon { section: "graphics", key: "latency_mode", tokens: &["reflex", "frame_warp"] }),
+        SettingId::FrameWarp => Some(&Canon { section: "graphics", key: "latency_mode", tokens: &["off", "frame_warp"] }),
         SettingId::DlssNr => Some(&Canon { section: "graphics", key: "dlss_nr", tokens: &["off", "on"] }),
         SettingId::HdrPaperWhite => Some(&Canon { section: "display", key: "hdr_paper_white", tokens: &["80", "100", "120", "150", "180", "200", "203", "220", "250", "300", "350", "400", "450", "500"] }),
         SettingId::KbmEnabled => Some(&Canon { section: "controls", key: "kbm_enabled", tokens: &["off", "on"] }),

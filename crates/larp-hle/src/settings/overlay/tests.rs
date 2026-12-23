@@ -1066,7 +1066,8 @@ fn f10_edits_of_preset_settings_make_a_named_preset_custom_and_other_edits_keep_
         (SettingId::UpscaleQuality, 0),
         // m3ll0w's Better Larp: presets leave frame generation off, so turning it on is the edit.
         (SettingId::FrameGen, value::FG_2X),
-        (SettingId::Reflex, 0),
+        // Presets leave Reflex off, so turning it on is the edit.
+        (SettingId::Reflex, 1),
         (SettingId::RayReconstruction, value::ON),
         (SettingId::DlssPreset, 1),
         (SettingId::RtQuality, value::RT_MAX),
@@ -1422,7 +1423,8 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
     const FIRST_SAVED: u16 = 6;
     let dir = scratch("raw-templates");
     let cfg = dir.join("lmb.toml");
-    let original = "[meta]\nprofile = \"custom\"\n\n[graphics]\nupscaler = \"dlss\"\n";
+    // (Plain defaults are the Series X preset: one setting off them.)
+    let original = "[meta]\nprofile = \"custom\"\n\n[graphics]\nupscaler = \"dlss\"\nupscaler_mode = \"performance\"\n";
     std::fs::write(&cfg, original).unwrap();
     let mut mine = LmbDoc::default();
     apply_preset(&mut mine, &BUILTIN_PRESETS[2]);

@@ -25,7 +25,7 @@ macro_rules! tokens {
 
 tokens!(Upscaler, Dlss, Off => "off", Dlss => "dlss", Fsr => "fsr", DittoSr => "dittosr", Xess => "xess");
 tokens!(FgMultiplier, Off, Off => "off", X2 => "2x", X3 => "3x", X4 => "4x", X5 => "5x", X6 => "6x");
-tokens!(LatencyMode, Reflex, Off => "off", Reflex => "reflex", ReflexBoost => "reflex_boost", FrameWarp => "frame_warp");
+tokens!(LatencyMode, Off, Off => "off", Reflex => "reflex", ReflexBoost => "reflex_boost", FrameWarp => "frame_warp");
 tokens!(MfgUnlocker, Auto, Auto => "auto", Off => "off", On => "on");
 tokens!(DlssNrBuild, Auto, Auto => "auto", Fp8 => "fp8", Fp16 => "fp16");
 
@@ -360,7 +360,8 @@ pub fn resolve_pipeline_intent(
             set(
                 &mut effective,
                 LatencyMode,
-                setting(LatencyMode).default.into(),
+                // Frame Warp stands on Reflex: without the warp, plain Reflex is left.
+                "reflex".into(),
             );
         }
         overridden.insert("LARP_FRAME_WARP".to_owned());
@@ -643,6 +644,51 @@ pub fn apply_fix(intent: &mut PipelineIntent, fix: &FixPatch) {
         FixPatch::SetDlssNr(value) => intent.dlss_nr = value,
         FixPatch::SetHdr(value) => intent.hdr = value,
     }
+}
+
+/// What a setting that was just turned on needs beside it, in the order to turn it on: the
+/// launcher, the in-game menu and the controller's all ask here. `key` is the setting's key in
+/// `[graphics]`. Only switches on: nothing is ever turned off for another setting, and what an
+/// environment variable holds is left alone.
+pub fn needs(intent: &PipelineIntent, caps: &SystemCaps, key: &str) -> Vec<FixPatch> {
+    let turns_on = |fix: &FixPatch| match *fix {
+        FixPatch::SetUpscaler(value) => key != "upscaler" && value != Upscaler::Off,
+        FixPatch::SetRayReconstruction(on) => key != "ray_reconstruction" && on,
+        FixPatch::SetMfgUnlocker(value) => value != MfgUnlocker::Off,
+        FixPatch::SetLatencyMode(value) => value != LatencyMode::Off,
+        FixPatch::SetFgBackend(_)
+        | FixPatch::SetFgMultiplier(_)
+        | FixPatch::SetDlssNr(_)
+        | FixPatch::SetHdr(_) => false,
+    };
+    let mut intent = intent.clone();
+    let mut out = Vec::new();
+    while out.len() < 4 {
+        let pipeline = resolve_pipeline(&intent, caps);
+        let truth = match key {
+            "fg_multiplier" | "fg_backend" => &pipeline.frame_gen,
+            "ray_reconstruction" => &pipeline.ray_reconstruction,
+            "dlss_nr" => &pipeline.dlss5_nr,
+            _ => break,
+        };
+        let fix = match &truth.status {
+            FeatureStatus::Blocked { fix: Some(fix), .. } => Some(*fix),
+            FeatureStatus::Active | FeatureStatus::Adjusted { .. }
+                if key.starts_with("fg_")
+                    && intent.latency_mode == LatencyMode::Off
+                    && pipeline.latency.effective == LatencyMode::Reflex.as_str() =>
+            {
+                intent.fix(LATENCY, FixPatch::SetLatencyMode(LatencyMode::Reflex))
+            }
+            _ => None,
+        };
+        let Some(fix) = fix.filter(turns_on).filter(|fix| !out.contains(fix)) else {
+            break;
+        };
+        apply_fix(&mut intent, &fix);
+        out.push(fix);
+    }
+    out
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

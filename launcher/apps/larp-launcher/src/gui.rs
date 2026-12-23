@@ -832,6 +832,14 @@ impl AppState {
                 Err(e) => self.log(&format!("Shader check failed: {e:#}")),
             }
         }
+        // (Not without a settings file: a new one starts with the new default.)
+        if self.writable()
+            && self.cfg == self.saved
+            && self.root.join("lmb.toml").is_file()
+            && preset_library::adopt_reflex_off(&mut self.cfg)
+        {
+            self.save_quietly("Reflex is off by default from 2.0 on");
+        }
         self.reconcile_shader_cache();
         let dir = PathBuf::from(self.cfg.meta.game_dir.trim());
         if dir.is_absolute()
@@ -1427,6 +1435,13 @@ impl AppState {
         presets::detect_active_preset(&self.settings, &self.presets)
     }
     fn selected(&self) -> Option<usize> {
+        // A new installation has chosen none yet; its plain defaults only look like Series X.
+        if !self.cfg.meta.setup_done && self.settings.get("meta", "launcher_preset").is_none() {
+            let profile = self.cfg.meta.profile.trim().to_ascii_lowercase();
+            if matches!(profile.as_str(), "" | "auto" | "default") {
+                return None;
+            }
+        }
         let name = self.active_preset();
         self.presets.iter().position(|preset| preset.name == name)
     }
@@ -1676,7 +1691,14 @@ impl AppState {
                 frontier::canonicalize_addons(cfg);
             }
             row.set(cfg, v)
-        })
+        })?;
+        let caps = frontier::system_caps(&self.root, &self.hw, &self.cfg);
+        let mut also = None;
+        self.edit(&note, |cfg| also = frontier::bring_needs(cfg, &caps, row.key))?;
+        if let Some(also) = also {
+            self.note = format!("{note} · {also}");
+        }
+        Ok(())
     }
     fn row_activate(&mut self, i: usize, dir: i32, fraction: Option<f32>) -> Result<()> {
         ensure!(
