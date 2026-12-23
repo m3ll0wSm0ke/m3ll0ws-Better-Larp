@@ -254,6 +254,7 @@ impl Chain {
                 let hr = swap.Present(1, DXGI_PRESENT(0));
                 self.shown_in = began.elapsed();
                 hr.ok()?;
+                first_shown();
                 self.occluded = hr == DXGI_STATUS_OCCLUDED;
             }
             let (hits, mask) = self
@@ -359,6 +360,18 @@ fn character(unit: u16) {
         }
     })
 }
+/// Set once the first frame is on the window. Until then an erase paints the card's own colour
+/// (`scenery::before_first`, 0x17132b): Windows otherwise shows the new window white for half a second before the
+/// first frame (owner, 2026-12-23: nothing before the slides). After it, erasing stays off, so resizing never flickers.
+static FIRST_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn first_shown() {
+    FIRST_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The card's colour before the first frame, as Windows wants it (0x00BBGGRR).
+const BEFORE_FIRST: COLORREF = COLORREF(0x002b_1317);
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -518,7 +531,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 );
                 LRESULT(0)
             }
-            WM_ERASEBKGND => LRESULT(1),
+            WM_ERASEBKGND => {
+                if !FIRST_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut r = RECT::default();
+                    if GetClientRect(hwnd, &mut r).is_ok() {
+                        let brush = CreateSolidBrush(BEFORE_FIRST);
+                        let _ = FillRect(HDC(w.0 as _), &r, brush);
+                        let _ = DeleteObject(brush.into());
+                    }
+                }
+                LRESULT(1)
+            }
             WM_CLOSE => {
                 send(Event::Close);
                 LRESULT(0)
@@ -557,6 +580,7 @@ impl Surface {
                 lpszClassName: class,
                 lpfnWndProc: Some(proc),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hbrBackground: CreateSolidBrush(BEFORE_FIRST),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
@@ -776,6 +800,7 @@ impl Surface {
             );
             ReleaseDC(Some(self.hwnd), dc);
             ensure!(copied > 0, "DIB copy failed");
+            first_shown();
         }
         a.soft_publish();
         Ok(if capture {
