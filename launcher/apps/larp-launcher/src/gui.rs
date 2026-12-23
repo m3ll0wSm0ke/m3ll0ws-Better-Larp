@@ -795,7 +795,7 @@ impl AppState {
             seq: 0,
             backdrop: Image::new(0, 0),
             home_bg: false,
-            slides: scenery::Slides::new(slides, last_slide.as_deref(), unix_now() as u64 ^ std::process::id() as u64, || paint::drawn_dusk(320, 200)),
+            slides: scenery::Slides::new(slides, last_slide.as_deref(), unix_now() as u64 ^ std::process::id() as u64, scenery::before_first),
             scene: Default::default(),
             on_card: false,
             weak_card: false,
