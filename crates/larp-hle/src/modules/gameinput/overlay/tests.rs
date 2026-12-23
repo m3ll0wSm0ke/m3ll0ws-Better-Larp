@@ -248,6 +248,12 @@ fn a_lone_start_or_select_reaches_the_game_at_its_release_or_after_its_window() 
     assert_eq!(g.game_buttons(2.10, VIEW), VIEW, "Select is handed back once the 80 ms window passes");
     assert_eq!(g.game_buttons(2.20, 0), 0);
 
+    assert_eq!(g.game_buttons(2.50, VIEW), 0);
+    assert_eq!(g.game_buttons(2.584, VIEW), VIEW);
+    assert_eq!(g.game_buttons(2.59, 0), VIEW, "let go just after its wait: still down long enough for a frame to see it");
+    assert_eq!(g.game_buttons(2.63, 0), VIEW);
+    assert_eq!(g.game_buttons(2.65, 0), 0);
+
     assert_eq!(g.game_buttons(3.00, VIEW), 0);
     assert_eq!(g.game_buttons(3.04, 0), VIEW, "a quick Select tap is replayed immediately on release");
     assert_eq!(g.game_buttons(3.10, 0), 0, "and is not left held");
