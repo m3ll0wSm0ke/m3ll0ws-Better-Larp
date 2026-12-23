@@ -2,7 +2,12 @@
 Larp Launcher") and writes them as a small TrueType font, so that the title looks the same at every size.
 
 Only the letters that stand in the artwork; capitals and small letters are the same shape.
-Needs Python with Pillow and numpy. Usage: make-title-font.py <logo.png> <out.ttf> [<out2.ttf> ...]
+
+With --words <lettering.otf>, a few fixed holiday words are added, each drawn once with that lettering and kept as ONE
+shape at a private code (WORDS): "Happy New Year" and the years. They are fixed pictures of whole words, as the title
+is, never single letters to type with (owner, 2026-12-23: New Year's in the title's GTA lettering; Pricedown's free
+license covers fixed designs, not an alphabet in an app).
+Needs Python with Pillow and numpy. Usage: make-title-font.py <logo.png> [--words <lettering.otf>] <out.ttf> [...]
 """
 import struct
 import sys
@@ -15,6 +20,8 @@ CAP = 720  # a letter's height in units
 FINE = 8  # the artwork is enlarged this much before its edges are followed
 GAP = 12  # pixels between two letters in the artwork
 # The letters of the artwork's three lines, from left to right, and the characters each one stands for.
+# The fixed words and their private codes: U+E000 "Happy New Year", U+E100 + n the year 2026 + n.
+WORDS = [("Happy New Year", 0xE000)] + [(str(y), 0xE100 + y - 2026) for y in range(2026, 2051)]
 LINES = [["m", "3", "l", "l", "o", "w", "'", "s"], ["b", "e", "t", "t", "e", "r", "l", "a", "r", "p"], ["l", "a", "u", "n", "c", "h", "e", "r"]]
 
 
@@ -74,6 +81,22 @@ def letters(art):
     return out
 
 
+def words(lettering):
+    """Each fixed word as (mask, left and foot in pixels, 0, units per pixel, advance in units)."""
+    from PIL import ImageDraw, ImageFont
+    f = ImageFont.truetype(lettering, 520)
+    top, bottom = f.getbbox("H")[1], f.getbbox("H")[3]
+    k = CAP / (bottom - top)
+    out = {}
+    for text, code in WORDS:
+        l, t, r, b = f.getbbox(text)
+        m = 8
+        img = Image.new('L', (r - l + 2 * m, b - t + 2 * m), 0)
+        ImageDraw.Draw(img).text((m - l, m - t), text, font=f, fill=255)
+        out[chr(code)] = (np.asarray(img) >= 128, m, m - t + bottom, 0, k, round((r - l) * k + 60))
+    return out
+
+
 def outline(mask):
     """The pixel edges around the filled parts, as closed loops with the filled side on the right (y down)."""
     f = np.pad(mask, 1).astype(np.int8)
@@ -123,8 +146,10 @@ def total(data):
     return sum(struct.unpack(f'>{len(data) // 4}I', data)) & 0xffffffff
 
 
-def font(art):
+def font(art, lettering=None):
     shapes = letters(art)
+    if lettering:
+        shapes.update(words(lettering))
     order = [None, ' '] + sorted(shapes)
     glyf, loca, hmtx, most_points, most_loops = b'', [0], b'', 0, 0
     for c in order:
@@ -132,7 +157,7 @@ def font(art):
             hmtx += struct.pack('>Hh', 210, 0)
             loca.append(len(glyf))
             continue
-        mask, left, foot, width, k = shapes[c]
+        mask, left, foot, width, k = shapes[c][:5]
         loops = [[(round((x - left) * k), round((foot - y) * k)) for x, y in simple(l, 2.2)] for l in outline(mask) if len(l) > 60]
         pts = [p for l in loops for p in l]
         ends = np.cumsum([len(l) for l in loops]) - 1
@@ -143,7 +168,8 @@ def font(art):
             body += struct.pack(f'>{len(v)}h', *(b - a for a, b in zip([0] + v[:-1], v)))
         glyf += body + b'\0' * (-len(body) % 4)
         loca.append(len(glyf))
-        hmtx += struct.pack('>Hh', round((width + GAP) * FINE * k), min(xs))
+        advance = shapes[c][5] if len(shapes[c]) > 5 else round((width + GAP) * FINE * k)
+        hmtx += struct.pack('>Hh', advance, min(xs))
         most_points, most_loops = max(most_points, len(pts)), max(most_loops, len(loops))
     codes = sorted({(ord(v), i) for i, c in enumerate(order) if c for v in (c, c.upper(), *(["0"] if c == "o" else []))})
     segs = codes + [(0xffff, 0)]
@@ -184,8 +210,12 @@ def font(art):
 
 
 if __name__ == '__main__':
-    made = font(sys.argv[1])
-    for path in sys.argv[2:]:
+    args = sys.argv[2:]
+    lettering = None
+    if args[:1] == ['--words']:
+        lettering, args = args[1], args[2:]
+    made = font(sys.argv[1], lettering)
+    for path in args:
         with open(path, 'wb') as f:
             f.write(made)
         print(path, len(made), 'bytes')
