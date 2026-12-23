@@ -344,6 +344,15 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
+    // A close from outside: Task Manager's End task, a script, another
+    // program. Left to DefWindowProcW it destroyed the window while the
+    // title went on drawing for no window, the launcher waiting on "Game
+    // window open" for good (owner, 2026-12-23). It ends the game as the
+    // close button does.
+    if message == wm::WM_CLOSE {
+        end_title("window closed from outside", Box::new(|| {}));
+        return 0;
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
