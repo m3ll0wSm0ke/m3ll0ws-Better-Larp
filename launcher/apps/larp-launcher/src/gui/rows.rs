@@ -35,8 +35,8 @@ impl Section {
             Self::Controls => "Controls",
             Self::Overlay => "Overlay & HUD",
             Self::Advanced => "Experimental",
-            Self::PreLaunch => "Pre-Launch",
-            Self::Raw => "Raw Engine Tweaks",
+            Self::PreLaunch => "Before launch",
+            Self::Raw => "Raw tweaks",
         }
     }
 }
@@ -103,7 +103,7 @@ fn about(key: &str) -> &'static str {
             "DLSS Ray Reconstruction cleans up ray-traced lighting and reflections with NVIDIA's AI denoiser. Needs an RTX GPU and DLSS as the upscaler."
         }
         "rr_raw" => {
-            "Sharper, cleaner ray-traced reflections: raw reflection rays go straight to DLSS Ray Reconstruction. Needs an NVIDIA RTX GPU; on AMD, Intel and GTX cards it stays inactive, also inside the PS5 Pro and High-End PC presets that ship with it. One click wires the whole combo: DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections, with the legacy RR blend switched off. Turning it off leaves the rest alone."
+            "Sharper, cleaner ray-traced reflections: raw reflection rays go straight to DLSS Ray Reconstruction. Needs an NVIDIA RTX GPU; on AMD, Intel and GTX cards it stays inactive, also inside the PS5 Pro and High-End PC presets that ship with it. One click also turns on DLSS and Ray Reconstruction, and switches the legacy RR blend off."
         }
         "fg_camera" => {
             "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
@@ -176,9 +176,8 @@ impl Row {
             SearchHit::RawBlock(raw) => (Section::Raw, Kind::Choice, raw.when),
         };
         let help = match when {
-            When::Live => "Can be changed in F10 during play.",
-            When::FrameReset => "Takes effect when the game resets the renderer.",
-            When::Restart => "Takes effect on game restart.",
+            When::Live | When::FrameReset => "Works right away.",
+            When::Restart => "Needs a restart.",
         };
         Self {
             source,
@@ -188,6 +187,53 @@ impl Row {
             help,
             section,
             kind,
+        }
+    }
+
+    /// The heading a setting stands under, and that heading's place.
+    pub(crate) fn group(self) -> (&'static str, u8) {
+        let k = self.key;
+        let starts = |s: &str| k.starts_with(s);
+        match self.section {
+            Section::Core => match k {
+                "profile" => ("Everything at once", 0),
+                "ray_reconstruction" | "rr_mode" | "rt_ultra" | "rr_raw" => ("Ray tracing", 2),
+                "motion_blur" | "motion_blur_scale" | "motion_blur_limit" | "depth_of_field" | "vignette" | "aim_vignette" | "heatwave" => ("Camera", 5),
+                "soft_shadows" | "directional_shadow_quality" | "local_shadow_quality" | "volumetrics_quality" | "reflection_quality" => ("Shadows and light", 4),
+                "card_budget" | "scaling_mode" | "taa" | "gamma" => ("Engine", 6),
+                "texture_detail" | "texture_bias" | "view_distance" | "lod_scale" | "aniso_16" | "hair_tile_shadows" | "tree_tessellation" | "water_quality" => ("Detail", 3),
+                _ => ("Upscaling and frames", 1),
+            },
+            Section::Display if starts("hdr") => ("HDR", 2),
+            Section::Display if matches!(k, "resolution" | "window_mode") => ("Screen", 0),
+            Section::Display => ("Frames", 1),
+            Section::Controls if starts("ds_") => ("DualSense controller", 2),
+            Section::Controls if starts("first_person") || k == "pad_first_person" => ("First person", 1),
+            Section::Controls => ("Keyboard, mouse and buttons", 0),
+            Section::Overlay if starts("perf") || matches!(k, "panel_corner" | "hud_specs") => ("While you play", 0),
+            Section::Overlay => ("Menus and messages", 1),
+            Section::Advanced if starts("dlss_nr") => ("DLSS 5", 0),
+            Section::Advanced if k.ends_with("_fix") || k == "water_disturber_order" => ("Repairs", 2),
+            Section::Advanced => ("More", 1),
+            Section::PreLaunch if matches!(k, "ultimate_edition" | "vice_city_pack" | "extra_ids") => ("Add-ons", 1),
+            Section::PreLaunch if matches!(k, "check_on_startup" | "channel") => ("Updates", 3),
+            Section::PreLaunch if matches!(k, "console" | "monitor" | "movies") => ("The start", 0),
+            Section::PreLaunch => ("Memory and preparation", 2),
+            Section::Raw => ("", 0),
+        }
+    }
+
+    pub(crate) fn restarts(self) -> bool {
+        self.help.starts_with("Needs")
+    }
+
+    /// What else turning it on turns on (`frontier::bring_needs`, `beer_rr::enable`).
+    pub(crate) fn also(self) -> &'static str {
+        match self.key {
+            "rr_raw" => "Also turns on DLSS and Ray Reconstruction.",
+            "ray_reconstruction" | "dlss_nr" => "Also turns on DLSS.",
+            "fg_multiplier" => "DLSS frame generation also turns on Reflex.",
+            _ => "",
         }
     }
 

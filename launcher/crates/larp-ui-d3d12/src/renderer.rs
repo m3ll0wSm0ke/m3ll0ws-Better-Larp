@@ -1418,6 +1418,13 @@ impl Background {
         )?;
         Ok(Self(res))
     }
+    /// The picture as a texture for a pixel shader of the host's own.
+    pub fn upload_for_shader(gpu: &mut Gpu, img: &larp_ui::raster::Image) -> Result<ID3D12Resource> {
+        let desc = texture_desc(img.width, img.height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        let res = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON)?;
+        upload_texture(gpu, &res, &img.rgba, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
+        Ok(res)
+    }
     pub fn restore(&self, list: &ID3D12GraphicsCommandList, target: &ExternalTarget) -> Result<()> {
         unsafe {
             let d = self.0.GetDesc();

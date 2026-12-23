@@ -1,5 +1,6 @@
 //! HWND and swap chain ownership ends before crossing the Play boundary.
-use crate::gui::{Action, AppState, CloseGate, Input};
+use crate::gui::{Action, AppState, CloseGate, Input, scenery::Level};
+use crate::scene::{SceneRenderer, barrier as transition};
 use anyhow::{Context, Result, ensure};
 use larp_launcher::{self as core, discover, updater::relaunch_launcher};
 use larp_ui::{
@@ -9,7 +10,7 @@ use larp_ui::{
 };
 use larp_ui_d3d12::{
     device::{AdapterKind, Gpu},
-    renderer::{Background, ExternalTarget, OneShot, UiRenderer},
+    renderer::{ExternalTarget, OneShot, UiRenderer},
 };
 use std::{
     path::{Path, PathBuf},
@@ -52,8 +53,7 @@ struct Chain {
     latency: HANDLE,
     heap: ID3D12DescriptorHeap,
     cmd: OneShot,
-    background: [Option<Background>; 2],
-    bg_rev: u64,
+    scene: SceneRenderer,
     atlas: u64,
     occluded: bool,
     kind: AdapterKind,
@@ -93,6 +93,7 @@ impl Chain {
             )?;
             let cmd = OneShot::new(&gpu.device)?;
             cmd.list.Close()?;
+            let scene = SceneRenderer::new(&mut gpu)?;
             let factory: IDXGIFactory5 = CreateDXGIFactory1()?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: spec.width,
@@ -134,8 +135,7 @@ impl Chain {
                 latency,
                 heap,
                 cmd,
-                background: [None, None],
-                bg_rev: 0,
+                scene,
                 atlas: 0,
                 occluded: false,
                 kind,
@@ -162,14 +162,6 @@ impl Chain {
                 }
                 ensure!(self.ui.resize(&mut self.gpu, spec.width, spec.height)? == spec);
                 self.atlas = 0;
-            }
-            if self.bg_rev != a.bg_revision {
-                self.background = [None, None];
-                self.bg_rev = a.bg_revision;
-            }
-            let background = &mut self.background[a.home_bg as usize];
-            if background.is_none() {
-                *background = Some(Background::upload(&mut self.gpu, &a.backdrop)?);
             }
             let atlas = a.text.as_ref().unwrap().atlas();
             if self.atlas != atlas.revision() {
@@ -199,7 +191,7 @@ impl Chain {
                 rtv_format: RTV,
                 width: spec.width,
                 height: spec.height,
-                initial_state: D3D12_RESOURCE_STATE_PRESENT,
+                initial_state: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 final_state: D3D12_RESOURCE_STATE_PRESENT,
                 supports_srv: false,
             };
@@ -225,7 +217,9 @@ impl Chain {
                         .is_err()
                 );
             }
-            background.as_ref().unwrap().restore(list, &target)?;
+            list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            let places = a.places();
+            self.scene.record(&self.gpu.device, list, rtv, (spec.width, spec.height), &a.slides, &a.scene, places, capture)?;
             let rec = self.ui.record_into_target(
                 &self.gpu,
                 list,
@@ -661,6 +655,7 @@ impl Surface {
         let msg = format!("tier {} {action}: {e:#}", self.tier);
         a.log(&msg);
         self.chain.take();
+        a.slides.lost();
         self.logged = false;
         if self.tier < 2 {
             self.errors.push_str(&format!("{msg} "));
@@ -687,6 +682,12 @@ impl Surface {
                     DispatchMessageW(&msg);
                 }
             }
+        }
+        // The card draws the picture and the glass; without one (the last tier) the interface has a ready image.
+        let on_card = self.tier < 2;
+        if a.on_card != on_card || a.weak_card != (self.tier == 1) {
+            (a.on_card, a.slides.on_card, a.weak_card) = (on_card, on_card, self.tier == 1);
+            a.paint(a.packet.spec())?;
         }
         while self.tier < 2 {
             let result = (|| -> Result<_> {
@@ -873,6 +874,36 @@ fn shell_open(hwnd: HWND, target: &HSTRING, failure: &'static str) -> Result<()>
         );
     }
     Ok(())
+}
+/// Whether Windows' transparency effects are off (or its colours are high contrast), and whether battery saver is on.
+fn appearance() -> (bool, bool) {
+    use windows::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::{
+            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        },
+        UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+    };
+    let (mut clear, mut bytes) = (1u32, 4u32);
+    let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: plain questions to Windows with buffers of the right size.
+    unsafe {
+        let read = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut clear).cast()),
+            Some(&mut bytes),
+        );
+        let _ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&raw mut contrast).cast()), Default::default());
+        let _ = GetSystemPowerStatus(&mut power);
+        let plain = (read == ERROR_SUCCESS && clear == 0) || contrast.dwFlags.contains(HCF_HIGHCONTRASTON);
+        (plain, power.SystemStatusFlag == 1)
+    }
 }
 fn motion() -> bool {
     let mut enabled = 1i32;
@@ -1078,6 +1109,7 @@ impl View {
             Event::Settings => {
                 a.refresh_developer_mode();
                 a.os_reduce = motion();
+                (a.plain_windows, a.saving_power) = appearance();
                 a.refresh_display(discover::hardware())
                     .map(|_| Action::None)
             }
@@ -1103,8 +1135,17 @@ impl View {
             unsafe {
                 GetClientRect(hwnd, &mut r).context("Cannot read window size")?;
                 if IsIconic(hwnd).as_bool() || r.right <= 0 || r.bottom <= 0 {
+                    // While the game runs nothing of the show stays: no pictures, no work.
+                    if self.app.launch_hides() {
+                        self.app.slides.stop();
+                        if let Some(c) = &mut self.surface.chain {
+                            c.gpu.idle()?;
+                            c.scene.empty();
+                        }
+                    }
                     return Ok(false);
                 }
+                self.app.slides.resume();
                 if let Some(c) = &mut self.surface.chain
                     && c.occluded
                     && let Destination::Window(swap) = &c.swap
@@ -1170,6 +1211,7 @@ fn buttons(state: &XINPUT_STATE) -> u16 {
 fn interact(root: &Path) -> Result<()> {
     let mut app = AppState::open(root, core::state_dir()?.join("art"), false)?;
     app.os_reduce = motion();
+    (app.plain_windows, app.saving_power) = appearance();
     QUEUE.with_borrow_mut(VecDeque::clear);
     let surface = Surface::new(false)?;
     let hwnd = surface.hwnd;
@@ -1208,6 +1250,10 @@ fn interact(root: &Path) -> Result<()> {
             }
             let now = Instant::now();
             let active = GetForegroundWindow() == hwnd;
+            if v.app.in_front != active {
+                v.app.in_front = active;
+                dirty = true;
+            }
             if active && now >= next_pad && !v.exit.closing() {
                 let mut input = XINPUT_STATE::default();
                 let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
@@ -1265,6 +1311,12 @@ fn interact(root: &Path) -> Result<()> {
             } else {
                 u32::MAX
             };
+            if visible && let Some(ms) = v.app.picture_wait() {
+                wait = wait.min(ms);
+            }
+            if v.app.tip_due {
+                wait = wait.min(60);
+            }
             wait = wait.min(750);
             if active {
                 wait = wait.min(

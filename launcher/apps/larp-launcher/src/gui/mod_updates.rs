@@ -24,6 +24,13 @@ pub(super) struct ModUpdates {
     pub typing: Option<String>,
 }
 
+impl ModUpdates {
+    /// How many mods have a newer version, as far as was checked.
+    pub fn ready(&self) -> usize {
+        self.latest.iter().filter(|(name, l)| l.as_ref().is_ok_and(|l| updates::is_newer(self.book.version(Path::new(name)), &l.version))).count()
+    }
+}
+
 /// The name updates know a mod by: its file name in small letters.
 fn key(file: &Path) -> String {
     file.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()

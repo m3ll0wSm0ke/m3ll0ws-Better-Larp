@@ -63,6 +63,20 @@ pub fn recommended_profile_for_vram(vram_mib: Option<usize>) -> &'static str {
     }
 }
 
+/// The preset that suits this PC best: by its video memory, and no more than its main memory and card can carry.
+/// Better ray tracing, which the two highest presets bring, needs an RTX card; with 12 GB of memory or less the
+/// game needs the smallest textures.
+pub fn recommended_profile(vram_mib: Option<usize>, ram_mib: u64, rtx: bool) -> &'static str {
+    let by_card = recommended_profile_for_vram(vram_mib);
+    if ram_mib > 0 && ram_mib <= 12 * 1024 + 512 {
+        return "low-end";
+    }
+    match by_card {
+        "ps5-pro" | "high-end" if !rtx => "series-x",
+        best => best,
+    }
+}
+
 /// Returns `true` if the NVIDIA driver string parses to a version strictly below `576.00`.
 pub fn is_nvidia_driver_outdated(driver: &str) -> bool {
     discover::parse_driver_version(driver).is_some_and(|v| v < MIN_NVIDIA_DRIVER)
@@ -945,6 +959,11 @@ mod tests {
 
     #[test]
     fn vram_auto_preset_thresholds() {
+        assert_eq!(recommended_profile(Some(8192), 32 << 10, true), "series-s");
+        assert_eq!(recommended_profile(Some(16384), 32 << 10, true), "ps5-pro");
+        assert_eq!(recommended_profile(Some(16384), 32 << 10, false), "series-x", "no RTX card, no better ray tracing");
+        assert_eq!(recommended_profile(Some(24576), 12 << 10, true), "low-end", "too little main memory");
+        assert_eq!(recommended_profile(Some(8192), 0, true), "series-s", "memory not known");
         assert_eq!(recommended_profile_for_vram(Some(6144)), "low-end");
         assert_eq!(recommended_profile_for_vram(Some(6656)), "low-end");
         assert_eq!(recommended_profile_for_vram(Some(8192)), "series-s");

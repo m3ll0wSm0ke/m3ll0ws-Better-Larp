@@ -65,9 +65,65 @@ pub fn installed(root: &Path) -> Option<Changes> {
     newest(&text)
 }
 
+/// The changes of one version out of the installed `CHANGELOG.txt`, which carries the earlier ones too.
+pub fn of_version(root: &Path, version: &str) -> Option<Changes> {
+    let text = std::fs::read_to_string(root.join(FILE)).ok()?;
+    let at = text.lines().position(|l| l.trim().strip_prefix("## ").is_some_and(|v| v.trim() == version))?;
+    let own: Vec<&str> = text.lines().skip(at).collect();
+    newest(&own.join("\n")).filter(|c| c.version == version)
+}
+
+/// The changes in a release's notes: lists under headings that say added, new, changed or fixed.
+pub fn from_notes(notes: &str) -> Changes {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Added,
+        Changed,
+        Fixed,
+    }
+    let mut out = Changes::default();
+    let mut kind = Kind::Changed;
+    for line in notes.lines() {
+        let line = line.trim();
+        let plain = line.trim_start_matches(['#', '*', ' ']).trim_end_matches(['*', ':', ' ']);
+        if line.starts_with('#') || (line.starts_with("**") && line.ends_with('*')) {
+            let head = plain.to_ascii_lowercase();
+            kind = if head.contains("fix") {
+                Kind::Fixed
+            } else if head.contains("new") || head.contains("add") {
+                Kind::Added
+            } else {
+                Kind::Changed
+            };
+            continue;
+        }
+        let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) else { continue };
+        let item = item.replace("**", "").replace('`', "");
+        if !item.trim().is_empty() {
+            match kind {
+                Kind::Added => &mut out.added,
+                Kind::Changed => &mut out.changed,
+                Kind::Fixed => &mut out.fixed,
+            }
+            .push(item.trim().to_owned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_earlier_version_and_a_releases_notes_are_read_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), "## 2.0\n+ A\n\n## 1.4.5\n! B\n\n## 1.4\n~ C\n").unwrap();
+        assert_eq!(of_version(dir.path(), "1.4.5").unwrap().fixed, ["B"]);
+        assert!(of_version(dir.path(), "1.3").is_none());
+        let c = from_notes("# Better 1.4\nIntro\n### New\n- **One** thing\n### Fixes\n* `Two`\n\n**Changed:**\n- Three\n");
+        assert_eq!((c.added, c.fixed, c.changed), (vec!["One thing".to_string()], vec!["Two".to_string()], vec!["Three".to_string()]));
+    }
 
     #[test]
     fn the_newest_release_is_read_by_kind() {
