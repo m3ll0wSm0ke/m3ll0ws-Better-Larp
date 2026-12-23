@@ -1538,6 +1538,7 @@ pub fn tick_begin() {
 
 fn begin_tick(api: Option<&Api>) {
     let Some(api) = api else {
+        crate::latetick::before_tick();
         TICK_TID.store(0, Relaxed);
         SIM_OPEN.store(0, Relaxed);
         LAST_TICK_SLEEP_US.store(0, Relaxed);
@@ -1655,6 +1656,7 @@ pub fn frame_posted(token: u64) {
         return;
     }
     crate::delay::posted();
+    crate::latetick::ready();
     if !ACTIVE.load(Relaxed) {
         return;
     }
@@ -1671,6 +1673,7 @@ pub fn frame_posted(token: u64) {
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
     crate::delay::submitting();
+    crate::latetick::taken();
     larp_core::phase::submit_begin();
     let Some(api) = api() else { return };
     let frame = {
