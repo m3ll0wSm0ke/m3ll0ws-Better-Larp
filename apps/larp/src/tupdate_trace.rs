@@ -927,7 +927,17 @@ static REPORT: OnceLock<Report> = OnceLock::new();
 fn report_worker() {
     let Some(report) = REPORT.get() else { return };
     let mut last = 0;
+    let mut saved = 0;
     while !EXITED.load(Acquire) {
+        let asked = SAVES.load(Acquire);
+        if asked != saved {
+            saved = asked;
+            let path = report.trace_path.with_file_name(format!("tupdate-jobs-{asked}.tsv"));
+            match dump_ring(&path) {
+                Ok(()) => tracing::info!(path = %path.display(), "T_update rolling trace saved"),
+                Err(error) => tracing::warn!(%error, "T_update rolling trace could not be saved"),
+            }
+        }
         let frames = REPORT_AT.load(Acquire);
         if frames != last {
             report.dump(frames, false);
@@ -937,8 +947,21 @@ fn report_worker() {
     }
 }
 
+/// How often the trace was asked for while the game runs, and whether the switch for it was on last frame.
+static SAVES: AtomicU64 = AtomicU64::new(0);
+static SAVE_WAS_ON: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn frame(interval_us: u32, total_draws: u64) {
     larp_loader::rea_profiler_frame(interval_us, total_draws);
+    let on = larp_gpu::live::JOB_TRACE_SAVE.on();
+    if on && !SAVE_WAS_ON.swap(on, Relaxed)
+        && let Some(worker) = REPORT_THREAD.get()
+    {
+        SAVES.fetch_add(1, Release);
+        worker.unpark();
+    } else if !on {
+        SAVE_WAS_ON.store(false, Relaxed);
+    }
     let frames = FRAMES.fetch_add(1, Relaxed) + 1;
     if frames.is_multiple_of(PERIOD)
         && let Some(worker) = REPORT_THREAD.get()
