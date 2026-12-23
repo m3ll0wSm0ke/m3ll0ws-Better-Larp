@@ -38,6 +38,7 @@ mod beer_rr;
 mod chrome;
 mod front;
 pub(crate) mod holiday;
+pub(crate) mod music;
 #[cfg(windows)]
 mod desktop;
 mod launching;
@@ -212,6 +213,8 @@ const LOOK_FOLDER: u32 = 5321;
 const LOOK_TIPS: u32 = 5322;
 const LOOK_PAGE: u32 = 5323;
 const BANNER_NEXT: u32 = 5324;
+const HOME_MUSIC: u32 = 5325;
+const HOME_SHUFFLE: u32 = 5326;
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -565,6 +568,8 @@ pub struct AppState {
     /// Snow, lights and New Year's fireworks by the date (holiday.rs); whether they move, for the next frame.
     pub(crate) holiday: holiday::Holiday,
     pub holiday_live: bool,
+    /// The music on Home (music.rs).
+    pub(crate) music: music::Music,
 }
 
 #[cfg(not(windows))]
@@ -830,8 +835,13 @@ impl AppState {
             animate: false,
             holiday: Default::default(),
             holiday_live: false,
+            music: Default::default(),
             os_reduce: false,
         };
+        // The New Year whose show was seen: per Windows user, so an update or a second copy never plays it again.
+        s.holiday.seen_file = if cfg!(test) { Some(s.root.join("new-year.txt")) } else { larp_launcher::state_dir().ok().map(|d| d.join("new-year.txt")) };
+        let state = if cfg!(test) { Some(s.root.clone()) } else { larp_launcher::state_dir().ok() };
+        s.music = music::Music::new(state.map(|d| d.join("music.json")), s.game.clone());
         s.check_game_owner();
         s.load_config();
         if s.writable() {
@@ -3112,7 +3122,7 @@ impl AppState {
                 self.goto(PAGES[(id - NAV) as usize])
             }
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS | TOP_ACHIEVEMENTS => self.goto(Achievements),
-            VERSION_LIST..=BANNER_NEXT | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
+            VERSION_LIST..=HOME_SHUFFLE | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {

@@ -3318,11 +3318,44 @@ fn the_holiday_look_follows_the_date() -> Result<()> {
         frame(&mut a)?;
         shot(&a, &format!("holiday_fireworks_{n}.png"))?;
     }
-    // A launcher opened after twelve: no show, and after the season nothing.
-    let mut b = app(&d.path().join("b"))?;
-    b.smoke = false;
-    b.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 5 });
-    frame(&mut b)?;
-    assert!(!b.holiday_live);
+    // Once a year: the same launcher opened again on New Year's Day plays nothing more.
+    let mut again = app(d.path())?;
+    again.smoke = false;
+    again.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 10, minute: 0, second: 0 });
+    frame(&mut again)?;
+    assert!(!again.holiday_live, "already seen at twelve");
+    // Not open at twelve: the first time it is opened after, the show is the first thing; then never again that year.
+    let open = |day: u8, year: u16| -> Result<bool> {
+        let mut b = app(&d.path().join("b"))?;
+        b.smoke = false;
+        b.holiday.clock = Some(Local { year, month: 1, day, hour: 15, minute: 0, second: 0 });
+        frame(&mut b)?;
+        Ok(b.holiday_live)
+    };
+    assert!(open(3, 2027)?, "first open after New Year's");
+    assert!(!open(4, 2027)?, "once a year");
+    assert!(open(2, 2028)?, "next year again");
+    Ok(())
+}
+
+#[test]
+fn the_music_button_turns_it_on_and_off_and_shuffle_says_why_not() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    frame(&mut a)?;
+    assert!(a.music.choice.on, "on to begin with");
+    click(&mut a, HOME_MUSIC)?;
+    assert!(!a.music.choice.on);
+    let saved: music::Choice = serde_json::from_slice(&fs::read(a.root.join("music.json"))?)?;
+    assert!(!saved.on, "kept for next time");
+    click(&mut a, HOME_MUSIC)?;
+    assert!(a.music.choice.on);
+    // The pause-menu track can't be read here, so Shuffle stays and says why.
+    let before = a.music.track;
+    click(&mut a, HOME_SHUFFLE)?;
+    assert_eq!(a.music.track, before);
+    assert!(a.message.contains("pause menu"), "says why: {}", a.message);
+    frame(&mut a)?;
+    shot(&a, "home_music.png")?;
     Ok(())
 }

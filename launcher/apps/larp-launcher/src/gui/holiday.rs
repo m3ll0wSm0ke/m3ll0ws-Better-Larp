@@ -38,12 +38,10 @@ impl Local {
     pub fn christmas(self) -> bool {
         self.month == 12 && (23..=31).contains(&self.day)
     }
-    fn new_years_eve(self) -> bool {
-        self.month == 12 && self.day == 31
-    }
-    /// The first minute of the year: the clock has just struck twelve.
-    fn midnight(self) -> bool {
-        self.month == 1 && self.day == 1 && self.hour == 0 && self.minute == 0
+    /// New Year's show time: from twelve on New Year's night through January (owner, 2026-12-23: at twelve if the
+    /// launcher is open, else the first time it is opened after; once a year).
+    fn new_year(self) -> bool {
+        self.month == 1
     }
 }
 
@@ -51,8 +49,9 @@ impl Local {
 pub const SHOW: f64 = 31.;
 
 pub struct Holiday {
-    /// The launcher was open on New Year's Eve: the strike of twelve is one it saw.
-    eve: bool,
+    /// Where the launcher keeps the last New Year whose show was seen, so it plays once a year; and that year.
+    pub seen_file: Option<std::path::PathBuf>,
+    seen: Option<u16>,
     /// When (on the launcher's clock) the fireworks began, and for which new year.
     show: Option<(f64, u16)>,
     /// The animation's time, kept while the launcher is not in front so nothing jumps.
@@ -66,11 +65,15 @@ impl Default for Holiday {
     fn default() -> Self {
         // Tests draw a June day unless they set one, so their pictures stay the same all year.
         let clock = cfg!(test).then_some(Local { year: 2027, month: 6, day: 1, hour: 12, minute: 0, second: 0 });
-        Holiday { eve: false, show: None, t: 0., last: None, clock }
+        Holiday { seen_file: None, seen: None, show: None, t: 0., last: None, clock }
     }
 }
 
 impl Holiday {
+    /// When the fireworks began (the launcher's clock), while they go on.
+    pub fn show_from(&self, now: f64) -> Option<f64> {
+        self.show.filter(|(from, _)| now - from < SHOW).map(|(from, _)| from)
+    }
     /// Tests: the fireworks as if they began at `from` on the launcher's clock.
     #[cfg(test)]
     pub fn begin_show(&mut self, from: f64, year: u16) {
@@ -88,11 +91,22 @@ impl Holiday {
     /// Snow and fireworks over the page; whether it is moving (the caller asks for the next frame in 33 ms).
     pub fn paint(&mut self, p: &mut Painter, w: f32, h: f32, now: f64, moving: bool) -> bool {
         let local = self.clock.unwrap_or_else(Local::now);
-        if local.new_years_eve() {
-            self.eve = true;
-        }
-        if self.eve && local.midnight() && self.show.is_none() {
-            self.show = Some((now, local.year));
+        // Once a year: at twelve if the launcher is open and in front, else the first time it is in front after.
+        if local.new_year() && moving && self.show.is_none() {
+            let file = self.seen_file.clone();
+            let seen = *self.seen.get_or_insert_with(|| {
+                file.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+            });
+            if seen < local.year {
+                self.show = Some((now, local.year));
+                self.seen = Some(local.year);
+                if let Some(f) = &self.seen_file {
+                    if let Some(dir) = f.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(f, local.year.to_string());
+                }
+            }
         }
         let show = self.show.filter(|(from, _)| now - from < SHOW);
         if !local.christmas() && show.is_none() {
@@ -495,6 +509,26 @@ pub fn shells() -> impl Iterator<Item = Shell> {
     })
 }
 
+/// The show's sounds, from the same shells as the pictures: each rocket's whoosh (a third of them whistling), its
+/// boom (far ones softer and a moment late, as sound is), the crackle of glitter and the sizzle of willows.
+pub fn cues() -> Vec<larp_launcher::sound::Cue> {
+    use larp_launcher::sound::{Bang, Cue};
+    let mut v = Vec::new();
+    for (k, sh) in shells().enumerate() {
+        let pan = (sh.x - 0.5) * 1.6;
+        let near = if sh.far { 0.33 } else { 0.75 + 0.25 * rand(k as u32, 90) };
+        let burst = sh.at + sh.rise;
+        v.push(Cue { at: sh.at, what: Bang::Launch { rise: sh.rise, whistle: !sh.far && rand(k as u32, 91) < 0.35 }, pan: (sh.from - 0.5) * 1.6, near: near * 0.8 });
+        v.push(Cue { at: burst + if sh.far { 0.45 } else { 0.05 }, what: Bang::Boom, pan, near });
+        match sh.kind {
+            Kind::Crackle => v.push(Cue { at: burst + sh.life() * 0.55, what: Bang::Crackle, pan, near }),
+            Kind::Willow => v.push(Cue { at: burst + 0.3, what: Bang::Sizzle, pan, near }),
+            _ => {}
+        }
+    }
+    v
+}
+
 impl Shell {
     /// How long its stars live once it has burst.
     pub fn life(&self) -> f32 {
@@ -740,10 +774,22 @@ mod tests {
         assert!(Local { year: 2031, ..at(12, 24, 9, 0) }.christmas());
     }
     #[test]
-    fn midnight_is_the_first_minute_of_january_first() {
-        assert!(at(1, 1, 0, 0).midnight());
-        assert!(!at(1, 1, 0, 1).midnight());
-        assert!(!at(12, 31, 23, 59).midnight());
+    fn the_new_years_show_is_due_in_january() {
+        assert!(at(1, 1, 0, 0).new_year());
+        assert!(at(1, 20, 9, 0).new_year());
+        assert!(!at(12, 31, 23, 59).new_year());
+        assert!(!at(2, 1, 0, 0).new_year());
+    }
+    /// Listening copies of the sounds, written when LMB_SHOT names a folder.
+    #[test]
+    fn the_sounds_can_be_heard() {
+        use larp_launcher::sound::*;
+        let cues = cues();
+        assert!(cues.len() > 200);
+        let Some(dir) = std::env::var_os("LMB_SHOT") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        write_wav(&dir.join("fireworks.wav"), &mut ShowTrack(Show::new(cues, 0.)), SHOW as f32).unwrap();
+        write_wav(&dir.join("fireside.wav"), &mut Fireside::new(0x5eed), 80.).unwrap();
     }
     #[test]
     fn flakes_and_bulbs_look_the_same_each_frame() {
