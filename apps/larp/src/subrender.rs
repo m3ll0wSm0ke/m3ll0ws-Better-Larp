@@ -1921,7 +1921,7 @@ fn light_prof_now_us() -> u64 {
 }
 
 #[inline]
-unsafe fn read_tls_base() -> usize {
+pub(crate) unsafe fn read_tls_base() -> usize {
     let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
     let table: *const usize;
     unsafe {
@@ -2453,6 +2453,10 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
 /// byte supplies either A2's retail DIL or the marker for B/C's full pointer.
 extern "C" fn on_light_at_3f(redirect_dil: &mut u8) -> usize {
     let role = TLS_LIGHT_ROLE.with(|c| c.get());
+    if role == 1 {
+        // SAFETY: on A1's recorder.
+        crate::a1split::at_start(unsafe { read_tls_base() });
+    }
     if role != 2 && role != 3 && role != 4 {
         return 0;
     }
@@ -3247,6 +3251,7 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
                         let h8 = larp_loader::call_site(base + 0x015B_5120, &AT_5120_OLD, larp_light_at_5120 as *const () as usize);
                         if h8.is_ok() {
                             SPLIT_4WAY_INSTALLED.store(true, Ordering::Release);
+                            crate::a1split::install(base);
                         }
                         tracing::info!(
                             "lighting split: installed (3-way={} 4-way={} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
