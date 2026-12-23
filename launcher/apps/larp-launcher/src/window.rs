@@ -442,6 +442,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
+            WM_CHAR if w.0 == 0x01 => {
+                // Ctrl+A: select the open field's text.
+                send(Event::Input(Input::SelectAll));
+                LRESULT(0)
+            }
             WM_CHAR => {
                 character(w.0 as u16);
                 LRESULT(0)
