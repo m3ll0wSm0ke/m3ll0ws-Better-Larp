@@ -467,6 +467,10 @@ impl AppState {
             self.footer(&mut p, x, y);
         }
         self.holiday_live = self.holiday.paint(&mut p, w as f32 / s, h as f32 / s, holiday_now, holiday_moving);
+        if let Some(from) = self.holiday.show_from(holiday_now) {
+            self.music.fireworks(from, holiday::cues);
+        }
+        self.music.step(self.game_running || self.launch.is_some(), holiday_now);
         if let Some(error) = self.save_error.clone()
             && !self.external
         {

@@ -531,6 +531,15 @@ impl AppState {
             }
             return Some((text.into(), format!("{} {}", row.also(), row.help).trim().to_owned()));
         }
+        if id == HOME_MUSIC || id == HOME_SHUFFLE {
+            let now = format!("Now playing: {}.", self.music.name());
+            let missing: Vec<String> = self.music.missing.iter().map(|(i, w)| format!("{}: {w}.", larp_launcher::sound::TRACKS[*i].name)).collect();
+            return Some(if id == HOME_MUSIC {
+                (format!("Turns the launcher's music on or off. {now}"), "It goes quiet while the game runs.".into())
+            } else {
+                (format!("Plays another track. {now}"), missing.join(" "))
+            });
+        }
         let (text, small) = match id {
             BEER_RR => ("Sends reflections through NVIDIA's ray denoiser, so they look clean instead of grainy.", "Also turns on DLSS and Ray Reconstruction. Needs a restart."),
             TOP_HEALTH => ("Checks what this PC could trip over, such as the page file or an old driver.", ""),
