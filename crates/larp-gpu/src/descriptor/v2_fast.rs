@@ -85,6 +85,11 @@ impl Drop for DescFastOverride {
 #[repr(align(64))]
 struct CachePaddedCursor(AtomicU32);
 
+thread_local! {
+    /// Where this thread found its last run of slots: the pool, and the word in it.
+    static LAST_RUN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Each claimed bit belongs to its allocator until that owner gives it back.
 /// Bits acquired during a multiword claim stay private until the claim succeeds.
 pub(crate) struct AtomicSlotPool {
@@ -132,11 +137,28 @@ impl AtomicSlotPool {
     }
 
     pub(crate) fn alloc(&self, n: u32) -> Option<u32> {
+        self.alloc_from(n, crate::live::SLOT_HINT.on())
+    }
+
+    /// `own_place`: a run is looked for from where this thread found its last one. The shared
+    /// cursor passes a word only when it is full, so every taker of a run walks again over all
+    /// the words whose rest is too short for one: thousands of times a frame in a fight.
+    /// Single slots still fill those rests from the shared cursor.
+    fn alloc_from(&self, n: u32, own_place: bool) -> Option<u32> {
         if n == 0 || n > self.total {
             return None;
         }
         let words = self.bits.len();
-        let cursor = self.cursor.0.load(Relaxed) as usize % words;
+        let pool = std::ptr::from_ref(self) as usize;
+        let cursor = match LAST_RUN.get() {
+            (last, word) if own_place && n > 1 && last == pool => word % words,
+            _ => self.cursor.0.load(Relaxed) as usize % words,
+        };
+        let found = |w: usize| {
+            if own_place {
+                LAST_RUN.set((pool, w));
+            }
+        };
         for offset in 0..words {
             let w = (cursor + offset) % words;
             let word = &self.bits[w];
@@ -157,6 +179,7 @@ impl AtomicSlotPool {
                 64 => {
                     if bits == 0 && word.compare_exchange(0, u64::MAX, Acquire, Relaxed).is_ok() {
                         self.claimed(n, w, true);
+                        found(w);
                         return Some(w as u32 * 64);
                     }
                 }
@@ -166,6 +189,7 @@ impl AtomicSlotPool {
                         match word.compare_exchange_weak(bits, claimed, Acquire, Relaxed) {
                             Ok(_) => {
                                 self.claimed(n, w, claimed == u64::MAX);
+                                found(w);
                                 return Some(w as u32 * 64 + bit);
                             }
                             Err(current) => bits = current,
@@ -409,6 +433,23 @@ mod tests {
     use std::sync::{Barrier, atomic::{AtomicBool, Ordering::AcqRel}};
 
     #[test]
+    fn a_thread_goes_on_from_its_last_run_and_still_finds_what_was_freed_before_it() {
+        let pool = AtomicSlotPool::new(4 * 64);
+        // 40 slots a word: a rest of 24 that takes no second run.
+        for word in 0..4 {
+            assert_eq!(pool.alloc_from(40, true), Some(word * 64));
+            assert_eq!(LAST_RUN.get().1, word as usize);
+        }
+        assert_eq!(pool.release_with(64, 40, |_| ()), 40);
+        assert_eq!(pool.alloc_from(40, true), Some(64), "behind the thread's place, found by going round");
+        assert_eq!(pool.alloc_from(40, true), None);
+        assert_eq!(pool.alloc_from(24, true), Some(64 + 40), "from the last run's word on");
+        assert_eq!(pool.alloc_from(1, true), Some(2 * 64 + 40), "a single slot fills a rest, from the shared cursor behind the full word");
+        let other = AtomicSlotPool::new(2 * 64);
+        assert_eq!(other.alloc_from(40, true), Some(0), "another pool has its own place");
+    }
+
+    #[test]
     fn atomic_slot_pool_8thread_no_duplicates_and_exact_reclaim() {
         let total = 2048 + 13;
         let pool = AtomicSlotPool::new(total);
@@ -422,7 +463,8 @@ mod tests {
                     for turn in 0..512 {
                         let n = [1, 16, 64, 128][(turn + worker) % 4];
                         let at = (0..1000).find_map(|_| {
-                            let found = pool.alloc(n);
+                            // Both ways of looking at once: they share the bits, not the place.
+                            let found = pool.alloc_from(n, n % 2 == 0);
                             if found.is_none() {
                                 std::thread::yield_now();
                             }

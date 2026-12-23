@@ -33,8 +33,10 @@ pub static SOUND_DROP_DIRECT: Live = Live::new("LARP_SOUND_DROP_DIRECT", false);
 pub static JOB_TRACE_SAVE: Live = Live::new("LARP_TUPDATE_SAVE", false);
 /// Lighting Part A1's heavy pass on two recorders while it is long (`apps/larp` `a1split`).
 pub static A1_SPLIT: Live = Live::new("LARP_A1_SPLIT", false);
-static ALL: [&Live; 11] =
-    [&A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &REFLEX_GUARD, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
+/// A thread looks for a run of free view slots from where it found its last one (`descriptor::v2_fast`).
+pub static SLOT_HINT: Live = Live::new("LARP_SLOT_HINT", false);
+static ALL: [&Live; 12] =
+    [&SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &REFLEX_GUARD, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
