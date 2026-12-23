@@ -10,7 +10,7 @@ use super::{
 use larp_launcher::mods::{ConflictSeverity, ModKind, ViseStatus};
 
 pub(crate) const MODS_LIST_TOP: f32 = 340.;
-pub(crate) const MODS_LIST_BOTTOM: f32 = 746.;
+pub(crate) const MODS_LIST_BOTTOM: f32 = 704.;
 pub(crate) const MODS_ROW_H: f32 = 64.;
 pub(crate) const MODS_ROW_STRIDE: f32 = 70.;
 
@@ -88,12 +88,12 @@ impl AppState {
     }
 
     pub(crate) fn paint_mods(&mut self, p: &mut Painter, x: f32, y: f32) {
+        self.two_panes(p, x, y);
         self.paint_vise_card(p, x, y);
         self.paint_mods_action_bar(p, x, y);
         self.paint_mods_filters(p, x, y);
         self.paint_mods_list(p, x, y);
         self.paint_mods_sidebar(p, x, y);
-        self.paint_mods_footer(p, x, y);
     }
 
     fn paint_vise_card(&mut self, p: &mut Painter, x: f32, y: f32) {
@@ -297,8 +297,8 @@ impl AppState {
         );
         // m3ll0w's Better Larp: updates for every mod with a GitHub link.
         self.paint_check_all(p, x, top);
-        let hint = fit(p, "Drop mods anywhere", 196., 16.5);
-        label(p, &hint, x + LIST_X + 560., top + 25., 16.5, SUB);
+        let hint = fit(p, "Or drop files here", 180., 15.);
+        p.text_right(&hint, x + LIST_X + LIST_W - 4., top + 25., super::chrome::tx(15., false), SUB, false);
     }
 
     fn paint_mods_filters(&mut self, p: &mut Painter, x: f32, y: f32) {
@@ -401,12 +401,12 @@ impl AppState {
 
         p.rect(
             r,
-            PANEL.with_alpha(if selected || row_hot { 250 } else { 222 }),
+            super::chrome::veil(if selected { 0.19 } else if row_hot { 0.15 } else { 0.08 }),
             12.,
         );
         p.border(
             r,
-            if selected { CYAN } else { LINE },
+            if selected { CYAN } else { super::chrome::veil(0.1) },
             if selected { 1.5 } else { 1. },
             12.,
             None,
@@ -478,7 +478,7 @@ impl AppState {
         boxy(p, top_card, PANEL.with_alpha(238));
         label(
             p,
-            "MOD SAFETY",
+            "Safety",
             top_card.x + 18.,
             top_card.y + 26.,
             16.5,
@@ -547,7 +547,7 @@ impl AppState {
 
         // Card 2: Conflicts (1-click auto-fix) + Selected Mod Inspector (`y + 250 .. y + 636`)
         let mut cursor_y = y + 250.;
-        let max_mid_y = y + 636.;
+        let max_mid_y = y + 598.;
 
         let conflicts = self.mod_inv.conflicts.clone();
         // m3ll0w's Better Larp: a selected ASI or DLL keeps room for its updates block; a warning that would squeeze it
@@ -667,10 +667,10 @@ impl AppState {
             }
         }
 
-        // Card 3: Quick Folder Links (`y + 646 .. y + 746`, h=100)
-        let qf = Rect::new(x + SIDE_X, y + 646., SIDE_W, 100.);
+        // Card 3: Quick Folder Links
+        let qf = Rect::new(x + SIDE_X, y + 606., SIDE_W, 100.);
         boxy(p, qf, PANEL.with_alpha(230));
-        label(p, "OPEN FOLDER", qf.x + 16., qf.y + 22., 16.5, SUB);
+        label(p, "Open folder", qf.x + 16., qf.y + 22., 16.5, SUB);
         let dirs = [
             (MOD_DIR_SCRIPTS, "bin\\scripts"),
             (MOD_DIR_PLUGINS, "bin\\plugins"),
@@ -679,20 +679,9 @@ impl AppState {
         ];
         for (i, (id, txt)) in dirs.iter().enumerate() {
             let (col, row) = ((i % 2) as f32, (i / 2) as f32);
-            let br = Rect::new(qf.x + 14. + col * 184., qf.y + 28. + row * 34., 176., 30.);
+            let br = Rect::new(qf.x + 12. + col * 176., qf.y + 28. + row * 34., 168., 30.);
             self.button(p, *id, br, txt, false);
         }
     }
 
-    fn paint_mods_footer(&mut self, p: &mut Painter, x: f32, y: f32) {
-        let hint = match self.mode {
-            InputMode::Gamepad => "A Toggle  ·  X Remove  ·  Y Add Mod  ·  LB/RB Tabs  ·  B Home",
-            InputMode::Keyboard => "Enter/Space Toggle  ·  Arrows Navigate  ·  Esc Home",
-            InputMode::Pointer => {
-                "Drag & drop .zip, .luau, .asi, .dll, .addon64, or stream files anywhere"
-            }
-        };
-        let t = fit(p, hint, 1184., 16.5);
-        label(p, &t, x + LIST_X, y + 778., 16.5, SUB);
-    }
 }

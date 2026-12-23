@@ -6,4 +6,5 @@ pub mod lock;
 pub mod pipeline;
 pub mod presets;
 pub mod registry;
+pub mod tips;
 pub mod toml;

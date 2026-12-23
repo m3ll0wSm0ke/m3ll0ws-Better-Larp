@@ -35,15 +35,20 @@ use std::{
 };
 mod achievements_view;
 mod beer_rr;
+mod chrome;
+mod front;
 #[cfg(windows)]
 mod desktop;
 mod launching;
 mod legacy_cache;
+mod lettering;
 mod multiplayer;
 mod mod_updates;
 mod mods_view;
 mod paint;
+mod options;
 mod rows;
+pub(crate) mod scenery;
 pub mod smoke;
 #[cfg(test)]
 mod tests;
@@ -53,19 +58,8 @@ use launching::{Fix, Launch, Outcome};
 use mods_view::ModFilter;
 use rows::{Kind, ROWS, Section};
 
-const TABS: [&str; 10] = [
-    "Home",
-    "Graphics",
-    "Display & HDR",
-    "Controls",
-    "Overlay & HUD",
-    "Experimental",
-    "Pre-Launch",
-    "Mods",
-    "Tools",
-    "Multiplayer",
-];
-const PAGES: [Page; TABS.len()] = [
+/// The pages the ids from `NAV` open. The top bar shows some of them (`chrome::TOP`), the list in Settings others.
+const PAGES: [Page; 10] = [
     Page::Home,
     Page::Graphics,
     Page::Display,
@@ -192,6 +186,41 @@ const MFG_REMOVE: u32 = 2059;
 const HEALTH_ROW: u32 = 2060;
 const MFG_DOWNLOAD: u32 = 2080;
 const ACH_ITEM_BASE: u32 = 2100;
+const TOP_PRESETS: u32 = 5300;
+const TOP_SETTINGS: u32 = 5301;
+const TOP_ACHIEVEMENTS: u32 = 5302;
+const TOP_VERSIONS: u32 = 5303;
+const TOP_HEALTH: u32 = 5304;
+const TOP_SEARCH: u32 = 5305;
+const HOME_CHANGE: u32 = 5306;
+const HOME_SESSION: u32 = 5307;
+const HOME_PRESET: u32 = 5308;
+const PRESET_USE: u32 = 5309;
+const PRESET_CUSTOM: u32 = 5310;
+const PRESET_COMPARE: u32 = 5311;
+const RAYS_UNDO: u32 = 5312;
+const SLIDE_PAUSE: u32 = 5313;
+const SLIDE_NEXT: u32 = 5314;
+const RAW_PAGE: u32 = 5315;
+const PAGE_RESET: u32 = 5316;
+const LOOK_TINT: u32 = 5317;
+const LOOK_SHOW: u32 = 5318;
+const LOOK_SECONDS: u32 = 5319;
+const LOOK_DRIFT: u32 = 5320;
+const LOOK_FOLDER: u32 = 5321;
+const LOOK_TIPS: u32 = 5322;
+const LOOK_PAGE: u32 = 5323;
+const PRESET_LIST: u32 = 5400; // one per preset
+const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
+const ROW_RESET: u32 = 5500; // one per setting
+const SEGMENT: u32 = 6000; // eight per setting: its choices side by side
+const SEGMENT_LOOK: u32 = 8000; // the same for the launcher's own look
+const SEGMENT_END: u32 = 9000;
+/// Springs that belong to the frame and to a button's glass.
+const TAB_X: u32 = 930;
+const TAB_WIDTH: u32 = 931;
+const GLASS_PRESS: u32 = 100_000;
+const GLASS_GLOW: u32 = 200_000;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
 use core::brand::RELEASES;
@@ -216,14 +245,21 @@ pub(crate) enum Page {
     PreLaunch,
     Launching,
     Crash,
+    Presets,
+    Health,
+    Look,
 }
 impl Page {
-    fn tab(self) -> Option<usize> {
-        match self {
-            Self::Achievements => Self::Home.tab(),
-            Self::Shader | Self::Saves | Self::Snapshots | Self::Versions => Self::Tools.tab(),
-            page => PAGES.iter().position(|candidate| *candidate == page),
-        }
+    /// Which tab of the top bar is lit.
+    fn top(self) -> Option<usize> {
+        let of = if self.settings() { Self::Graphics } else { self };
+        chrome::TOP.iter().position(|(_, _, page)| *page == of)
+    }
+    fn settings(self) -> bool {
+        self.list() || self == Self::Look
+    }
+    fn is_tools(self) -> bool {
+        matches!(self, Self::Tools | Self::Shader | Self::Saves | Self::Snapshots)
     }
     fn section(self) -> Option<Section> {
         Some(match self {
@@ -246,6 +282,7 @@ pub(crate) enum Item {
     Row(usize),
     Preset(usize),
     Choice(usize, usize),
+    Group(&'static str),
     Guard(usize),
     MfgUnlocker,
 }
@@ -401,8 +438,6 @@ pub struct AppState {
     local_app_data: Option<PathBuf>,
     update_notice: Option<String>,
     health: Option<preflight::HealthReport>,
-    /// Home's right panel: 0 What's new, 1 System health.
-    home_tab: u8,
     /// The installed release's changes (CHANGELOG.txt), for What's new.
     changes: Option<core::changelog::Changes>,
     health_job: Option<std::thread::JoinHandle<Result<preflight::HealthReport>>>,
@@ -483,12 +518,39 @@ pub struct AppState {
     pub text: Option<TextSystem>,
     seq: u64,
     pub backdrop: Image,
-    alternate: Option<Image>,
     pub home_bg: bool,
-    pub bg_revision: u64,
-    sources: Option<(Option<image::DynamicImage>, Option<image::DynamicImage>)>,
+    /// The slideshow behind everything, what of it this frame shows, and the glass over it.
+    pub(crate) slides: scenery::Slides,
+    pub(crate) scene: scenery::Scene,
+    /// The window draws the picture on the card; else the interface has it as one ready image.
+    pub(crate) on_card: bool,
+    /// Drawn by the processor's stand-in for a card, or Windows' transparency is off, or battery saver is on, or
+    /// the glass took too long here: less of it.
+    pub(crate) weak_card: bool,
+    pub(crate) plain_windows: bool,
+    pub(crate) saving_power: bool,
+    pub(crate) slow_glass: bool,
+    pub(crate) in_front: bool,
+    /// The preset shown on the right of its page, better ray tracing as chosen for it, and its list of differences.
+    preset_shown: Option<usize>,
+    preset_rays: Option<bool>,
+    preset_compare: bool,
+    /// The version shown on the right of its page.
+    version_shown: usize,
+    last_session: options::LastSession,
+    /// The tooltip: what it is for and since when, whether it is open, closed by a press, or due soon.
+    tip: (u32, f64),
+    tip_open: bool,
+    tip_closed: bool,
+    pub(crate) tip_due: bool,
+    /// The smoke run shows tooltips without a wait.
+    tip_now: bool,
+    /// The lit row's empty middle: its id, from, to.
+    row_free: Option<(u32, f32, f32)>,
+    /// Which settings are not as their preset or default has them, for the settings with this fingerprint.
+    changed: (String, Vec<bool>),
+    sources: Option<Option<image::DynamicImage>>,
     custom_art: bool,
-    logo_art: bool,
     pub live_resize: bool,
     resampled: bool,
     springs: std::collections::HashMap<u32, Spring>,
@@ -567,6 +629,9 @@ impl AppState {
         let real_root = legacy_cache::real_directory(root);
         let root = core::resolved_root(root)?;
         let changes = core::changelog::installed(&root);
+        let last_session = options::LastSession::read(&root);
+        let slides = scenery::slide_files(&root);
+        let last_slide = fs::read_to_string(root.join(scenery::LAST)).ok();
         #[cfg(windows)]
         let (verified, probe) = match nv_heap::open(&root) {
             Ok((release, probe)) => (Ok(release), probe),
@@ -646,7 +711,6 @@ impl AppState {
             quarantine: None,
             update_notice: None,
             health: None,
-            home_tab: 0,
             changes,
             health_job: None,
             carry_job: None,
@@ -724,12 +788,29 @@ impl AppState {
             text: Some(TextSystem::new()),
             seq: 0,
             backdrop: Image::new(0, 0),
-            alternate: None,
             home_bg: false,
-            bg_revision: 0,
+            slides: scenery::Slides::new(slides, last_slide.as_deref(), unix_now() as u64 ^ std::process::id() as u64, || paint::drawn_dusk(320, 200)),
+            scene: Default::default(),
+            on_card: false,
+            weak_card: false,
+            plain_windows: false,
+            saving_power: false,
+            slow_glass: false,
+            in_front: true,
+            preset_shown: None,
+            preset_rays: None,
+            preset_compare: false,
+            version_shown: 0,
+            last_session,
+            tip: (0, 0.),
+            tip_open: false,
+            tip_closed: false,
+            tip_due: false,
+            tip_now: false,
+            row_free: None,
+            changed: Default::default(),
             sources: None,
             custom_art: false,
-            logo_art: false,
             live_resize: false,
             resampled: true,
             springs: Default::default(),
@@ -1425,14 +1506,36 @@ impl AppState {
             .and_then(|value| value.as_str())
             .is_some_and(|fingerprint| fingerprint != self.settings_fingerprint)
         {
-            return "Custom";
+            // Only better ray tracing switched on or off since: still that preset.
+            let same = preferred.and_then(|name| self.presets.iter().find(|p| p.name == name)).filter(|preset| {
+                let mut doc = self.settings.clone();
+                beer_rr::as_preset(&mut doc, preset);
+                self.settings.get("meta", "launcher_preset_settings").and_then(|v| v.as_str())
+                    == Some(preset_library::settings_fingerprint(&doc).as_str())
+            });
+            return same.map_or("Custom", |preset| preset.name.as_str());
         }
         if let Some(preset) =
             preferred.and_then(|name| self.presets.iter().find(|p| p.name == name))
         {
-            return presets::detect_active_preset(&self.settings, std::slice::from_ref(preset));
+            return self.detect(std::slice::from_ref(preset));
         }
-        presets::detect_active_preset(&self.settings, &self.presets)
+        self.detect(&self.presets)
+    }
+    /// The preset these settings are; one with only better ray tracing switched on or off still is that preset.
+    fn detect<'a>(&self, presets: &'a [Preset]) -> &'a str {
+        let name = presets::detect_active_preset(&self.settings, presets);
+        if name != "Custom" {
+            return name;
+        }
+        presets
+            .iter()
+            .find(|preset| {
+                let mut doc = self.settings.clone();
+                beer_rr::as_preset(&mut doc, preset);
+                presets::detect_active_preset(&doc, std::slice::from_ref(*preset)) != "Custom"
+            })
+            .map_or("Custom", |preset| preset.name.as_str())
     }
     fn selected(&self) -> Option<usize> {
         // A new installation has chosen none yet; its plain defaults only look like Series X.
@@ -1446,8 +1549,7 @@ impl AppState {
         self.presets.iter().position(|preset| preset.name == name)
     }
     fn recommended(&self) -> usize {
-        let key = preflight::recommended_profile_for_vram(self.hw.dedicated_mib);
-        match key {
+        match preflight::recommended_profile(self.hw.dedicated_mib, self.hw.ram_mib, self.beer_rr_offered()) {
             "ps5-pro" => 0,
             "series-s" => 2,
             "low-spec" | "low-end" => 3,
@@ -1468,6 +1570,7 @@ impl AppState {
     }
     fn dropdown(&self, i: usize) -> bool {
         matches!(ROWS[i].key, "fg_backend" | "fg_multiplier" | "latency_mode")
+            || (matches!(ROWS[i].kind, Kind::Choice | Kind::Monitor) && !self.side_by_side(i))
     }
     fn guard_for_row(key: &str) -> &[&str] {
         match key {
@@ -1582,10 +1685,21 @@ impl AppState {
         Ok(())
     }
     fn toggle_beer_rr(&mut self) -> Result<()> {
-        if beer_rr::is_on(&self.settings) {
-            self.set_row(rows::index("rr_raw"), "off")
-        } else {
-            self.enable_beer_rr()
+        if self.page == Page::Presets && self.selected() != Some(self.shown_preset()) {
+            // Not in use yet: kept until Use is pressed.
+            self.preset_rays = Some(!self.shown_rays());
+            return Ok(());
+        }
+        if !beer_rr::is_on(&self.settings) {
+            return self.enable_beer_rr();
+        }
+        // Everything it turned on goes back to what the preset has.
+        match self.selected().filter(|i| !beer_rr::in_preset(&self.presets[*i])) {
+            Some(i) => {
+                let preset = self.presets[i].clone();
+                self.edit("Better ray tracing off", |cfg| cfg.edit_document(|doc| beer_rr::as_preset(doc, &preset)))
+            }
+            None => self.set_row(rows::index("rr_raw"), "off"),
         }
     }
     pub(crate) fn items(&self) -> Vec<Item> {
@@ -1624,7 +1738,17 @@ impl AppState {
             if (!query.is_empty() && !matched.is_empty()) || section == Section::Raw {
                 out.push(Item::Head(section));
             }
+            let mut matched = matched;
+            let mut last = "";
+            if query.is_empty() && section != Section::Raw {
+                matched.sort_by_key(|i| ROWS[*i].group().1);
+            }
             for i in matched {
+                let group = ROWS[i].group().0;
+                if query.is_empty() && section != Section::Raw && group != last {
+                    out.push(Item::Group(group));
+                    last = group;
+                }
                 if self.page == Page::Graphics
                     && ROWS[i].key == "fg_backend"
                     && self.mfg_controls_visible()
@@ -1738,7 +1862,7 @@ impl AppState {
                 }
                 Ok(())
             }
-            _ if self.dropdown(i) => {
+            _ if self.dropdown(i) && dir == 0 => {
                 self.open_choice = (self.open_choice != Some(i)).then_some(i);
                 Ok(())
             }
@@ -1822,7 +1946,10 @@ impl AppState {
         self.down = None;
         self.mask = 0;
         self.focus = match page {
-            Page::Home | Page::Setup(3) => PLAY,
+            Page::Home | Page::Setup(3) => {
+                self.last_session = options::LastSession::read(&self.root);
+                PLAY
+            }
             Page::Setup(1) => NEXT,
             Page::Setup(_) => {
                 PRESET
@@ -1859,11 +1986,19 @@ impl AppState {
             Page::Saves => SAVE_BACKUP,
             Page::Launching => CANCEL,
             Page::Crash => CRASH,
-            Page::Snapshots | Page::Versions => BACK,
+            Page::Snapshots => BACK,
+            Page::Versions => VERSION_CHECK,
+            Page::Presets => {
+                (self.preset_shown, self.preset_rays, self.preset_compare) = (None, None, false);
+                PRESET_LIST + self.shown_preset() as u32
+            }
+            Page::Health => TOP_HEALTH,
+            Page::Look => LOOK_TINT,
             Page::Multiplayer => multiplayer::JOIN,
         };
         self.springs.remove(&900);
         self.until = 0.;
+        (self.tip_open, self.row_free) = (false, None);
     }
     fn now(&self) -> f64 {
         self.clock.elapsed().as_secs_f64()
@@ -1875,7 +2010,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
     }
     fn start(
         &mut self,
@@ -2354,6 +2489,10 @@ impl AppState {
         let l = self.launch.take().unwrap();
         self.finish_launch(code, l.started, l.canceled);
         Ok(Some(Action::Restore))
+    }
+    /// The game has the screen and this window is out of its way.
+    pub(crate) fn launch_hides(&self) -> bool {
+        self.launch.is_some() || self.game_running
     }
     pub(crate) fn game_pid(&self) -> u32 {
         self.launch.as_ref().and_then(|l| l.progress.as_ref()).map_or(0, |p| p.pid)
@@ -2950,7 +3089,8 @@ impl AppState {
         }
         match id {
             NAV..=29 => self.goto(PAGES[(id - NAV) as usize]),
-            HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS => self.goto(Achievements),
+            HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS | TOP_ACHIEVEMENTS => self.goto(Achievements),
+            VERSION_LIST..=LOOK_PAGE | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {
@@ -3318,8 +3458,8 @@ impl AppState {
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
             CORE_ISOLATION => return Ok(Action::CoreIsolation),
-            NEWS_TAB => self.home_tab = 0,
-            HEALTH_TAB => self.home_tab = 1,
+            NEWS_TAB => return self.shell_action(TOP_VERSIONS, 1),
+            HEALTH_TAB => self.goto(Health),
             PAGEFILE_SETTINGS => return Ok(Action::PagefileSettings),
             POWER_SETTINGS => return Ok(Action::PowerSettings),
             CLEAN | CONFIRM_CLEAN => self.clean_old(id == CONFIRM_CLEAN)?,
@@ -3354,7 +3494,7 @@ impl AppState {
             BACK if self.page == Setup(1) && !self.cfg.meta.setup_done => return Ok(Action::Quit),
             BACK => self.goto(match self.page {
                 Setup(n) if n > 1 => Setup(n - 1),
-                Shader | Saves | Snapshots | Versions | Overlay => Tools,
+                Shader | Saves | Snapshots => Tools,
                 _ => Home,
             }),
             mod_updates::LINK..=mod_updates::CHECK_ALL => return self.mod_update_action(id),
@@ -3555,11 +3695,7 @@ impl AppState {
                 self.snapshots = store::list_snapshots(&root)?;
                 self.goto(Snapshots)
             }
-            VERSIONS => {
-                self.list_versions();
-                self.goto(Versions);
-                self.fetch_releases();
-            }
+            VERSIONS => self.open_versions(),
             MFG_GET if self.writable() => {
                 self.start_mfg()?
             }
@@ -3916,14 +4052,10 @@ impl AppState {
         Ok(())
     }
     pub(crate) fn wheel(&mut self, notches: f32) {
-        if self.page.list() || matches!(self.page, Page::Mods | Page::Achievements) {
+        if self.page.list() || matches!(self.page, Page::Mods | Page::Achievements | Page::Presets | Page::Health | Page::Versions) {
             self.scroll = (self.scroll - notches * 132.).clamp(0., self.scroll_max);
-        } else if matches!(self.page, Page::Snapshots | Page::Versions) {
-            let len = if self.page == Page::Versions {
-                self.versions.len()
-            } else {
-                self.snapshots.len()
-            };
+        } else if self.page == Page::Snapshots {
+            let len = self.snapshots.len();
             if notches < 0. && self.offset + PAGE_SIZE < len {
                 self.offset += PAGE_SIZE;
             } else if notches > 0. {
@@ -3999,7 +4131,7 @@ impl AppState {
                         MFG_DOWNLOAD
                     },
                 ),
-                Item::Guard(_) | Item::Head(_) | Item::MfgUnlocker => None,
+                Item::Guard(_) | Item::Head(_) | Item::Group(_) | Item::MfgUnlocker => None,
             })
             .collect();
         let Some(at) = ids.iter().position(|id| *id == self.focus) else {
@@ -4072,6 +4204,7 @@ impl AppState {
                 return Ok(Action::None);
             }
             Input::Down(x, y) => {
+                self.tip_closed = true;
                 self.down = hit(x, y).map(|h| (h.node, h.part));
                 return Ok(Action::None);
             }
@@ -4115,9 +4248,10 @@ impl AppState {
                     }
                     return self.input(Input::Key(if h.part == Part::StepLeft { 37 } else { 39 }));
                 }
+                let list = (ROW..TITLE).contains(&h.node) && self.dropdown((h.node - ROW) as usize);
                 return self.activate(
                     h.node,
-                    if h.part == Part::StepLeft { -1 } else { 1 },
+                    if h.part == Part::StepLeft { -1 } else if list { 0 } else { 1 },
                     (h.part == Part::SliderTrack)
                         .then(|| ((x - h.rect.x) / h.rect.w).clamp(0., 1.)),
                 );
@@ -4188,17 +4322,27 @@ impl AppState {
                 }
                 8192 => 27,
                 256 | 512 => {
-                    if self.launch.is_none()
-                        && let Some(i) = self.page.tab()
-                    {
+                    if self.launch.is_none() && !matches!(self.page, Page::Setup(_) | Page::Launching | Page::Crash) {
+                        let tabs = chrome::TOP.len();
+                        let i = self.page.top().unwrap_or(0);
                         if !self.external {
                             self.flush()?;
                         }
-                        self.goto(
-                            PAGES[(i + if b == 256 { PAGES.len() - 1 } else { 1 }) % PAGES.len()],
-                        );
+                        self.goto(chrome::TOP[(i + if b == 256 { tabs - 1 } else { 1 }) % tabs].2);
                     }
                     return Ok(Action::None);
+                }
+                16384 if self.page == Page::Home && self.launch.is_none() => return self.activate(NEWS_TAB, 1, None),
+                32768 if self.page == Page::Home && self.launch.is_none() => return self.activate(HOME_CHANGE, 1, None),
+                16384 if self.page == Page::Presets => {
+                    if self.beer_rr_offered() && self.writable() {
+                        return self.activate(BEER_RR, 1, None);
+                    }
+                    return Ok(Action::None);
+                }
+                32768 if self.page == Page::Presets => return self.activate(PRESET_COMPARE, 1, None),
+                16384 if self.page.list() && (ROW..TITLE).contains(&self.focus) => {
+                    return self.activate(ROW_RESET + self.focus - ROW, 1, None);
                 }
                 32768 if self.page == Page::Mods && self.launch.is_none() => {
                     return self.activate(MOD_ADD, 1, None);
@@ -4253,6 +4397,7 @@ impl AppState {
             return Ok(Action::None);
         }
         self.hover = None;
+        self.tip_closed = true;
         if key == 27 {
             if let Some(row) = self.open_choice.take() {
                 self.focus = ROW + row as u32;
@@ -4306,7 +4451,14 @@ impl AppState {
                             ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION
                         )))
         {
-            return self.activate(self.focus, if key == 37 { -1 } else { 1 }, None);
+            // Enter opens a list of choices; left and right step through it.
+            let dir = match key {
+                37 => -1,
+                39 => 1,
+                _ if (ROW..TITLE).contains(&self.focus) && self.dropdown((self.focus - ROW) as usize) => 0,
+                _ => 1,
+            };
+            return self.activate(self.focus, dir, None);
         }
         if matches!(key, 38 | 40) && self.list_step(key) {
             return Ok(Action::None);

@@ -77,7 +77,48 @@ pub(super) fn frame(a: &mut AppState) -> Result<()> {
     a.soft_publish();
     Ok(())
 }
+/// Goes to where a button is, as a player would, if it is not on this page.
+fn seek(a: &mut AppState, id: u32) -> Result<()> {
+    if a.hits.iter().any(|h| h.node == id) {
+        return Ok(());
+    }
+    let on = match id {
+        _ if (NAV + 1..=NAV + 6).contains(&id) => Page::Graphics,
+        GAME | STEAM | HOME_DLC_EDITION | HOME_DLC_PACK if a.page == Page::Home => Page::Tools,
+        BEER_RR | PRESET_USE if a.page == Page::Home => Page::Presets,
+        _ if (PRESET_LIST..PRESET_LIST + 100).contains(&id) => Page::Presets,
+        HEAP | DEVELOPER | PAGEFILE | PAGEFILE_SETTINGS | POWER_SETTINGS if a.page == Page::Home => Page::Health,
+        _ => return Ok(()),
+    };
+    a.goto(on);
+    let spec = if a.packet.width() > 0 { a.packet.spec() } else { SPEC };
+    a.paint(spec)?;
+    a.soft_publish();
+    Ok(())
+}
+/// Picks a preset on its page and presses Use.
+pub(super) fn use_preset(a: &mut AppState, i: u32) -> Result<()> {
+    let spec = if a.packet.width() > 0 { a.packet.spec() } else { SPEC };
+    a.goto(Page::Presets);
+    a.paint(spec)?;
+    a.soft_publish();
+    click(a, PRESET_LIST + i)?;
+    a.paint(spec)?;
+    a.soft_publish();
+    if a.selected() != Some(i as usize) {
+        click(a, PRESET_USE)?;
+    }
+    Ok(())
+}
 pub(super) fn click(a: &mut AppState, id: u32) -> Result<Action> {
+    if a.page == Page::Home && (PRESET..PRESET + 5).contains(&id) {
+        use_preset(a, id - PRESET)?;
+        a.goto(Page::Home);
+        a.paint(if a.packet.width() > 0 { a.packet.spec() } else { SPEC })?;
+        a.soft_publish();
+        return Ok(Action::None);
+    }
+    seek(a, id)?;
     let r = a
         .hits
         .iter()
@@ -102,10 +143,10 @@ pub(super) fn wait(a: &mut AppState) -> Result<Action> {
     a.poll()
 }
 fn smoke(source: &Path, out: &Path) -> Result<String> {
-    let spec = if std::env::var("LARP_SMOKE_SIZE").as_deref() == Ok("1024x680") {
-        OutputSpec::new(1024, 680, 1)
-    } else {
-        SPEC
+    let size = std::env::var("LARP_SMOKE_SIZE").unwrap_or_default();
+    let spec = match size.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
+        Some((w, h)) => OutputSpec::new(w, h, 1),
+        None => SPEC,
     };
     let temp = tempfile::tempdir_in(out)?;
     let root = temp.path();
@@ -144,7 +185,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.goto(Page::Setup(1));
     draw(&mut a, "01_firerun")?;
     if std::env::var_os("LARP_SMOKE_ART").is_some() {
-        ensure!(a.custom_art && a.logo_art, "Art decoding failed")
+        ensure!(a.slides.now.as_ref().is_some_and(|p| p.id != 0), "Art decoding failed")
     }
     a.input(Input::Pad(4096))?;
     ensure!(a.page == Page::Setup(2));
@@ -158,6 +199,34 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, DONE)?;
     ensure!(a.page == Page::Home && a.cfg.meta.setup_done);
     draw(&mut a, "02_home")?;
+    a.mode = InputMode::Gamepad;
+    draw(&mut a, "02b_home_pad")?;
+    a.mode = InputMode::Pointer;
+    a.hover = Some(PLAY);
+    draw(&mut a, "02c_home_pointer")?;
+    a.hover = None;
+    a.goto(Page::Presets);
+    draw(&mut a, "")?;
+    let s = BUILTIN_PRESETS.iter().position(|p| p.name == "series_s").context("Series S")? as u32;
+    click(&mut a, PRESET_LIST + s)?;
+    draw(&mut a, "20_presets")?;
+    if a.beer_rr_offered() {
+        click(&mut a, BEER_RR)?;
+        draw(&mut a, "20b_presets_rays")?;
+        ensure!(a.shown_rays() && !beer_rr::is_on(&a.settings), "nothing changes before Use");
+    }
+    click(&mut a, PRESET_COMPARE)?;
+    draw(&mut a, "20c_presets_compare")?;
+    click(&mut a, PRESET_USE)?;
+    ensure!(a.selected() == Some(s as usize), "Series S is in use");
+    ensure!(a.beer_rr_offered() == beer_rr::is_on(&a.settings));
+    draw(&mut a, "20d_presets_used")?;
+    a.goto(Page::Look);
+    draw(&mut a, "21_look")?;
+    a.goto(Page::Health);
+    draw(&mut a, "22_health")?;
+    a.goto(Page::Home);
+    draw(&mut a, "")?;
     ensure!(a.input(Input::Key(13))? == Action::Play);
     click(&mut a, PRESET + 4)?;
     ensure!(store::load_lmb(root)?.graphics.frame_generation == "off");
@@ -167,6 +236,11 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "")?;
     click(&mut a, NAV + 1)?;
     draw(&mut a, "03_graphics")?;
+    a.tip_now = true;
+    a.hover = Some(ROW + rows::index("fg_multiplier") as u32);
+    draw(&mut a, "")?;
+    draw(&mut a, "03b_graphics_tooltip")?;
+    (a.tip_now, a.hover) = (false, None);
     a.hw.vendor = Some(0x10de);
     a.hw.gpu_arch = Some("ada".into());
     a.save_now("Experimental latency", |cfg| {
@@ -266,6 +340,8 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     ];
     a.list_versions();
     draw(&mut a, "")?;
+    click(&mut a, VERSION_LIST + 2)?;
+    draw(&mut a, "")?;
     click(&mut a, VERSION + 2)?;
     ensure!(a.task.is_none() && a.armed_version.as_deref() == Some("0.7.0-better.1"));
     draw(&mut a, "11_versions")?;
@@ -274,7 +350,7 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "12_versions_prereleases")?;
     click(&mut a, PRERELEASES)?;
     a.version = legacy::V06.to_string();
-    click(&mut a, BACK)?;
+    click(&mut a, NAV + 8)?;
     ensure!(a.page == Page::Tools && a.armed_version.is_none());
     draw(&mut a, "")?;
     click(&mut a, STEAM)?;
@@ -326,10 +402,10 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     click(&mut a, ACH_SET_PROGRESS_TOASTS)?;
     ensure!(!store::load_lmb(root)?.achievements.progress_toasts);
     draw(&mut a, "")?;
-    click(&mut a, BACK)?;
+    click(&mut a, NAV)?;
     ensure!(a.page == Page::Home);
     draw(&mut a, "")?;
-    click(&mut a, HOME_ACHIEVEMENTS_PILL)?;
+    click(&mut a, TOP_ACHIEVEMENTS)?;
     ensure!(a.page == Page::Achievements);
     a.crash = Some(preflight::decode_crash(0x887A0005_u32 as i32, root));
     a.goto(Page::Crash);
@@ -344,8 +420,8 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     let result = format!(
         "PASS renderer={renderer} release={} verified_dropin={dropin} art={} logo={} frames={} presets=high-end,ps5-pro warp=fixed custom_cap=165 VDF={} slots=5 ZIP={} entries={} crash=0x887A0005 renderer_contracts=ok",
         a.version,
-        a.custom_art,
-        a.logo_art,
+        a.slides.now.is_some(),
+        a.slides.count(),
         a.seq,
         bytes.len(),
         zip.metadata()?.len(),

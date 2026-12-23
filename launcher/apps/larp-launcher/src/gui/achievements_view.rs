@@ -11,7 +11,7 @@ use super::{
 use larp_launcher::achievements::{PLATINUM_ID, TrophyTier};
 
 pub(crate) const ACH_LIST_TOP: f32 = 254.;
-pub(crate) const ACH_LIST_BOTTOM: f32 = 728.;
+pub(crate) const ACH_LIST_BOTTOM: f32 = 704.;
 pub(crate) const ACH_ROW_H: f32 = 74.;
 pub(crate) const ACH_ROW_STRIDE: f32 = 80.;
 
@@ -184,81 +184,13 @@ impl AppState {
             .is_some_and(|until| Instant::now() < until)
     }
 
-    /// Sleek clickable Trophy Progress pill rendered on `Page::Home` beside `PLAY`.
-    pub(crate) fn paint_home_trophy_pill(&mut self, p: &mut Painter, r: Rect) {
-        let s = &self.achievements.summary;
-        let has_progress = s.base_unlocked > 0;
-        let tier = if s.platinum_unlocked {
-            TrophyTier::Mythic
-        } else {
-            TrophyTier::Gold
-        };
-        let hot = self.highlighted(HOME_ACHIEVEMENTS_PILL);
-        p.rect(r, PANEL.with_alpha(if hot { 250 } else { 232 }), 14.);
-        p.border(
-            r,
-            if s.platinum_unlocked {
-                CYAN.alpha(0.8)
-            } else if has_progress {
-                AMBER.alpha(0.65)
-            } else {
-                LINE
-            },
-            if has_progress || hot { 1.5 } else { 1. },
-            14.,
-            None,
-        );
-
-        draw_trophy_icon(p, r.x + 12., r.y + 13., 36., tier, has_progress, false);
-
-        let top_line = fit(
-            p,
-            &format!("Trophies: {} / {}", s.base_unlocked, s.base_total),
-            r.w - 68.,
-            16.5,
-        );
-        label(p, &top_line, r.x + 56., r.y + 29., 16.5, WHITE);
-
-        let gs_line = fit(
-            p,
-            &format!("{} / {} G", s.gamerscore, s.max_gamerscore),
-            r.w - 118.,
-            16.5,
-        );
-        label(p, &gs_line, r.x + 56., r.y + 51., 16.5, AMBER);
-
-        let pct_txt = format!("{}%", s.percent());
-        p.text_right(
-            &pct_txt,
-            r.right() - 12.,
-            r.y + 51.,
-            ty(16.5),
-            if has_progress { CYAN } else { SUB },
-            true,
-        );
-
-        // Mini progress bar along the bottom inside the pill
-        let bar = Rect::new(r.x + 12., r.y + 60., r.w - 24., 4.);
-        p.rect(bar, BASE.with_alpha(210), 2.);
-        let frac = (s.base_unlocked as f32 / s.base_total.max(1) as f32).clamp(0., 1.);
-        if frac > 0. {
-            p.rect(
-                Rect::new(bar.x, bar.y, (bar.w * frac).max(4.), bar.h),
-                if s.platinum_unlocked { CYAN } else { AMBER },
-                2.,
-            );
-        }
-
-        p.hit(HOME_ACHIEVEMENTS_PILL, Part::Button, r);
-        self.mark(p, HOME_ACHIEVEMENTS_PILL, r);
-    }
 
     pub(crate) fn paint_achievements(&mut self, p: &mut Painter, x: f32, y: f32) {
+        self.two_panes(p, x, y);
         self.paint_ach_header(p, x, y);
         self.paint_ach_filters(p, x, y);
         self.paint_ach_list(p, x, y);
         self.paint_ach_sidebar(p, x, y);
-        self.paint_ach_footer(p, x, y);
     }
 
     fn paint_ach_header(&mut self, p: &mut Painter, x: f32, y: f32) {
@@ -296,14 +228,6 @@ impl AppState {
         );
         let sum_fit = fit(p, &summary_line, 490., 16.5);
         label(p, &sum_fit, hr.x + 72., hr.y + 56., 16.5, AMBER);
-
-        self.button(
-            p,
-            BACK,
-            Rect::new(hr.right() - 174., hr.y + 14., 158., 38.),
-            "‹ Back to Home",
-            false,
-        );
 
         // Overall progress bar
         let bar = Rect::new(hr.x + 18., hr.y + 74., hr.w - 102., 12.);
@@ -449,7 +373,7 @@ impl AppState {
 
         p.rect(
             r,
-            PANEL.with_alpha(if selected || hot { 248 } else { 222 }),
+            super::chrome::veil(if selected { 0.19 } else if hot { 0.15 } else { 0.08 }),
             12.,
         );
         p.border(
@@ -459,7 +383,7 @@ impl AppState {
             } else if unlocked {
                 tc.alpha(0.55)
             } else {
-                LINE
+                super::chrome::veil(0.1)
             },
             if selected { 1.5 } else { 1. },
             12.,
@@ -571,7 +495,7 @@ impl AppState {
         // Card 1: Overlay & External Achievement Mod Status (`y + 92 .. y + 186`, h = 94)
         let st = Rect::new(x + SIDE_X, y + 92., SIDE_W, 94.);
         boxy(p, st, PANEL.with_alpha(238));
-        label(p, "TOAST ENGINE STATUS", st.x + 16., st.y + 24., 16.5, PINK);
+        label(p, "Notifications", st.x + 16., st.y + 24., 16.5, PINK);
 
         let ext = larp_launcher::achievements::detect_external_achievement_mod(&self.mod_inv);
         let (status_msg, status_col) = if let Some(ext) = ext {
@@ -620,11 +544,11 @@ impl AppState {
         );
 
         // Card 2: `[achievements]` Live Settings Panel (`y + 196 .. y + 566`, h = 370)
-        let sc = Rect::new(x + SIDE_X, y + 196., SIDE_W, 370.);
+        let sc = Rect::new(x + SIDE_X, y + 194., SIDE_W, 348.);
         boxy(p, sc, PANEL.with_alpha(238));
         label(
             p,
-            "ACHIEVEMENT SETTINGS",
+            "Settings",
             sc.x + 16.,
             sc.y + 24.,
             16.5,
@@ -635,7 +559,7 @@ impl AppState {
         let rw = SIDE_W - 24.;
         let mut ry = sc.y + 34.;
         let row_h = 40.;
-        let stride = 47.;
+        let stride = 44.5;
 
         let ach = self.cfg.achievements.clone();
         self.paint_ach_toggle_row(
@@ -696,9 +620,9 @@ impl AppState {
         );
 
         // Card 3: Import & Safe Reset Actions (`y + 576 .. y + 728`, h = 152)
-        let ac = Rect::new(x + SIDE_X, y + 576., SIDE_W, 152.);
+        let ac = Rect::new(x + SIDE_X, y + 550., SIDE_W, 152.);
         boxy(p, ac, PANEL.with_alpha(238));
-        label(p, "PROGRESS DATA", ac.x + 16., ac.y + 24., 16.5, PINK);
+        label(p, "Your progress", ac.x + 16., ac.y + 24., 16.5, PINK);
         let cap = fit(
             p,
             "LarpCity, ViceTrack, SumoNoir, Enhanced",
@@ -731,8 +655,7 @@ impl AppState {
 
     fn paint_ach_toggle_row(&mut self, p: &mut Painter, id: u32, r: Rect, title: &str, on: bool) {
         let hot = self.highlighted(id);
-        p.rect(r, BASE.with_alpha(if hot { 235 } else { 185 }), 10.);
-        p.border(r, if hot { CYAN.alpha(0.75) } else { LINE }, 1., 10., None);
+        p.rect(r, super::chrome::veil(if hot { 0.16 } else { 0.08 }), 10.);
         let t = fit(p, title, r.w - 86., 16.5);
         label(p, &t, r.x + 12., r.y + 26., 16.5, WHITE);
         self.toggle(p, id, r.right() - 62., r.y + 5., on);
@@ -749,8 +672,7 @@ impl AppState {
         value: &str,
     ) {
         let hot = self.highlighted(id);
-        p.rect(r, BASE.with_alpha(if hot { 235 } else { 185 }), 10.);
-        p.border(r, if hot { CYAN.alpha(0.75) } else { LINE }, 1., 10., None);
+        p.rect(r, super::chrome::veil(if hot { 0.16 } else { 0.08 }), 10.);
 
         // Strictly disjoint right-side StepLeft / Value / StepRight controls
         let right = Rect::new(r.right() - 36., r.y + 3., 32., 34.);
@@ -782,19 +704,4 @@ impl AppState {
         self.mark(p, id, r);
     }
 
-    fn paint_ach_footer(&mut self, p: &mut Painter, x: f32, y: f32) {
-        let hint = match self.mode {
-            InputMode::Gamepad => {
-                "A Toggle  ·  Left/Right Adjust  ·  Y Import  ·  LB/RB Tabs  ·  B Home"
-            }
-            InputMode::Keyboard => {
-                "Enter/Space Toggle  ·  Left/Right Adjust  ·  Up/Down Scroll  ·  Esc Home"
-            }
-            InputMode::Pointer => {
-                "Offline progress stored in data\\<title_id>\\achievements.json · settings saved to lmb.toml"
-            }
-        };
-        let t = fit(p, hint, 1184., 16.5);
-        label(p, &t, x + LIST_X, y + 778., 16.5, SUB);
-    }
 }

@@ -435,6 +435,28 @@ pub struct UiConfig {
     pub check_updates: bool,
     /// Offer pre-releases as updates too.
     pub prereleases: bool,
+    /// The launcher's pictures: shown in turn, paused, seconds for each, and the slow drift.
+    #[serde(default = "default_true")]
+    pub slideshow: bool,
+    #[serde(default)]
+    pub slides_paused: bool,
+    #[serde(default = "default_slide_seconds")]
+    pub slide_seconds: u32,
+    #[serde(default = "default_true")]
+    pub slide_drift: bool,
+    /// How strongly the launcher's glass is tinted: 0 clear, 100 nearly solid.
+    #[serde(default = "default_glass_tint")]
+    pub glass_tint: u32,
+    #[serde(default = "default_true")]
+    pub tooltips: bool,
+}
+
+fn default_slide_seconds() -> u32 {
+    12
+}
+
+fn default_glass_tint() -> u32 {
+    50
 }
 
 impl Default for UiConfig {
@@ -454,6 +476,12 @@ impl Default for UiConfig {
             reduce_motion: false,
             check_updates: true,
             prereleases: false,
+            slideshow: true,
+            slides_paused: false,
+            slide_seconds: default_slide_seconds(),
+            slide_drift: true,
+            glass_tint: default_glass_tint(),
+            tooltips: true,
         }
     }
 }
@@ -877,6 +905,26 @@ impl LmbConfig {
         write_bool(out, "reduce_motion", copy.ui.reduce_motion);
         write_bool(out, "check_updates", copy.ui.check_updates);
         write_bool(out, "prereleases", copy.ui.prereleases);
+        // Only what the player changed.
+        let own = UiConfig::default();
+        for (key, now, usual) in [
+            ("slideshow", copy.ui.slideshow, own.slideshow),
+            ("slides_paused", copy.ui.slides_paused, own.slides_paused),
+            ("slide_drift", copy.ui.slide_drift, own.slide_drift),
+            ("tooltips", copy.ui.tooltips, own.tooltips),
+        ] {
+            if now != usual {
+                write_bool(out, key, now);
+            }
+        }
+        for (key, now, usual) in [
+            ("slide_seconds", copy.ui.slide_seconds, own.slide_seconds),
+            ("glass_tint", copy.ui.glass_tint, own.glass_tint),
+        ] {
+            if now != usual {
+                write_u32(out, key, now);
+            }
+        }
         write_extras(out, copy.extra_keys.get("ui"));
 
         // [launcher] (omitted when all defaults and no unknown keys)
@@ -1908,6 +1956,26 @@ impl LmbConfig {
                 "prereleases" => {
                     if let Some(b) = as_bool(&val) {
                         self.ui.prereleases = b;
+                    }
+                }
+                "slideshow" | "slides_paused" | "slide_drift" | "tooltips" => {
+                    if let Some(b) = as_bool(&val) {
+                        *match lower_key.as_str() {
+                            "slideshow" => &mut self.ui.slideshow,
+                            "slides_paused" => &mut self.ui.slides_paused,
+                            "slide_drift" => &mut self.ui.slide_drift,
+                            _ => &mut self.ui.tooltips,
+                        } = b;
+                    }
+                }
+                "slide_seconds" => {
+                    if let Some(n) = as_u32(&val) {
+                        self.ui.slide_seconds = n.clamp(5, 120);
+                    }
+                }
+                "glass_tint" => {
+                    if let Some(n) = as_u32(&val) {
+                        self.ui.glass_tint = n.min(100);
                     }
                 }
                 _ => {

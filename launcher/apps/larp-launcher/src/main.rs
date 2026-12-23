@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod gui;
 #[cfg(windows)]
+mod scene;
+#[cfg(windows)]
 mod window;
 use anyhow::{Context, Result, bail, ensure};
 use larp_launcher::{

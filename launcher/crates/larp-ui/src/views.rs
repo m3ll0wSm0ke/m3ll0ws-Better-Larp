@@ -348,6 +348,28 @@ impl<'a> Painter<'a> {
         width / self.s
     }
 
+    /// The build's name in its own lettering (`Weight::Title`), `size` units to the em. Returns its width.
+    pub fn lettering(&mut self, s: &str, x: f32, baseline: f32, size: f32, color: Rgba) -> f32 {
+        let px = (size * self.s).round().max(1.0);
+        let clip = self.clip();
+        let (ox, oy) = (self.tx(x).round(), self.ty(baseline).round());
+        let packet = &mut *self.packet;
+        let mut error = None;
+        let width = self.text.layout(s, Weight::Title, px, false, ox, oy, |g| {
+            let (w, h) = ((g.uv[2] - g.uv[0]) as f32, (g.uv[3] - g.uv[1]) as f32);
+            let mut quad = q(Kind::Glyph, [g.x as f32, g.y as f32, g.x as f32 + w, g.y as f32 + h], color);
+            quad.uv = g.uv;
+            quad.clip = clip;
+            if let Err(e) = packet.push_quad(quad) {
+                error.get_or_insert(e);
+            }
+        });
+        if let Some(e) = error {
+            self.fail(e);
+        }
+        width / self.s
+    }
+
     pub fn text_right(
         &mut self,
         s: &str,
