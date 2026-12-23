@@ -319,6 +319,8 @@ pub enum Input {
     Wheel(f32),
     Key(u32),
     Char(char),
+    /// Ctrl+A: the whole text of the open field.
+    SelectAll,
     Search,
     Pad(u16),
     DropFiles(Vec<PathBuf>),
@@ -4287,6 +4289,12 @@ impl AppState {
                     self.commit_edits(false)?;
                     self.search_focused = true;
                     self.focus = SETTINGS_SEARCH;
+                }
+                return Ok(Action::None);
+            }
+            Input::SelectAll => {
+                if self.multi.typing.is_some() {
+                    self.multi.all = true;
                 }
                 return Ok(Action::None);
             }

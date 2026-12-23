@@ -1782,6 +1782,23 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     a.input(Input::Key(27))?;
     assert_eq!(a.page, Page::Multiplayer);
     assert_eq!((a.multi.typing, a.multi.shown(0).as_str()), (None, "Jayx"));
+    // Ctrl+A: a key typed replaces the whole name, Backspace clears it, and leaving the field forgets the choice.
+    type_into(&mut a, 0, "")?;
+    a.input(Input::SelectAll)?;
+    frame(&mut a)?;
+    shot(&a, "multiplayer_select_all.png")?;
+    for c in "Pal".chars() {
+        a.input(Input::Char(c))?;
+    }
+    assert_eq!(a.multi.shown(0), "Pal");
+    a.input(Input::SelectAll)?;
+    a.input(Input::Key(8))?;
+    assert_eq!(a.multi.shown(0), "");
+    a.input(Input::Char('Q'))?;
+    a.input(Input::SelectAll)?;
+    a.input(Input::Key(27))?;
+    type_into(&mut a, 0, "z")?;
+    assert_eq!(a.multi.shown(0), "Qz");
     Ok(())
 }
 

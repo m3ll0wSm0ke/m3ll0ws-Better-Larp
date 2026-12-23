@@ -289,6 +289,7 @@ impl AppState {
             p.rect(field, BASE, 8.);
             p.border(field, if typing { CYAN } else { LINE }, 1., 8., None);
             let value = self.multi.shown(i);
+            let chosen = typing && self.multi.all && !value.is_empty();
             let (shown, color) = if typing {
                 (format!("{value}|"), WHITE)
             } else if value.is_empty() {
@@ -297,6 +298,11 @@ impl AppState {
                 (value, WHITE)
             };
             let shown = fit(p, &shown, 506., 17.);
+            if chosen {
+                // Ctrl+A: the chosen text, in the field's own cyan.
+                let w = p.measure(shown.trim_end_matches('|'), ty(17.), false);
+                p.rect(Rect::new(field.x + 11., field.y + 10., w + 6., 26.), CYAN.alpha(0.32), 4.);
+            }
             label(p, &shown, field.x + 14., field.y + 30., 17., color);
             p.hit(id, Part::Button, field);
             self.mark(p, id, field);
