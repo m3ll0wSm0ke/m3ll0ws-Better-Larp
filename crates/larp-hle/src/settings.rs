@@ -513,6 +513,13 @@ fn ensure_dof_init() {
     }
 }
 
+/// The camera button's round changed the view: shown so in the menus, for this session only.
+pub(crate) fn first_person_session(on: bool) {
+    if let Some(s) = state().as_mut() {
+        store::first_person_session(s, on);
+    }
+}
+
 pub(crate) fn toggle_first_person_session() {
     if let Some(s) = state().as_mut() {
         store::toggle_first_person_session(s);

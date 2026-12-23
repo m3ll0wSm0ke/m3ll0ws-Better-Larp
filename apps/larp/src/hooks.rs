@@ -4586,6 +4586,8 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+static CAMERA_DISTANCES_AT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static SECOND_DISTANCE_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
@@ -4595,8 +4597,14 @@ extern "C" fn first_person_selecting() {
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
     if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+        let at = |offset: &AtomicUsize| state + offset.load(Ordering::Acquire);
+        let view = larp_hle::firstperson::View {
+            mode: at(&FIRST_PERSON_MODE_AT) as *mut u32,
+            distances: [at(&CAMERA_DISTANCES_AT[0]) as *mut u32, at(&CAMERA_DISTANCES_AT[1]) as *mut u32],
+            second: at(&SECOND_DISTANCE_AT) as *const u8,
+        };
+        // SAFETY: the live object whose view mode and distances the title's own functions read.
+        unsafe { larp_hle::firstperson::selecting(view) };
     }
 }
 
@@ -4655,6 +4663,10 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     };
     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
     FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    for (to, at) in CAMERA_DISTANCES_AT.iter().zip(p.distances_at) {
+        to.store(at, Ordering::Release);
+    }
+    SECOND_DISTANCE_AT.store(p.second_distance_at, Ordering::Release);
     let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet; the hook keeps the selector's registers and stack.
