@@ -28,6 +28,11 @@ fn facts(name: &str) -> Facts {
     Facts { line, about, load, word, needs }
 }
 
+/// All presets in the order they are listed, the player's own last.
+pub(super) fn listed(count: usize) -> Vec<usize> {
+    LISTED.into_iter().chain(BUILTIN_PRESETS.len()..count).collect()
+}
+
 /// The preset in a line.
 pub(super) fn preset_line(name: &str) -> &'static str {
     facts(name).line
@@ -155,7 +160,7 @@ impl AppState {
         self.pane(p, 0, left, 28., 0.5, None);
         let shown = self.shown_preset();
         let (used, best) = (self.selected(), self.recommended());
-        let all: Vec<usize> = LISTED.into_iter().chain(BUILTIN_PRESETS.len()..self.presets.len()).collect();
+        let all = listed(self.presets.len());
         let view = left.h - 24.;
         let step = ((view + 8.) / all.len().max(5) as f32).max(72.);
         self.scroll_max = (step * all.len() as f32 - 8. - view).max(0.);

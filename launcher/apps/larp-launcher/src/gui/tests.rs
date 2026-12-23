@@ -3097,3 +3097,57 @@ fn the_updates_block_shows_under_two_warnings() -> Result<()> {
     assert!(a.hits.iter().any(|h| h.node == MOD_CONFLICT_FIX + 1));
     Ok(())
 }
+
+#[test]
+fn every_new_page_works_with_keys_or_a_controller_alone() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 3060 Ti".into());
+    a.hw.gpu_arch = Some("ampere".into());
+    a.hw.dedicated_mib = Some(8192);
+    a.hw.ram_mib = 32 << 10;
+    for page in [Page::Home, Page::Presets, Page::Health, Page::Look, Page::Versions, Page::Tools, Page::Graphics] {
+        a.goto(page);
+        frame(&mut a)?;
+        // Tab reaches everything that can be pressed and comes round again, and what is focused is on the page.
+        let ids: std::collections::BTreeSet<u32> = a.hits.iter().filter(|h| h.part != Part::Label).map(|h| h.node).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..ids.len() + 8 {
+            a.input(Input::Key(9))?;
+            frame(&mut a)?;
+            assert!(a.hits.iter().any(|h| h.node == a.focus), "{page:?}: focus {} is not on the page", a.focus);
+            seen.insert(a.focus);
+        }
+        let missed: Vec<_> = ids.difference(&seen).collect();
+        assert!(missed.is_empty(), "{page:?}: {missed:?} cannot be reached");
+    }
+    // A controller alone picks Series S with better ray tracing and uses it.
+    a.goto(Page::Home);
+    frame(&mut a)?;
+    a.input(Input::Pad(32768))?;
+    assert_eq!(a.page, Page::Presets);
+    frame(&mut a)?;
+    let s = BUILTIN_PRESETS.iter().position(|p| p.name == "series_s").unwrap();
+    for _ in 0..8 {
+        if a.focus == PRESET_LIST + s as u32 {
+            break;
+        }
+        a.input(Input::Pad(if a.focus == PRESET_LIST + 3 { 2 } else { 1 }))?;
+        frame(&mut a)?;
+    }
+    assert_eq!(a.shown_preset(), s);
+    a.input(Input::Pad(16384))?;
+    frame(&mut a)?;
+    assert!(a.shown_rays());
+    a.input(Input::Pad(4096))?;
+    assert_eq!(a.focus, PRESET_USE, "A on the preset goes to the button that uses it");
+    frame(&mut a)?;
+    a.input(Input::Pad(4096))?;
+    a.flush()?;
+    assert_eq!((a.selected(), beer_rr::is_on(&a.settings)), (Some(s), true));
+    frame(&mut a)?;
+    a.input(Input::Pad(8192))?;
+    assert_eq!(a.page, Page::Home, "B goes back");
+    Ok(())
+}

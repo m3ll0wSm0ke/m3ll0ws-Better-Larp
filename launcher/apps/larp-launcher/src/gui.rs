@@ -4104,6 +4104,24 @@ impl AppState {
             }
             return false;
         }
+        // Presets and versions: through the whole list, also what is scrolled out of sight; the right side follows.
+        if self.page == Page::Presets && (PRESET_LIST..PRESET_LIST + 100).contains(&self.focus) {
+            let order = front::listed(self.presets.len());
+            let at = order.iter().position(|i| PRESET_LIST + *i as u32 == self.focus);
+            let next = at.and_then(|at| if key == 38 { at.checked_sub(1) } else { Some(at + 1) }).and_then(|n| order.get(n));
+            let Some(&next) = next else { return false };
+            self.focus = PRESET_LIST + next as u32;
+            (self.preset_shown, self.preset_rays, self.reveal) = (Some(next), None, true);
+            return true;
+        }
+        if self.page == Page::Versions && (VERSION_LIST..VERSION_LIST + 100).contains(&self.focus) {
+            let at = (self.focus - VERSION_LIST) as usize;
+            let next = if key == 38 { at.checked_sub(1) } else { Some(at + 1) }.filter(|n| *n < self.versions.len().min(100));
+            let Some(next) = next else { return false };
+            self.focus = VERSION_LIST + next as u32;
+            (self.version_shown, self.armed_version, self.reveal) = (next, None, true);
+            return true;
+        }
         if !self.page.list() {
             return false;
         }
