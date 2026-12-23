@@ -612,13 +612,14 @@ static mut LPT_PENDING_EVENTS: [usize; 16] = [0; 16];
 
 /// Lock-free EMA duration table (microseconds) for dynamic full-wave LPT.
 /// Slots `0..499` = mixed `(pid, fn_rva)` (or `pid & 0x7F` when `LARP_LPT_DYNAMIC_POP=0`);
-/// `500..506` = split sub-phases.
+/// `500..507` = split sub-phases.
 const EMA_LIGHT_A: usize = 500;
 const EMA_LIGHT_A2: usize = 501;
 const EMA_LIGHT_B: usize = 502;
 const EMA_LIGHT_C: usize = 503;
 const EMA_P11_A: usize = 504;
 const EMA_P11_B: usize = 505;
+const EMA_LIGHT_D: usize = 506;
 static LPT_EMA_US: [std::sync::atomic::AtomicU32; 512] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 512];
 
@@ -1061,6 +1062,8 @@ fn lpt_ema_update(slot: usize, dt_us: u32) {
 fn lpt_ema_slot(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
     if phase == (&raw const PART_A2_PHASE) as usize {
         EMA_LIGHT_A2
+    } else if phase == (&raw const PART_D_PHASE) as usize {
+        EMA_LIGHT_D
     } else if phase == (&raw const PART_B_PHASE) as usize {
         EMA_LIGHT_B
     } else if phase == (&raw const PART_C_PHASE) as usize {
@@ -1410,10 +1413,18 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                             && phase != (&raw const PART_A2_PHASE) as usize
                             && phase != (&raw const PART_B_PHASE) as usize
                             && phase != (&raw const PART_C_PHASE) as usize
+                            && phase != (&raw const PART_D_PHASE) as usize
                             && ((phase + 0x08) as *const usize).read() == lighting
                             && ((phase + 0x1C) as *const u32).read() == 1
                     });
                     if let Some(a1) = a1 {
+                        // Part D waits for A1 and Part C for both: right behind it.
+                        let d = tasks[..count].iter().map(|t| t.0).find(|&task| {
+                            task != 0 && (task as *const usize).read() == (&raw const PART_D_PHASE) as usize
+                        });
+                        if let Some(d) = d {
+                            order_lighting_first(&mut out[..count], d);
+                        }
                         order_lighting_first(&mut out[..count], a1);
                     }
                 }
@@ -1824,6 +1835,16 @@ static mut PART_A2_PHASE: RagePhase = RagePhase {
     _pad: [0; 4],
 };
 
+/// The second half of A1 while its heavy pass is long (`crate::a1split`).
+static mut PART_D_PHASE: RagePhase = RagePhase {
+    dep_sem: 0,
+    fn_ptr: 0,
+    this_ptr: 0,
+    arg_u32: 0,
+    phase_id: 1,
+    _pad: [0; 4],
+};
+
 static mut PART_B_PHASE: RagePhase = RagePhase {
     dep_sem: 0,
     fn_ptr: 0,
@@ -2141,6 +2162,7 @@ unsafe fn lighting_dil_snapshot(state: *const *const u8) -> Option<bool> {
 }
 
 static PART_A2_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PART_D_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PART_B_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PART_C_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static P11_B_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2154,6 +2176,21 @@ extern "system" fn lighting_part_a2_entry(this_ptr: usize, arg_u32: u32) -> u64 
     let base = LPT_BASE.load(Ordering::Relaxed);
     let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
     body(this_ptr, arg_u32)
+}
+
+/// Entry point of the injected Part D `RagePhase`: `larp_light_at_3f` records the second
+/// half of A1's heavy pass there and goes on behind it (`0x15b4e81`).
+#[inline(never)]
+extern "system" fn lighting_part_d_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    PART_D_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x015B_4AB0) };
+    body(this_ptr, arg_u32)
+}
+
+/// The lighting part this thread records: 1 = A/A1, 2 = B, 3 = C, 4 = A2, 5 = D, 0 = none.
+pub(crate) fn light_role() -> u8 {
+    TLS_LIGHT_ROLE.with(|c| c.get())
 }
 
 /// Entry point of the injected Part B `RagePhase`: invokes `0x15b4ab0` directly
@@ -2197,6 +2234,7 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
     if phase == (&raw const PART_A2_PHASE) as usize
         || phase == (&raw const PART_B_PHASE) as usize
         || phase == (&raw const PART_C_PHASE) as usize
+        || phase == (&raw const PART_D_PHASE) as usize
         || phase == (&raw const P11_B_PHASE) as usize
     {
         // SAFETY: matches `0x4ea5b43: mov qword ptr [rax + 0x10e8], 0`.
@@ -2215,12 +2253,14 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// after `phase=1` (`0x15b4aa0`, `dep_sem == 0`, parallel flag set).
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
+    // No Part D until this frame asks for one, by whatever way this returns.
+    crate::a1split::begin(false);
     if list == 0 || !lighting_split_enabled() {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
     let want_4way = want_3way && SPLIT_4WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_4way_enabled();
-    let max_added = if want_4way { 3usize } else if want_3way { 2usize } else { 1usize };
+    let max_added = if want_4way { 4usize } else if want_3way { 2usize } else { 1usize };
     // SAFETY: called on the single Render thread at entry of `run_phases(list)`
     // before `run_phases` pops from the ring buffer.
     unsafe {
@@ -2243,11 +2283,12 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         let part_a2_addr = (&raw mut PART_A2_PHASE) as usize;
         let part_b_addr = (&raw mut PART_B_PHASE) as usize;
         let part_c_addr = (&raw mut PART_C_PHASE) as usize;
+        let part_d_addr = (&raw mut PART_D_PHASE) as usize;
         let mut found_j: Option<usize> = None;
         for j in 0..count {
             let slot = (read_idx + 1 + j) % 128;
             let phase = entries.add(slot).read();
-            if phase == 0 || phase == part_a2_addr || phase == part_b_addr || phase == part_c_addr {
+            if phase == 0 || phase == part_a2_addr || phase == part_b_addr || phase == part_c_addr || phase == part_d_addr {
                 continue;
             }
             let dep_sem = (phase as *const usize).read();
@@ -2272,7 +2313,17 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
             None
         };
         let want_4way = a2_dil.is_some();
-        let add_n = if want_4way { 3 } else if want_3way { 2 } else { 1 };
+        // A1 comes first in the queue, so that Part D never waits for one not yet taken.
+        let with_d = want_4way && a1_first_enabled() && crate::a1split::wanted(LPT_THREADS.load(Ordering::Relaxed));
+        crate::a1split::begin(with_d);
+        if with_d {
+            PART_D_PHASE.dep_sem = 0;
+            PART_D_PHASE.fn_ptr = lighting_part_d_entry as *const () as usize;
+            PART_D_PHASE.this_ptr = src_this;
+            PART_D_PHASE.arg_u32 = src_arg;
+            PART_D_PHASE.phase_id = 1;
+        }
+        let add_n = usize::from(with_d) + if want_4way { 3 } else if want_3way { 2 } else { 1 };
         if let Some(dil) = a2_dil {
             PART_A2_DIL.store(dil, Ordering::Release);
             PART_A2_PHASE.dep_sem = 0;
@@ -2302,9 +2353,14 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
             entries.add(to).write(entries.add(from).read());
         }
         if want_4way {
-            entries.add((read_idx + 1 + lj + 1) % 128).write(part_a2_addr);
-            entries.add((read_idx + 1 + lj + 2) % 128).write(part_b_addr);
-            entries.add((read_idx + 1 + lj + 3) % 128).write(part_c_addr);
+            let mut to = lj + 1;
+            if with_d {
+                entries.add((read_idx + 1 + to) % 128).write(part_d_addr);
+                to += 1;
+            }
+            entries.add((read_idx + 1 + to) % 128).write(part_a2_addr);
+            entries.add((read_idx + 1 + to + 1) % 128).write(part_b_addr);
+            entries.add((read_idx + 1 + to + 2) % 128).write(part_c_addr);
         } else {
             entries.add((read_idx + 1 + lj + 1) % 128).write(part_b_addr);
             if want_3way {
@@ -2451,8 +2507,23 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
 /// Part B (`role == 2`), or Part C (`role == 3`), binds the pure per-thread
 /// `gctx` deferred lighting globals and returns the target address. The out
 /// byte supplies either A2's retail DIL or the marker for B/C's full pointer.
-extern "C" fn on_light_at_3f(redirect_dil: &mut u8) -> usize {
+extern "C" fn on_light_at_3f(redirect: &mut [u8; 2]) -> usize {
     let role = TLS_LIGHT_ROLE.with(|c| c.get());
+    redirect[1] = 0xff;
+    if role == 5 {
+        let base = LPT_BASE.load(Ordering::Relaxed);
+        return match crate::a1split::second_part() {
+            Some((rest, flags)) => {
+                // A1's own two flags at that place.
+                *redirect = [flags[0] & 1, flags[1] & 1];
+                rest
+            }
+            None => {
+                redirect[0] = 2;
+                base + 0x015B_6D84
+            }
+        };
+    }
     if role == 1 {
         // SAFETY: on A1's recorder.
         crate::a1split::at_start(unsafe { read_tls_base() });
@@ -2498,7 +2569,7 @@ extern "C" fn on_light_at_3f(redirect_dil: &mut u8) -> usize {
             }
         }
     }
-    *redirect_dil = if role == 4 { u8::from(PART_A2_DIL.load(Ordering::Acquire)) } else { 2 };
+    redirect[0] = if role == 4 { u8::from(PART_A2_DIL.load(Ordering::Acquire)) } else { 2 };
     match role {
         4 => base + 0x015B_5120,
         3 => base + 0x015B_63AB,
@@ -2514,7 +2585,11 @@ extern "C" fn on_light_at_5120() -> usize {
     if !is_4way && !SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
         return 0;
     }
-    if TLS_LIGHT_ROLE.with(|c| c.get()) == 1 {
+    let role = TLS_LIGHT_ROLE.with(|c| c.get());
+    if role == 5 {
+        crate::a1split::second_rest_done();
+    }
+    if role == 1 || role == 5 {
         light_signal_part_a1_done();
         if is_4way {
             return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
@@ -2766,10 +2841,15 @@ larp_light_at_3f:
     jmp rax
 1:
     mov r11b, byte ptr [rsp + 0x20]
+    mov r10b, byte ptr [rsp + 0x21]
     add rsp, 0x28
     pop rdx
     pop rcx
     add rsp, 8
+    cmp r10b, 0xff
+    je 7f
+    movzx ebp, r10b
+7:
     ",
     light_redirect_rdi!(),
     "
@@ -2898,7 +2978,10 @@ struct LightingExitGuard {
 
 impl Drop for LightingExitGuard {
     fn drop(&mut self) {
-        if self.light_kind == 1 {
+        if self.light_kind == 6 {
+            crate::a1split::second_ended();
+        } else if self.light_kind == 1 {
+            crate::a1split::first_ended();
             // Always release Part C waiting on A1 in both 3-way fallback and 4-way frames,
             // even if Part A/A1 returns early before reaching `0x15b5120`.
             light_signal_part_a1_done();
@@ -2925,7 +3008,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
     const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // light_kind: 0 = normal, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = Lighting unsplit, 5 = Part A2 (4-way)
+    // light_kind: 0 = normal, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = Lighting unsplit, 5 = Part A2 (4-way),
+    //             6 = Part D (A1's second half)
     // p11_kind:   0 = normal, 1 = P11 Part A, 2 = P11 Part B, 3 = P11 unsplit
     let mut light_kind: u8 = 0;
     let mut p11_kind: u8 = 0;
@@ -2941,6 +3025,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 ema_slot = Some(lpt_ema_slot(phase, base, fn_ptr, pid));
                 if phase == (&raw const PART_A2_PHASE) as usize {
                     light_kind = 5;
+                } else if phase == (&raw const PART_D_PHASE) as usize {
+                    light_kind = 6;
                 } else if phase == (&raw const PART_B_PHASE) as usize {
                     light_kind = 2;
                 } else if phase == (&raw const PART_C_PHASE) as usize {
@@ -2991,6 +3077,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             2 => 2,
             3 => 3,
             5 => 4,
+            6 => 5,
             _ => 0,
         };
         TLS_LIGHT_ROLE.with(|c| c.set(tls_role));
