@@ -338,7 +338,12 @@ pub fn installed_version(root: &Path) -> String {
 pub fn format_display_version(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return format!("v{}", env!("CARGO_PKG_VERSION"));
+        return format!("v{}", crate::brand::shown(env!("CARGO_PKG_VERSION")));
+    }
+    // An id whose own number is another one (2.0 is 1.20.0) goes by that.
+    let own = crate::brand::shown(trimmed);
+    if own.starts_with("2.") {
+        return format!("v{own}");
     }
     if trimmed.starts_with('v') || trimmed.starts_with('V') {
         trimmed.to_string()
