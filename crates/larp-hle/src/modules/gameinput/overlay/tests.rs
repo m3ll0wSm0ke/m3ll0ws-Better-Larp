@@ -327,7 +327,7 @@ fn a_second_pad_dropping_out_keeps_the_first_pads_select_waiting_and_then_delive
     assert_eq!(g.poll_pads(1.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0), "Select waits for a possible Start");
     assert_eq!(g.poll_pads(1.04, &[Some(VIEW), None], &[]).0[0], Some(0), "pad 1 leaving does not drop it");
     assert_eq!(g.poll_pads(1.10, &[Some(VIEW), None], &[]).0[0], Some(VIEW), "pad 0 gets its Select");
-    assert_eq!(g.poll_pads(1.15, &[Some(0), None], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(1.16, &[Some(0), None], &[]).0[0], Some(0));
 
     assert_eq!(g.poll_pads(2.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0));
     assert_eq!(g.poll_pads(2.02, &[Some(VIEW), None], &[]).0[0], Some(0));
