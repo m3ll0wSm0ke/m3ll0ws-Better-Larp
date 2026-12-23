@@ -3227,3 +3227,37 @@ fn a_controller_alone_reaches_everything_on_every_page() -> Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn a_controller_alone_opens_picks_and_closes_lists() -> Result<()> {
+    // The lists a setting opens, and the preset list: A opens, the d-pad goes through, A picks, B closes.
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let mut tried = 0;
+    for page in [Page::Graphics, Page::Display, Page::Controls, Page::Overlay, Page::Experimental, Page::PreLaunch] {
+        a.goto(page);
+        frame(&mut a)?;
+        let rows: Vec<usize> = a.items().iter().filter_map(|i| if let Item::Row(i) = i { Some(*i) } else { None }).collect();
+        let Some(&row) = rows.iter().find(|&&i| a.dropdown(i) && a.choices(i).len() > 1) else { continue };
+        a.focus = ROW + row as u32;
+        a.input(Input::Pad(4096))?;
+        frame(&mut a)?;
+        assert_eq!(a.open_choice, Some(row), "{page:?}: A opens {}", ROWS[row].key);
+        a.input(Input::Pad(2))?;
+        frame(&mut a)?;
+        assert!((CHOICE..TEMPLATE).contains(&a.focus), "{page:?}: down goes into the list ({})", a.focus);
+        let pick = a.choices(row)[(a.focus - CHOICE) as usize].0.clone();
+        a.input(Input::Pad(4096))?;
+        frame(&mut a)?;
+        assert_eq!((a.open_choice, a.focus), (None, ROW + row as u32), "{page:?}: A picks and closes");
+        assert_eq!(a.choices(row).iter().position(|c| c.0 == pick).is_some(), true);
+        a.input(Input::Pad(4096))?;
+        frame(&mut a)?;
+        a.input(Input::Pad(8192))?;
+        frame(&mut a)?;
+        assert_eq!((a.open_choice, a.page), (None, page), "{page:?}: B closes the list, not the page");
+        tried += 1;
+    }
+    assert!(tried >= 2, "lists tried on {tried} pages");
+    Ok(())
+}
