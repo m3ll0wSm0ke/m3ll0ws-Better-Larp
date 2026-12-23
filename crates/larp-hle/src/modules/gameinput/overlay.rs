@@ -16,8 +16,8 @@ const TAB: u8 = 0x09;
 const F10: u8 = 0x79;
 const F2: u8 = 0x71;
 const CHORD: u32 = MENU | VIEW;
-/// How long a button handed back at its release stays down for the game, in seconds. We poll every 2 ms and the title
-/// looks once a frame: shown for one poll only, a quick tap of Start or Select was mostly never seen.
+/// How long a button handed back to the game stays down at least, in seconds. We poll every 2 ms and the title looks once
+/// a frame: a tap let go before its wait was over, or just after, was mostly never seen.
 const HANDED_BACK_S: f64 = 0.055;
 const BUTTONS: [(u32, PadButton); 12] = [
     // Route Select (VIEW) before Start (MENU) so simultaneous Start+Select on the
@@ -93,7 +93,7 @@ pub(super) struct Bridge {
     present: [bool; PADS],
     masked: [u32; PADS],
     replay: [u32; PADS],
-    /// Buttons handed back after they were let go, and until when the title is to see them.
+    /// Buttons handed back, and until when the title is to see them at least.
     lingering: [(u32, f64); PADS],
     owner: Option<usize>,
     sticks: [(f32, f32); PADS],
@@ -280,8 +280,8 @@ impl Bridge {
         self.pads[slot] = pad.buttons;
         self.sticks[slot] = stick;
         let back = std::mem::take(&mut self.replay[slot]);
-        if back & !pad.buttons != 0 {
-            self.lingering[slot] = (back & !pad.buttons, router.now() + HANDED_BACK_S);
+        if back != 0 {
+            self.lingering[slot] = (back, router.now() + HANDED_BACK_S);
         } else if self.lingering[slot].0 != 0 && (router.sheet_open() || router.now() >= self.lingering[slot].1) {
             self.lingering[slot].0 = 0;
         }
