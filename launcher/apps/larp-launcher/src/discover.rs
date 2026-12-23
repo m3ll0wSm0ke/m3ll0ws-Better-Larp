@@ -2060,7 +2060,7 @@ mod tests {
             );
             assert!(verify_for_launch_with_options(d.path(), false)?.is_v07);
         }
-        for version in ["v0.9.0", "v2.0.0", "v0.5.0"] {
+        for version in ["v0.9.0", "v0.10.0", "v0.5.0"] {
             let d = tempfile::tempdir()?;
             fs::create_dir(d.path().join("bin"))?;
             fs::write(
