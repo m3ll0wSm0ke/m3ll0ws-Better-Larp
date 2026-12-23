@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod gui;
 #[cfg(windows)]
+mod pads;
+#[cfg(windows)]
 mod scene;
 #[cfg(windows)]
 mod window;
