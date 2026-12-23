@@ -988,8 +988,7 @@ fn emit_buffers_and_textures(
     if crate::mini_pix::active() {
         let deep = crate::perf_flags::deep_barriers();
         for b in buffers {
-            crate::mini_pix::record_global_op(
-                0,
+            crate::mini_pix::record_in_last_list(
                 crate::mini_pix::OpKind::Barrier {
                     res_addr: b.resource as u64,
                     sb: b.sync[0],
@@ -1004,8 +1003,7 @@ fn emit_buffers_and_textures(
             );
         }
         for t in textures {
-            crate::mini_pix::record_global_op(
-                0,
+            crate::mini_pix::record_in_last_list(
                 crate::mini_pix::OpKind::Barrier {
                     res_addr: t.resource as u64,
                     sb: t.sync[0],
@@ -3035,8 +3033,7 @@ fn emit_globals_and_textures(
     if crate::mini_pix::active() {
         let deep = crate::perf_flags::deep_barriers();
         for g in globals {
-            crate::mini_pix::record_global_op(
-                0,
+            crate::mini_pix::record_in_last_list(
                 crate::mini_pix::OpKind::Barrier {
                     res_addr: 0,
                     sb: g.sync[0],
@@ -3051,8 +3048,7 @@ fn emit_globals_and_textures(
             );
         }
         for t in textures {
-            crate::mini_pix::record_global_op(
-                0,
+            crate::mini_pix::record_in_last_list(
                 crate::mini_pix::OpKind::Barrier {
                     res_addr: t.resource as u64,
                     sb: t.sync[0],

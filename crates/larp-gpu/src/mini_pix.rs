@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RANGE, ID3D12Resource};
 use crate::burst_diff::json_escape;
 
 pub(crate) const MINI_PIX_FRAMES: u32 = 4;
-const MAX_OPS_PER_FRAME: usize = 16_384;
+const MAX_OPS_PER_FRAME: usize = 131_072;
+/// A fight's lighting list alone holds thousands of dispatches with their barriers.
+const MAX_OPS_PER_LIST: usize = 65_536;
 const MAX_CBV_SNAPSHOT_BYTES: usize = 4096;
 const MAX_INDIRECT_SNAPSHOT_BYTES: usize = 65_536;
 const MAX_STAGED_SNAPSHOT_BYTES: usize = 8 << 20;
@@ -337,6 +339,8 @@ fn session_pair() -> &'static (Mutex<Session>, Condvar) {
 thread_local! {
     /// Per-thread lock-free op buffer keyed by `list_id`, flushed on `HostList::close()`.
     static TL_LIST_OPS: RefCell<HashMap<u64, Vec<OpKind>>> = RefCell::new(HashMap::new());
+    /// The list this thread noted a command of last, until it is closed (0: none).
+    static TL_LAST_LIST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Arms the 4-frame Mini-PIX recorder (called from `bug_bundle::request()`).
@@ -373,13 +377,26 @@ pub(crate) fn push_list_op(list_id: u64, op: OpKind) {
     if !active() {
         return;
     }
+    TL_LAST_LIST.set(list_id);
     TL_LIST_OPS.with(|map| {
         let mut map = map.borrow_mut();
         let vec = map.entry(list_id).or_default();
-        if vec.len() < 4096 {
+        if vec.len() < MAX_OPS_PER_LIST {
             vec.push(op);
         }
     });
+}
+
+/// Records a barrier, whose recorder knows no list id, with the list this thread noted a
+/// command of last: a thread records one list at a time. Before a list's first command it
+/// is off-list.
+#[cold]
+#[inline(never)]
+pub(crate) fn record_in_last_list(op: OpKind) {
+    match TL_LAST_LIST.get() {
+        0 => record_global_op(0, op),
+        list => push_list_op(list, op),
+    }
 }
 
 /// Records a global/off-list event (e.g., `stage::invalidate` / `placed_mip_changed` or `Step::Refresh`).
@@ -473,6 +490,9 @@ pub(crate) fn flush_list(
     stamp: Option<PendingGpuStamp>,
 ) -> u64 {
     let ops = TL_LIST_OPS.with(|map| map.borrow_mut().remove(&list_id)).unwrap_or_default();
+    if TL_LAST_LIST.get() == list_id {
+        TL_LAST_LIST.set(0);
+    }
     if !active() && ops.is_empty() {
         return 0;
     }
@@ -2146,5 +2166,16 @@ mod tests {
         }
         assert!(BURSTS.get().is_some_and(Option::is_none));
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_barrier_is_noted_with_the_list_its_thread_records() {
+        // The thread's own notes: another test's session does not matter here.
+        TL_LAST_LIST.set(77);
+        assert_eq!(TL_LAST_LIST.get(), 77);
+        flush_list(76, "graphics", 0, None);
+        assert_eq!(TL_LAST_LIST.get(), 77, "another list was closed");
+        flush_list(77, "graphics", 0, None);
+        assert_eq!(TL_LAST_LIST.get(), 0, "the list is closed");
     }
 }
