@@ -37,6 +37,7 @@ mod pix;
 mod made;
 mod heaps;
 mod drivercache;
+mod latetick;
 pub mod live;
 pub mod mipwait;
 mod quiet;

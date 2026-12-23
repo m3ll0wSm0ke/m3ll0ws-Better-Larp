@@ -33,8 +33,10 @@ pub static JOB_TRACE_SAVE: Live = Live::new("LARP_TUPDATE_SAVE", false);
 pub static A1_SPLIT: Live = Live::new("LARP_A1_SPLIT", false);
 /// A thread looks for a run of free view slots from where it found its last one (`descriptor::v2_fast`).
 pub static SLOT_HINT: Live = Live::new("LARP_SLOT_HINT", false);
-static ALL: [&Live; 11] =
-    [&SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
+/// Without Reflex a game tick waits at its beginning for what its frame would have waited at the end (`crate::latetick`).
+pub(crate) static LATE_TICK: Live = Live::new("LARP_LATE_TICK", false);
+static ALL: [&Live; 12] =
+    [&LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
