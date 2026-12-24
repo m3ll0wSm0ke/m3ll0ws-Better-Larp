@@ -7,7 +7,7 @@
 //! and crackle. No recording ships with the launcher.
 //!
 //! **Adding a track:** write a `fn(&Path) -> Result<Box<dyn Track>, String>` that makes it (the path is the game's
-//! folder, for tracks read from the player's own game), and add a line to [`TRACKS`]. That is all: the shuffle,
+//! folder, for tracks read from the player's own game), and add a line to [`TRACKS`] saying when it opens ([`First`]). That is all: the shuffle,
 //! the button and the saved choice take it from there.
 use std::f32::consts::TAU;
 use std::path::Path;
@@ -21,17 +21,30 @@ pub trait Track: Send {
     fn fill(&mut self, out: &mut [[f32; 2]]);
 }
 
+/// When a track is the one the launcher opens with (owner, 2026-12-23): the Christmas music in the holidays, the
+/// game's pause menu music the rest of the year. Shuffle still goes to any track.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum First {
+    /// December 23 through New Year's Eve.
+    Christmas,
+    /// The rest of the year.
+    OtherDays,
+    /// Only by Shuffle.
+    Never,
+}
+
 /// A track of the music shuffle.
 pub struct TrackInfo {
     pub name: &'static str,
+    pub first: First,
     /// Makes it, or says why it cannot play on this PC. `game` is the game's folder, if the launcher knows it.
     pub make: fn(game: Option<&Path>) -> Result<Box<dyn Track>, String>,
 }
 
 /// The music shuffle's tracks, in order. Add a line to add a track.
 pub const TRACKS: &[TrackInfo] = &[
-    TrackInfo { name: "Christmas by the fire", make: |_| Ok(Box::new(Fireside::new(0x5eed))) },
-    TrackInfo { name: "The game's pause menu music", make: pause_menu },
+    TrackInfo { name: "Christmas by the fire", first: First::Christmas, make: |_| Ok(Box::new(Fireside::new(0x5eed))) },
+    TrackInfo { name: "The game's pause menu music", first: First::OtherDays, make: pause_menu },
 ];
 
 /// Where the engine keeps the game's pause menu music once this PC's game has played it (larp-hle `music_tap.rs`).
