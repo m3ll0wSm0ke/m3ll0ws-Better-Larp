@@ -39,6 +39,16 @@ impl AppState {
         );
         self.character_report = Some(r);
     }
+    /// The one character friends see in multiplayer; pressed again: none.
+    pub(crate) fn bring_character(&mut self, at: usize) -> Result<()> {
+        let Some(c) = self.characters.get(at).cloned() else { return Ok(()) };
+        ensure!(c.can_travel(&self.root), "Friends can't get this one: upload its Blender file again");
+        self.load_session_fields();
+        let p = &mut self.multi.prefs;
+        p.character = if p.character == c.id { String::new() } else { c.id };
+        self.save_session_prefs();
+        Ok(())
+    }
     pub(crate) fn delete_character(&mut self, at: usize) -> Result<()> {
         ensure!(self.writable(), "Close the game first");
         launch::ensure_idle(&self.root)?;
@@ -50,13 +60,18 @@ impl AppState {
         let done = characters::delete(&self.root, &c.id);
         self.refresh_characters();
         self.focus = CHAR_UPLOAD;
+        self.load_session_fields();
+        if self.multi.prefs.character == c.id {
+            self.multi.prefs.character.clear();
+            self.save_session_prefs();
+        }
         done?;
         self.toast(format!("{} deleted", c.name), None);
         Ok(())
     }
 
     pub(super) fn characters_view(&mut self, p: &mut Painter, x: f32, y: f32) {
-        page_title(p, x, y, "Characters", "Bring in a model you made in Blender and play as it. Story play only for now.");
+        page_title(p, x, y, "Characters", "Bring in a model you made in Blender and play as it, alone or with friends.");
         let left = Rect::new(x + 48., y + 176., 700., 536.);
         self.pane(p, 0, left, 28., 0.5, None);
         let step = self.task.as_ref().filter(|t| t.label == UPLOADING).map(|t| t.progress.load(Ordering::Relaxed));
@@ -75,7 +90,7 @@ impl AppState {
         let list = Rect::new(left.x + 12., left.y + 84., left.w - 24., left.h - 96.);
         if self.characters.is_empty() {
             strong(p, "No characters yet", list.x + 12., list.y + 34., 19., WHITE);
-            say(p, "The model stays on this PC. Nothing is sent anywhere.", list.x + 12., list.y + 62., 15.5, SUB);
+            say(p, "The Blender file stays on this PC. Friends get the model only if you choose it.", list.x + 12., list.y + 62., 15.5, SUB);
         }
         self.scroll_max = (self.characters.len() as f32 * ROW_H - list.h).max(0.);
         if std::mem::take(&mut self.reveal) && (CHAR_DELETE..CHAR_DELETE + characters::MOST as u32).contains(&self.focus) {
@@ -83,6 +98,7 @@ impl AppState {
             self.scroll = self.scroll.clamp((top + ROW_H - list.h).max(0.), top);
         }
         self.scroll = self.scroll.clamp(0., self.scroll_max);
+        self.load_session_fields();
         p.push_clip(list);
         for (i, c) in self.characters.clone().iter().enumerate() {
             let r = Rect::new(list.x, list.y + i as f32 * ROW_H - self.scroll, list.w, ROW_H - 8.);
@@ -90,10 +106,17 @@ impl AppState {
                 continue;
             }
             p.rect(r, veil(0.08), 17.);
-            let name = cut(p, &c.name, r.w - 180., tx(19., true));
+            let name = cut(p, &c.name, r.w - 330., tx(19., true));
             strong(p, &name, r.x + 20., r.y + 28., 19., WHITE);
-            let about = if c.whole { format!("Ready to play, {:.0} MB", c.bytes as f64 / 1048576.) } else { "Files are missing: delete it and upload it again".into() };
+            let about = if c.whole { {
+                let what = if c.from.is_empty() { "Ready to play".into() } else { format!("From {}", c.from) };
+                format!("{what}, {:.0} MB", c.bytes as f64 / 1048576.)
+            } } else { "Files are missing: delete it and upload it again".into() };
             say(p, &about, r.x + 20., r.y + 51., 15., if c.whole { SUB } else { AMBER });
+            if c.can_travel(&self.root) {
+                let on = self.multi.prefs.character == c.id;
+                self.button(p, CHAR_BRING + i as u32, Rect::new(r.right() - 288., r.y + 14., 148., 36.), if on { "Friends see it" } else { "Show friends" }, on);
+            }
             let armed = self.delete_armed(&c.id);
             self.button(p, CHAR_DELETE + i as u32, Rect::new(r.right() - 132., r.y + 14., 116., 36.), if armed { "Press again" } else { "Delete" }, armed);
         }

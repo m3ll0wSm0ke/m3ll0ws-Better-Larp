@@ -5,6 +5,7 @@
 //! Story play loads the client too, offline, for the one menu (M3LL0W'S BETTER LARP MENU): `vimp solo` puts it in for that
 //! game only, and its handoff may only say `VIMP_SOLO=1` ([`prepare_solo`]): never a server or another data folder.
 
+use crate::shared_characters::{self, Theirs};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap as Map,
@@ -293,11 +294,14 @@ pub struct Shared {
     pub missing: u64,
 }
 
-/// Asks the session program something about mods. Its answer, or why not.
-fn ask(root: &Path, args: &[&std::ffi::OsStr], password: &str) -> Result<Vec<u8>> {
+/// Asks the session program something about mods or characters (`owner`: shared_characters.rs). Its answer, or why not.
+pub(crate) fn ask(root: &Path, args: &[&std::ffi::OsStr], password: &str, owner: Option<&str>) -> Result<Vec<u8>> {
     let mut cmd = std::process::Command::new(program(root));
-    let out = own_process(root, cmd.args(args))
-        .env("VIMP_PASSWORD", password)
+    let cmd = own_process(root, cmd.args(args)).env("VIMP_PASSWORD", password);
+    if let Some(o) = owner {
+        cmd.env("VIMP_OWNER", o);
+    }
+    let out = cmd
         .output()
         .context("Cannot start the multiplayer session program")?;
     ensure!(out.status.success(), "{}", reason(&[out.stdout, out.stderr].concat()));
@@ -322,7 +326,7 @@ pub fn own_mods(root: &Path) -> Result<Vec<String>> {
     struct List {
         mods: Vec<String>,
     }
-    let raw = ask(root, &["mods-list".as_ref(), "--larp".as_ref(), root.as_os_str()], "")?;
+    let raw = ask(root, &["mods-list".as_ref(), "--larp".as_ref(), root.as_os_str()], "", None)?;
     Ok(serde_json::from_slice::<List>(&raw)?.mods)
 }
 
@@ -332,7 +336,7 @@ fn share_mods(root: &Path, off: &[String]) -> Result<(PathBuf, Shared)> {
     let off = off.join("|");
     let args = ["mods-share", "--larp"].map(std::ffi::OsStr::new);
     let more = [root.as_os_str(), "--to".as_ref(), to.as_os_str(), "--off".as_ref(), off.as_ref()];
-    let raw = ask(root, &[&args[..], &more[..]].concat(), "")?;
+    let raw = ask(root, &[&args[..], &more[..]].concat(), "", None)?;
     Ok((to, shared(&raw)?))
 }
 
@@ -341,6 +345,8 @@ pub struct Visit {
     server: String,
     password: String,
     pub shared: Shared,
+    /// The players' own characters; None: the host does not allow them.
+    pub characters: Option<Vec<Theirs>>,
     _tunnel: Option<Tunnel>,
 }
 
@@ -348,14 +354,20 @@ impl Visit {
     /// For tests of the page: as if a look had brought `shared`.
     #[doc(hidden)]
     pub fn pretend(shared: Shared) -> Self {
-        Self { server: String::new(), password: String::new(), shared, _tunnel: None }
+        Self { server: String::new(), password: String::new(), shared, characters: None, _tunnel: None }
     }
 
     pub fn start(root: &Path, req: &Request) -> Result<Self> {
         let (at, _tunnel) = reach(root, req)?;
-        let raw = ask(root, &["mods-look".as_ref(), at.server.as_ref()], &req.password)
+        let raw = ask(root, &["mods-look".as_ref(), at.server.as_ref()], &req.password, None)
             .context("Cannot look at your friend's game. Is it still running?")?;
-        Ok(Self { shared: shared(&raw)?, server: at.server, password: at.password, _tunnel })
+        let characters = shared_characters::look(root, &at.server, &at.password);
+        Ok(Self { shared: shared(&raw)?, characters, server: at.server, password: at.password, _tunnel })
+    }
+
+    /// This session's characters, for the player `req` is about.
+    pub fn at<'a>(&'a self, root: &'a Path, req: &'a Request) -> shared_characters::At<'a> {
+        shared_characters::At { root, server: &self.server, password: &self.password, host: &req.server, player: &req.name }
     }
 
     /// Downloads the mods. `progress` gets the bytes done and the bytes to fetch.
@@ -640,13 +652,15 @@ pub struct Host {
     code: Arc<Mutex<Code>>,
     /// The mods friends get, or why they get none.
     pub mods: Result<Shared, String>,
+    /// Players may bring characters of their own.
+    pub characters: bool,
 }
 
 impl Host {
     /// `on`: which of this PC's addresses it listens on (all of them for friends; only itself in tests, where Windows
     /// would ask about the firewall for each test folder).
-    /// Friends get this player's mods, but not `off`.
-    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str, off: &[String]) -> Result<Self> {
+    /// Friends get this player's mods, but not `off`. `characters`: players may bring characters of their own.
+    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str, off: &[String], characters: bool) -> Result<Self> {
         // A code a launcher that crashed left behind is no one's now.
         show_code(&root.join(SHOWN_CODE), None);
         let exe = server_program(root);
@@ -656,8 +670,8 @@ impl Host {
         );
         ensure!(!password.is_empty(), "A hosted game needs a password");
         match share_mods(root, off) {
-            Ok((dir, mods)) => Self::launch(root, on, port, password, Some(&dir), Ok(mods)),
-            Err(e) => Self::launch(root, on, port, password, None, Err(format!("{e:#}"))),
+            Ok((dir, mods)) => Self::launch(root, on, port, password, Some(&dir), Ok(mods), characters),
+            Err(e) => Self::launch(root, on, port, password, None, Err(format!("{e:#}")), characters),
         }
     }
 
@@ -668,6 +682,7 @@ impl Host {
         password: &str,
         shared_mods: Option<&Path>,
         mods: Result<Shared, String>,
+        characters: bool,
     ) -> Result<Self> {
         let exe = server_program(root);
         let cfg = root.join("multiplayer").join("server").join("server.cfg");
@@ -689,6 +704,9 @@ impl Host {
         }
         if let Some(d) = shared_mods {
             cmd.arg("--shared-mods").arg(d);
+        }
+        if characters {
+            cmd.arg("--characters");
         }
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = own_process(root, &mut cmd)
@@ -743,6 +761,7 @@ impl Host {
             tunnel: None,
             code: Arc::default(),
             mods,
+            characters,
         })
     }
 
@@ -1024,7 +1043,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         copy_kit(&vimp, &root.join("multiplayer"))?;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[])?;
+        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[], false)?;
         host.share();
         let start = Instant::now();
         while host.invite().is_none() || !host.status().online {
@@ -1103,7 +1122,7 @@ mod tests {
         copy_kit(&vimp, &root.join("multiplayer"))?;
         let here = std::net::Ipv4Addr::LOCALHOST;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut host = Host::start(&root, here, port, "SECRETWORD", &[])?;
+        let mut host = Host::start(&root, here, port, "SECRETWORD", &[], false)?;
         let until = |what: &str, f: &mut dyn FnMut() -> bool| -> Result<()> {
             let t = Instant::now();
             while !f() {
@@ -1148,11 +1167,11 @@ mod tests {
         assert!(log().contains("masterlist: off") && !log().contains("SECRETWORD"), "{}", log());
         // A server that asks for no password (here: an empty one) is stopped, not left open.
         let free = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut unlocked = Host::launch(&root, here, free, "", None, Ok(Shared::default()))?;
+        let mut unlocked = Host::launch(&root, here, free, "", None, Ok(Shared::default()), false)?;
         until("the open server to be stopped", &mut || unlocked.ended().is_some_and(|w| w.contains("did not ask")))?;
         drop(unlocked);
         // A second one on the same port says why it cannot run.
-        let mut second = Host::start(&root, here, port, "OTHER", &[])?;
+        let mut second = Host::start(&root, here, port, "OTHER", &[], false)?;
         until("the second server to give up", &mut || second.ended().is_some())?;
         drop(second);
         drop(host);
@@ -1335,7 +1354,7 @@ mod tests {
 
         // A friend on another installation gets them, plays with them alone, and has their own back after.
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "hunter2", &off)?;
+        let host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "hunter2", &off, false)?;
         let offered = host.mods.clone().map_err(anyhow::Error::msg)?;
         assert_eq!(offered.mods, ["Menu.asi"]);
         let t = Instant::now();

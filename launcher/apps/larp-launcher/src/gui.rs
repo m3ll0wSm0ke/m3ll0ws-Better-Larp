@@ -215,6 +215,7 @@ const BANNER_NEXT: u32 = 5324;
 const TOP_CHARACTERS: u32 = 5330;
 const CHAR_UPLOAD: u32 = 5331;
 const CHAR_DELETE: u32 = 5340; // one per character
+const CHAR_BRING: u32 = 5040; // one per character
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -3370,6 +3371,7 @@ impl AppState {
                 ensure!(self.blender.is_some(), "Blender 4.2 or newer is needed to upload a model (blender.org)");
                 return Ok(Action::PickCharacter);
             }
+            CHAR_BRING..=5071 => self.bring_character((id - CHAR_BRING) as usize)?,
             CHAR_DELETE..=5371 => self.delete_character((id - CHAR_DELETE) as usize)?,
             MOD_ADD => {
                 ensure!(self.writable(), "Read only");
@@ -3522,7 +3524,7 @@ impl AppState {
                 _ => Home,
             }),
             mod_updates::LINK..=mod_updates::CHECK_ALL => return self.mod_update_action(id),
-            multiplayer::FIELD..=multiplayer::DECLINE | multiplayer::MOD..=multiplayer::MOD_LAST => {
+            multiplayer::FIELD..=multiplayer::SKIP | multiplayer::MOD..=multiplayer::MOD_LAST => {
                 return self.session_action(id);
             }
             PLAY | DONE => {
