@@ -216,14 +216,15 @@ const LOOK_PAGE: u32 = 5323;
 const BANNER_NEXT: u32 = 5324;
 const HOME_MUSIC: u32 = 5325;
 const HOME_SHUFFLE: u32 = 5326;
-const TOP_BENCHMARK: u32 = 5327;
-const BENCH_DRIVE: u32 = 5328;
-const BENCH_FULL: u32 = 5329;
-const BENCH_START: u32 = 5330;
-const BENCH_STOP: u32 = 5331;
-const BENCH_SEND: u32 = 5332;
-const BENCH_COPY: u32 = 5333;
-const BENCH_DONT: u32 = 5334;
+// The Benchmark tab: 970 to 977 (clear of the Characters page's 5330 and up, from am-not-a-dog's branch).
+const TOP_BENCHMARK: u32 = 970;
+const BENCH_DRIVE: u32 = 971;
+const BENCH_FULL: u32 = 972;
+const BENCH_START: u32 = 973;
+const BENCH_STOP: u32 = 974;
+const BENCH_SEND: u32 = 975;
+const BENCH_COPY: u32 = 976;
+const BENCH_DONT: u32 = 977;
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -3151,7 +3152,7 @@ impl AppState {
                 self.goto(PAGES[(id - NAV) as usize])
             }
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS | TOP_ACHIEVEMENTS => self.goto(Achievements),
-            VERSION_LIST..=BENCH_DONT | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
+            VERSION_LIST..=HOME_SHUFFLE | PRESET_LIST..SEGMENT_END | TOP_BENCHMARK..=BENCH_DONT => return self.shell_action(id, dir),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {
