@@ -1441,6 +1441,9 @@ fn interact(root: &Path) -> Result<()> {
             if visible && let Some(ms) = v.app.picture_wait() {
                 wait = wait.min(ms);
             }
+            if visible && let Some(ms) = v.app.figure_wait() {
+                wait = wait.min(ms);
+            }
             if v.app.tip_due {
                 wait = wait.min(60);
             }

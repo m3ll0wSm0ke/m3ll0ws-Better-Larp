@@ -11,6 +11,7 @@ use windows::{
     Win32::{
         Foundation::RECT,
         Graphics::{Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Direct3D12::*, Dxgi::Common::*},
+        Media::{timeBeginPeriod, timeEndPeriod},
     },
     core::{Result, s},
 };
@@ -85,7 +86,23 @@ struct Picture {
     depth: ID3D12Resource,
     plain: ID3D12Resource,
 }
+/// Windows keeps short waits exact while this is there; otherwise the turning would stutter between 15 and 31 ms.
+struct Exact;
+impl Exact {
+    fn new() -> Self {
+        // SAFETY: undone in `drop`.
+        unsafe { timeBeginPeriod(1) };
+        Self
+    }
+}
+impl Drop for Exact {
+    fn drop(&mut self) {
+        // SAFETY: as begun in `new`.
+        unsafe { timeEndPeriod(1) };
+    }
+}
 pub struct FigureRenderer {
+    _exact: Exact,
     root: ID3D12RootSignature,
     draw: ID3D12PipelineState,
     lay: ID3D12PipelineState,
@@ -162,6 +179,7 @@ impl FigureRenderer {
             desc.SampleDesc.Count = 1;
             let lay = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Self {
+                _exact: Exact::new(),
                 root,
                 draw,
                 lay,

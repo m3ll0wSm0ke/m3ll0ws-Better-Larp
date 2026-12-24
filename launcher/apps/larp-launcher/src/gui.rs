@@ -2099,7 +2099,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.holiday_live || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.holiday_live || self.picture_wait().is_some() || self.figure_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
     }
     fn start(
         &mut self,
