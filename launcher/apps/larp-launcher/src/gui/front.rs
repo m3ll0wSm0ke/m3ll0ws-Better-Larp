@@ -180,7 +180,8 @@ impl AppState {
             let id = PRESET_LIST + i as u32;
             let r = Rect::new(left.x + 12., left.y + 12. + n as f32 * step - self.scroll, left.w - 24., step - 8.);
             let on = shown == i;
-            p.rect(r, veil(if on { 0.2 } else if self.highlighted(id) { 0.15 } else { 0.08 }), 17.);
+            p.rect(r, veil(if on { 0.2 } else { 0.08 }), 17.);
+            self.light(p, id, r, 17.);
             if on {
                 p.border(r, CYAN.alpha(if self.mode == InputMode::Pointer { 1. } else { 0.5 }), 2., 17., None);
             }
@@ -285,9 +286,7 @@ impl AppState {
         say(p, about, r.x + 50., r.y + 63., 15.5, SUB);
         if able {
             let hit = Rect::new(r.x + 8., r.y + 8., r.w - 16., 68.);
-            if self.highlighted(BEER_RR) {
-                p.rect(hit, veil(0.06), 14.);
-            }
+            self.light(p, BEER_RR, hit, 14.);
             self.toggle(p, BEER_RR, r.right() - 76., r.y + 24., on);
             p.hit(BEER_RR, Part::Toggle, hit);
             self.ring(p, BEER_RR, hit, 14.);
@@ -309,9 +308,7 @@ impl AppState {
         }
         if !own {
             let u = Rect::new(r.right() - 100., line - 23., 84., 34.);
-            if self.highlighted(RAYS_UNDO) {
-                p.rect(u, veil(0.14), 17.);
-            }
+            self.light(p, RAYS_UNDO, u, 17.);
             icon(p, Icon::Undo, u.x + 18., u.y + 17., WHITE);
             strong(p, "Undo", u.x + 32., line, 15.5, WHITE);
             p.hit(RAYS_UNDO, Part::Button, u);
