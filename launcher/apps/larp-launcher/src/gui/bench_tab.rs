@@ -7,7 +7,7 @@ use larp_launcher::benchmark::{self as bench, Choice, Phase, Results, Run, Times
 
 /// m3ll0w's own police fight results, shown under Full (owner: "then my own fight results ... use a fresh run").
 /// From this launcher's Full benchmark on m3ll0w's PC.
-pub(super) const OWNER_FIGHT: &str = "m3ll0w's own: 26.2 to 29.0 fps (RTX 3060 Ti 8 GB, 2026-12-24, the lighter fight before this one).";
+pub(super) const OWNER_FIGHT: &str = "m3ll0w's own: 17.3 to 19.9 fps (RTX 3060 Ti 8 GB, three fresh fights, 2026-12-24).";
 
 /// Where the results may be sent once m3ll0w gives an address (owner: "It stays None, with the button hidden").
 pub(super) const INBOX: Option<&str> = None;
