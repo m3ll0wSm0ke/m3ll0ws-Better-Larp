@@ -1320,9 +1320,14 @@ impl AppState {
             "Downloading (MB)"
         };
         let version = entry.version.clone();
-        self.start(label, move |progress| {
+        self.start_update(label, move |progress| {
+            let mut watch = |stage, done, total| {
+                if let Ok(mut p) = progress.lock() {
+                    (p.stage, p.bytes_done, p.bytes_total) = (stage, done, total);
+                }
+            };
             Ok(Job::Updated(
-                versions::install(&root, &entry, &*http, &progress)?,
+                versions::install_watched(&root, &entry, &*http, &mut watch)?,
                 version,
             ))
         })
