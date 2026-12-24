@@ -21680,6 +21680,24 @@ struct Presenter {
     paced: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
+    /// Made with frame generation asked for ([`remake_for_generation`]).
+    for_generation: bool,
+}
+
+/// Whether a swap chain has to be made again because frame generation was
+/// turned on after it was made. Once: the new one is made for it, whatever
+/// queue it got. Another's proxy (Streamline, XeSS) is left alone.
+fn remake_for_generation(made_for: bool, asked: bool, proxied: bool) -> bool {
+    asked && !made_for && !proxied
+}
+
+#[cfg(test)]
+#[test]
+fn frame_generation_turned_on_while_playing_makes_the_swap_chain_again_once() {
+    assert!(remake_for_generation(false, true, false));
+    assert!(!remake_for_generation(true, true, false), "made for it already");
+    assert!(!remake_for_generation(false, false, false), "off");
+    assert!(!remake_for_generation(false, true, true), "a proxy's swap chain");
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -23892,6 +23910,25 @@ impl Host {
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
         }
+        // Frame generation turned on while playing: a swap chain made with it
+        // off presents on the title's graphics queue, where each generated
+        // picture waits behind the next frame's draws and reaches the screen
+        // together with the frame it should come before. Made again as a start
+        // with frame generation on makes it (queue and buffers).
+        if let Some(p) = presenter.as_ref()
+            && remake_for_generation(
+                p.for_generation,
+                crate::dlssfg::asked_count() != 0,
+                crate::xefg::on() || crate::xefg::presents() || crate::slfg::live(),
+            )
+        {
+            settle_now(WHY_SYNC);
+            if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None) {
+                return None;
+            }
+            tracing::info!(frame, "swap chain: made again for frame generation, turned on while playing");
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -24454,7 +24491,8 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
-            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // The same window again: its display mode is the player's by now.
+            let same_window = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel) == hwnd.0 as usize;
             set_shown_swap_size(width, height);
             install_pcl_ping_hook(hwnd);
             let fg = GetForegroundWindow();
@@ -24472,8 +24510,11 @@ impl Host {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => crate::qa_remote::DISPLAY_BORDERLESS,
                 _ => crate::qa_remote::DISPLAY_WINDOWED,
             };
-            DISPLAY_MODE_STATE.store(init_mode, Ordering::Release);
+            if !same_window {
+                DISPLAY_MODE_STATE.store(init_mode, Ordering::Release);
+            }
             match display_mode.as_str() {
+                _ if same_window => {}
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
@@ -24518,6 +24559,7 @@ impl Host {
                 paced: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
+                for_generation: !frame_generation_off(),
             })
         }
     }
