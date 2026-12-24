@@ -1703,7 +1703,7 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
         missing,
     });
     let found = |a: &AppState, set: &str, missing| -> Result<multiplayer::Found> {
-        Ok(multiplayer::Found { request: a.multi.asked()?, visit: visit(set, missing) })
+        Ok(multiplayer::Found::new(a.multi.asked()?, visit(set, missing)))
     };
     assert_eq!(click(&mut a, multiplayer::JOIN)?, Action::None);
     assert!(a.polling() && a.multi.joining().is_some());
@@ -1802,6 +1802,64 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn others_characters_are_asked_about_and_a_no_still_plays() -> Result<()> {
+    use larp_launcher::shared_characters::Theirs;
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    fs::create_dir_all(a.root.join("multiplayer"))?;
+    fs::write(a.root.join("multiplayer/vimp.exe"), b"fixture")?;
+    click(&mut a, NAV + 9)?; // Multiplayer
+    frame(&mut a)?;
+    type_into(&mut a, 0, "Jay")?;
+    type_into(&mut a, 1, "100.64.0.5:7788 HUNTER2222")?;
+    a.commit_session_field();
+    let theirs = |i: usize| Theirs { name: format!("Character {i}"), player: "Ann".into(), sha256: format!("{i:02x}").repeat(32), size: 5 << 20 };
+    let found = |a: &AppState, n: Option<usize>| -> Result<multiplayer::Found> {
+        let mut visit = core::multiplayer::Visit::pretend(Default::default());
+        visit.characters = n.map(|n| (0..n).map(theirs).collect());
+        Ok(multiplayer::Found::new(a.multi.asked()?, visit))
+    };
+    let wait = |a: &mut AppState| -> Result<Action> {
+        for _ in 0..200 {
+            match a.poll_join()? {
+                Action::None => std::thread::sleep(Duration::from_millis(50)),
+                other => return Ok(other),
+            }
+        }
+        bail!("the game never started")
+    };
+    // A host that does not allow them: no question.
+    let f = found(&a, None)?;
+    assert_eq!(a.found(f)?, Action::Play);
+    a.take_session();
+    // Asked; a no plays, and nothing came here. (The stand-in program can do nothing, which keeps nobody out either.)
+    let f = found(&a, Some(8))?;
+    assert_eq!(a.found(f)?, Action::None);
+    frame(&mut a)?;
+    shot(&a, "multiplayer_characters.png")?;
+    assert!(parts(&a, multiplayer::JOIN).is_empty() && a.take_session().is_none());
+    assert_eq!(click(&mut a, multiplayer::SKIP)?, Action::None);
+    assert_eq!(wait(&mut a)?, Action::Play);
+    assert!(a.take_session().is_some() && core::characters::list(&a.root).is_empty());
+    // Switched off: not even asked.
+    frame(&mut a)?;
+    click(&mut a, multiplayer::SEE)?;
+    assert!(core::multiplayer::Prefs::load(&a.root).others_off);
+    let f = found(&a, Some(1))?;
+    a.found(f)?;
+    assert!(a.multi.people.is_none());
+    assert_eq!(wait(&mut a)?, Action::Play);
+    a.take_session();
+    // Hosting: off until the player switches it on.
+    frame(&mut a)?;
+    assert!(!a.multi.prefs.allow_characters);
+    click(&mut a, multiplayer::ALLOW)?;
+    assert!(core::multiplayer::Prefs::load(&a.root).allow_characters);
+    frame(&mut a)?;
+    shot(&a, "multiplayer_switches.png")
+}
+
 /// The page while a real server runs. Needs `LMB_TEST_VIMP`, as multiplayer.rs's own tests.
 #[cfg(windows)]
 #[test]
@@ -1852,7 +1910,7 @@ fn multiplayer_page_hosts() -> Result<()> {
 fn home_tabs_do_not_share_a_number_with_the_multiplayer_page() {
     // Owner 2026-12-20: What's new / System health took 88-89 once, and typing on Multiplayer went to the tab.
     for id in [NEWS_TAB, HEALTH_TAB] {
-        assert!(!(multiplayer::FIELD..=multiplayer::DECLINE).contains(&id), "{id}");
+        assert!(!(multiplayer::FIELD..=multiplayer::SKIP).contains(&id), "{id}");
         assert!(!(multiplayer::MOD..=multiplayer::MOD_LAST).contains(&id), "{id}");
     }
 }

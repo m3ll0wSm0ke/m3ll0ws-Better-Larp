@@ -7,11 +7,12 @@ use larp_launcher::preflight::HealthSeverity;
 use larp_settings_core::tips;
 
 /// The tabs of the top bar: name, id, page.
-pub(super) const TOP: [(&str, u32, Page); 8] = [
+pub(super) const TOP: [(&str, u32, Page); 9] = [
     ("Home", NAV, Page::Home),
     ("Presets", TOP_PRESETS, Page::Presets),
     ("Settings", TOP_SETTINGS, Page::Graphics),
     ("Mods", NAV + 7, Page::Mods),
+    ("Characters", TOP_CHARACTERS, Page::Characters),
     ("Multiplayer", NAV + 9, Page::Multiplayer),
     ("Benchmark", TOP_BENCHMARK, Page::Benchmark),
     ("Achievements", TOP_ACHIEVEMENTS, Page::Achievements),
