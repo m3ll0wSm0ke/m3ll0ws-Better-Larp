@@ -52,6 +52,13 @@ pub extern "C" fn LarpMenuWheel() -> i32 {
     catch_unwind(larp_hle::modules::gameinput::mouse::take_mod_menu_wheel).unwrap_or(0)
 }
 
+/// Which buttons the player's pad has, for a mod's on-screen names: 1 a PlayStation pad (Cross, Circle, L1...) is
+/// connected, 0 any other (A, B, LB...). An engine before 2.1 does not have it: the names stay Xbox's.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpPadKind() -> u32 {
+    catch_unwind(|| u32::from(larp_hle::modules::gameinput::playstation_pad())).unwrap_or(0)
+}
+
 /// 1 when F10 or Start+Select was pressed since the last call.
 #[unsafe(no_mangle)]
 pub extern "C" fn LarpMenuAsked() -> u32 {

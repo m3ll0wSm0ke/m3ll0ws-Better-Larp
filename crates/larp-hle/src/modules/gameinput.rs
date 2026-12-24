@@ -52,6 +52,11 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// The same without listing devices (the pad threads keep it up to date): cheap enough for a menu's every frame.
+pub fn playstation_pad() -> bool {
+    !script::physical_input_locked() && playstation::connected()
+}
+
 pub(crate) fn set_touchpad_map(on: bool) {
     touchpad::set_enabled(on);
 }
