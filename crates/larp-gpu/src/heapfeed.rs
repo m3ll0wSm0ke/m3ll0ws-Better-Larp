@@ -61,13 +61,18 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod behind;
 mod fastcopy;
 mod keep;
 pub(crate) use keep::keep as keep_upload;
 
-/// Whether enqueue announcements are batched for [`written_all`]: `LARP_HEAPFEED_FAST_COPY` on and
-/// `LARP_HEAPFEED_FAST_COPY_THREADS` above zero.
-pub fn fast_copy_on() -> bool {
+/// Whether enqueue announcements are batched for [`written_all`]: `LARP_HEAPFEED_BEHIND` on, or
+/// `LARP_HEAPFEED_FAST_COPY` on and `LARP_HEAPFEED_FAST_COPY_THREADS` above zero.
+pub fn batches_on() -> bool {
+    behind::on() || fast_copy_on()
+}
+
+fn fast_copy_on() -> bool {
     fastcopy::on() && fastcopy::shared().has_helpers()
 }
 
@@ -1638,8 +1643,12 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 
 /// [`written`] of each range in turn. With `LARP_HEAPFEED_FAST_COPY` on and the card buffer in
 /// direct ReBAR memory, a batch of at least `LARP_HEAPFEED_FAST_COPY_MIN` bytes is copied by this
-/// thread and the copy helpers together, every byte landed before it returns.
+/// thread and the copy helpers together, every byte landed before it returns. With
+/// `LARP_HEAPFEED_BEHIND` on it is handed to a worker instead, and the next submission waits for it.
 pub fn written_all(ranges: &[(usize, usize, Event)]) {
+    if behind::on() && on() && written_behind(ranges) {
+        return;
+    }
     let direct = routed(ranges, |r| fast_copy_on() && on() && written_direct_all(r), written);
     #[cfg(feature = "diagnostics")]
     if !direct {
@@ -1665,6 +1674,49 @@ fn batch_bytes(ranges: &[(usize, usize, Event)]) -> usize {
 
 fn shares(stop: usize, mapped: usize, checking: bool, bytes: usize, min: usize) -> bool {
     stop != 0 && mapped != 0 && !checking && bytes >= min
+}
+
+/// Hands a batch to the worker of [`behind`]. False: not direct ReBAR memory, too small to be worth
+/// it, or no worker; nothing was done.
+fn written_behind(ranges: &[(usize, usize, Event)]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let checking = check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let checking = false;
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let heap = (RANGE[0].load(Ordering::Acquire) as usize, stop, MAPPED_BASE.load(Ordering::Acquire));
+    if !shares(stop, heap.2, checking, batch_bytes(ranges), behind::LEAST) {
+        return false;
+    }
+    let to = behind::shared();
+    to.ready() && {
+        hand_behind(to, ranges, heap);
+        true
+    }
+}
+
+fn hand_behind(to: &'static behind::Behind, ranges: &[(usize, usize, Event)], heap: (usize, usize, usize)) {
+    let mut plan = Plan::default();
+    with_cards_own_here(|own| direct_plan(ranges, heap, own, &mut plan));
+    for &step in &plan.steps {
+        if let Step::Count(at, n) = step {
+            count(at, n);
+        }
+    }
+    if plan.pieces.is_empty() {
+        return;
+    }
+    // Smaller writes buffered before this go up before it.
+    if COALESCE_PENDING.load(Ordering::Acquire) != 0 {
+        for p in &plan.pieces {
+            flush_overlapping_slots(p.src - heap.0, p.len);
+        }
+    }
+    let guard = enter_epoch();
+    if !heapfeed_fast_on() || !DIRECT_DIRTY.load(Ordering::Relaxed) {
+        DIRECT_DIRTY.store(true, Ordering::Release);
+    }
+    to.hand(plan.pieces, guard);
 }
 
 fn written_direct_all(ranges: &[(usize, usize, Event)]) -> bool {
@@ -1834,6 +1886,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         let from = address.max(start);
         let to = end.min(stop);
         if from < to {
+            if behind::on() {
+                behind::shared().settle(from, to);
+            }
             written_rebar_fast(start, stop, mapped_base, from, to, event);
         }
         return;
@@ -4136,5 +4191,136 @@ mod coalesce_tests {
                 "thread {tid} straddle slice lost final write"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod behind_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const PAGE: usize = 64 << 10;
+
+    /// The epochs, counts and coalesce slots are the process's own: one test at a time.
+    fn alone() -> (std::sync::MutexGuard<'static, ()>, std::sync::MutexGuard<'static, ()>) {
+        let gate = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static ONE: Mutex<()> = Mutex::new(());
+        (gate, ONE.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn worker(copy: fn(usize, *mut u8, usize)) -> &'static behind::Behind {
+        let b: &'static behind::Behind = Box::leak(Box::new(behind::Behind::new(copy)));
+        assert!(b.ready());
+        b
+    }
+
+    fn plain(src: usize, dst: *mut u8, len: usize) {
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst, len) };
+    }
+
+    static HELD: AtomicBool = AtomicBool::new(false);
+    fn held(src: usize, dst: *mut u8, len: usize) {
+        while HELD.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        plain(src, dst, len);
+    }
+
+    fn memory(pages: usize) -> (&'static mut [u8], &'static mut [u8]) {
+        let title: Vec<u8> = (0..pages * PAGE).map(|i| (i * 31 + i / 251) as u8).collect();
+        (title.leak(), vec![0xEEu8; pages * PAGE].leak())
+    }
+
+    /// What a submission does before it goes: the epoch turned and waited for.
+    fn submission() {
+        let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        wait_in_flight(EPOCH.fetch_xor(1, Ordering::SeqCst) & 1);
+    }
+
+    #[test]
+    fn the_render_thread_goes_on_and_the_submission_waits_for_the_bytes() {
+        let _alone = alone();
+        let (title, card) = memory(4);
+        let start = title.as_ptr() as usize;
+        let heap = (start, start + title.len(), card.as_mut_ptr() as usize);
+        HELD.store(true, Ordering::SeqCst);
+        // Returns although the copy is held.
+        hand_behind(worker(held), &[(start, PAGE, Event::TransientRelease), (start + 2 * PAGE, PAGE, Event::TransientRetired)], heap);
+        assert!(card.iter().all(|&b| b == 0xEE));
+        assert!(any_in_flight_either(), "a submission must see the batch");
+        let (tx, rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            submission();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(), "the submission went before the bytes");
+        HELD.store(false, Ordering::SeqCst);
+        rx.recv_timeout(Duration::from_secs(10)).expect("the submission never went");
+        sender.join().unwrap();
+        assert_eq!(card[..PAGE], title[..PAGE]);
+        assert!(card[PAGE..2 * PAGE].iter().all(|&b| b == 0xEE));
+        assert_eq!(card[2 * PAGE..3 * PAGE], title[2 * PAGE..3 * PAGE]);
+    }
+
+    #[test]
+    fn a_newer_write_of_the_same_bytes_waits_and_others_do_not() {
+        let _alone = alone();
+        let (title, card) = memory(3);
+        let start = title.as_ptr() as usize;
+        let heap = (start, start + title.len(), card.as_mut_ptr() as usize);
+        let b = worker(held);
+        HELD.store(true, Ordering::SeqCst);
+        hand_behind(b, &[(start + PAGE, PAGE, Event::TransientRelease)], heap);
+        b.settle(start, start + PAGE);
+        b.settle(start + 2 * PAGE, start + 3 * PAGE);
+        let (tx, rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            b.settle(start + 2 * PAGE - 1, start + 2 * PAGE + 1);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(60)).is_err(), "a newer write overtook the older copy");
+        HELD.store(false, Ordering::SeqCst);
+        rx.recv_timeout(Duration::from_secs(10)).expect("the newer write never went");
+        writer.join().unwrap();
+        submission();
+    }
+
+    #[test]
+    fn many_threads_batches_all_land_before_their_submission() {
+        let _alone = alone();
+        let b = worker(plain);
+        let threads: Vec<_> = (0..4u8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let (title, card) = memory(3);
+                    let start = title.as_ptr() as usize;
+                    let heap = (start, start + title.len(), card.as_mut_ptr() as usize);
+                    for round in 0..300usize {
+                        // As the title: a page is written again only after its lists' submission.
+                        title.fill((round as u8).wrapping_mul(7) ^ t);
+                        hand_behind(b, &[(start + 5, 2 * PAGE, Event::TransientRelease)], heap);
+                        hand_behind(b, &[(start + PAGE, 2 * PAGE, Event::TransientRetired)], heap);
+                        submission();
+                        assert!(card[5..] == title[5..], "thread {t} round {round}: bytes missing after the submission");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("a batch thread failed");
+        }
+        assert!(!any_in_flight_either());
+    }
+
+    #[test]
+    fn a_batch_in_the_cards_own_range_hands_over_nothing() {
+        let _alone = alone();
+        let (title, card) = memory(1);
+        let start = title.as_ptr() as usize;
+        let heap = (start, start + title.len(), card.as_mut_ptr() as usize);
+        hand_behind(worker(plain), &[(start + 2 * PAGE, PAGE, Event::TransientRelease)], heap);
+        submission();
+        assert!(card.iter().all(|&b| b == 0xEE));
     }
 }
