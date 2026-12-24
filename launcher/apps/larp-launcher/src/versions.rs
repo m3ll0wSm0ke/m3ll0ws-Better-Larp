@@ -2,7 +2,7 @@
 //! `versions/`, so rolling back works offline. Saves and `lmb.toml` are never part of a package.
 
 use super::*;
-use crate::updater::{self, HttpClient, ReleaseInfo, SUMS, UpdateApplyReport};
+use crate::updater::{self, HttpClient, ReleaseInfo, SUMS, UpdateApplyReport, UpdateStage};
 use larp_settings::legacy::{EngineCompat, check_engine_version, parse_engine_version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -175,12 +175,27 @@ fn prune(root: &Path, spare: &str) {
     }
 }
 
-/// Install `entry` from its kept copy, or download it. The version being replaced is kept first.
+/// As [`install_watched`], counting only the downloaded MiB in `progress`.
 pub fn install(
     root: &Path,
     entry: &Entry,
     client: &dyn HttpClient,
     progress: &std::sync::atomic::AtomicUsize,
+) -> Result<UpdateApplyReport> {
+    install_watched(root, entry, client, &mut |stage, done, _| {
+        if stage == UpdateStage::Downloading {
+            progress.store((done >> 20) as usize, std::sync::atomic::Ordering::Relaxed)
+        }
+    })
+}
+
+/// Install `entry` from its kept copy, or download it. The version being replaced is kept first. `watch` hears each step,
+/// with the bytes received and the whole size while downloading.
+pub fn install_watched(
+    root: &Path,
+    entry: &Entry,
+    client: &dyn HttpClient,
+    watch: &mut dyn FnMut(UpdateStage, u64, Option<u64>),
 ) -> Result<UpdateApplyReport> {
     ensure!(!entry.current, "This version is already installed");
     crate::launch::ensure_idle(root)?;
@@ -203,13 +218,15 @@ pub fn install(
                 }
                 (None, None) => bail!("This release has no checksum, so it cannot be verified"),
             };
-            (
-                client.get_with_progress(url, MAX_PACKAGE as usize, progress)?,
-                sha,
-            )
+            watch(UpdateStage::Downloading, 0, r.total_bytes);
+            let bytes = client.get_bytes_with_progress(url, MAX_PACKAGE as usize, &[], &mut |done, total| {
+                watch(UpdateStage::Downloading, done, total.or(r.total_bytes))
+            })?;
+            (bytes, sha)
         }
         _ => bail!("Version not available"),
     };
+    watch(UpdateStage::Verifying, 0, None);
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&sha),
         "The package is damaged. Nothing was changed"
@@ -220,6 +237,7 @@ pub fn install(
         "The package holds {inside_version} instead of {}",
         entry.version
     );
+    watch(UpdateStage::Applying, 0, None);
     let kept = keep_current(root)?;
     let mut report = updater::apply_staged_update(root, &bytes, Some(&sha))?;
     prune(root, &entry.version);
@@ -326,6 +344,36 @@ mod tests {
 
     const ONE: &str = "0.7.0-better.1";
     const TWO: &str = "0.7.0-better.2";
+
+    #[test]
+    fn an_update_tells_its_size_and_each_step_for_the_load_bar() -> Result<()> {
+        struct Pieces(Vec<u8>);
+        impl HttpClient for Pieces {
+            fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            fn get_bytes_with_progress(&self, _: &str, _: usize, _: &[(&str, &str)], on: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>> {
+                on(self.0.len() as u64 / 2, None); // a server that does not say the size: the release's own is used
+                on(self.0.len() as u64, None);
+                Ok(self.0.clone())
+            }
+        }
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        installed(root, ONE, &[])?;
+        let zip = package(TWO, &[])?;
+        let size = zip.len() as u64;
+        let mut entry = online(TWO, &zip);
+        entry.online.as_mut().unwrap().total_bytes = Some(size);
+        let mut seen = vec![];
+        install_watched(root, &entry, &Pieces(zip), &mut |s, done, total| seen.push((s, done, total)))?;
+        use UpdateStage::*;
+        assert_eq!(seen, [
+            (Downloading, 0, Some(size)), (Downloading, size / 2, Some(size)), (Downloading, size, Some(size)),
+            (Verifying, 0, None), (Applying, 0, None),
+        ]);
+        Ok(())
+    }
 
     #[test]
     fn update_then_offline_roll_back_restores_the_exact_release() -> Result<()> {

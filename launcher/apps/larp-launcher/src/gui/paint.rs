@@ -536,7 +536,8 @@ impl AppState {
             };
             let undo = self.undo.is_some() && self.task.is_none();
             // A long message takes a second line: the toast grows upward (a bar's progress stays one line).
-            let width = if undo { 435. } else { 540. };
+            // With a load bar the text keeps a fixed share, so the bar beside it stands still while the numbers count.
+            let width = if bar_frac.is_some() { 330. } else if undo { 435. } else { 540. };
             let lines = if bar_frac.is_none() && p.measure(&msg, ty(16.), false) > width {
                 let mut first = String::new();
                 let mut rest = msg.as_str();
@@ -560,23 +561,19 @@ impl AppState {
             p.rect(r, Rgba::hex(0x1d3347), 27.);
             p.border(r, CYAN.alpha(0.45), 1., 27., None);
 
-            let text_y = if bar_frac.is_some() {
-                r.y + 27.
-            } else {
-                r.y + 33.
-            };
+            let text_y = r.y + 33.;
             for (i, t) in lines.iter().enumerate() {
                 label(&mut p, t, r.x + 17., text_y + 22. * i as f32, 16., WHITE);
             }
             if let Some(frac) = bar_frac {
-                let bar = Rect::new(r.x + 17., r.bottom() - 12., r.w - 34., 5.);
-                p.rect(bar, LINE, 3.);
+                let bar = Rect::new(r.x + 17. + width + 12., r.y + r.h * 0.5 - 5., r.w - width - 51., 10.);
+                p.rect(bar, WHITE.alpha(0.16), 5.);
                 match frac {
                     Some(f) => {
                         p.rect(
-                            Rect::new(bar.x, bar.y, (bar.w * f).max(8.), bar.h),
+                            Rect::new(bar.x, bar.y, (bar.w * f).max(10.), bar.h),
                             CYAN,
-                            3.,
+                            5.,
                         );
                     }
                     None => {
@@ -590,7 +587,7 @@ impl AppState {
                         p.rect(
                             Rect::new(bar.x + (bar.w - w) * phase, bar.y, w, bar.h),
                             CYAN,
-                            3.,
+                            5.,
                         );
                     }
                 }

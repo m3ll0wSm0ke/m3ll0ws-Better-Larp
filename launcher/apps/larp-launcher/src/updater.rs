@@ -221,11 +221,9 @@ impl UpdateProgress {
                 .bytes_total
                 .filter(|&t| t > 0)
                 .map(|t| (self.bytes_done as f32 / t as f32).clamp(0.0, 1.0)),
-            UpdateStage::Verifying => Some(0.92),
-            UpdateStage::Extracting => Some(0.95),
-            UpdateStage::Applying => Some(0.98),
             UpdateStage::Restarting => Some(1.0),
-            UpdateStage::Idle | UpdateStage::Checking => None,
+            // How long these take is not known: a moving bar, never one that goes back after a full download.
+            _ => None,
         }
     }
 
@@ -243,20 +241,20 @@ impl UpdateProgress {
                 Some(total) => {
                     let pct = ((self.bytes_done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
                     format!(
-                        "Downloading update · {} / {} ({:.0}%)",
-                        format_bytes(self.bytes_done),
-                        format_bytes(total),
-                        pct
+                        "Downloading · {} of {} MB · {:.0}%",
+                        self.bytes_done >> 20,
+                        total.div_ceil(1 << 20),
+                        pct.floor()
                     )
                 }
                 None if self.bytes_done > 0 => {
-                    format!("Downloading update · {}", format_bytes(self.bytes_done))
+                    format!("Downloading · {}", format_bytes(self.bytes_done))
                 }
                 None => "Downloading update…".into(),
             },
-            UpdateStage::Verifying => "Verifying SHA-256 checksum…".into(),
-            UpdateStage::Extracting => "Extracting update safely…".into(),
-            UpdateStage::Applying => "Applying update & preserving user files…".into(),
+            UpdateStage::Verifying => "Checking the download…".into(),
+            UpdateStage::Extracting => "Unpacking…".into(),
+            UpdateStage::Applying => "Installing, your saves stay…".into(),
             UpdateStage::Restarting => "Restarting updated launcher…".into(),
         }
     }

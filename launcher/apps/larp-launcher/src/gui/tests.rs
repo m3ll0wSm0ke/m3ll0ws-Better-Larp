@@ -1680,6 +1680,145 @@ fn shot(a: &AppState, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The glass slider goes where the pointer is, both ways, shows it at once, and saves once after it is let go.
+#[test]
+fn the_glass_slider_follows_the_pointer_and_saves_once() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Look);
+    frame(&mut a)?;
+    let track = a.hits.iter().find(|h| h.node == LOOK_TINT && h.part == Part::SliderTrack).context("track")?.rect;
+    let at = |v: f32| (track.x + track.w * (9. + 300. * v) / 318., track.y + 4.); // high above the thin line
+    let disk = |a: &AppState| store::load_lmb(&a.root).unwrap().ui.glass_tint;
+    let file = |a: &AppState| fs::read(a.root.join("lmb.toml")).unwrap();
+    let (old, before) = (disk(&a), file(&a));
+    let tint = |a: &AppState| a.cfg.ui.glass_tint;
+    let (x, y) = at(0.8);
+    a.input(Input::Down(x, y))?;
+    assert_eq!(tint(&a), 80, "where it was pressed, at once");
+    let began = Instant::now();
+    for v in (0..=80).rev() {
+        a.input(Input::Move(at(v as f32 / 100.).0, y))?;
+        assert_eq!(tint(&a), v);
+    }
+    println!("81 drag steps: {:?}", began.elapsed());
+    a.input(Input::Move(track.x - 500., y + 300.))?;
+    assert_eq!(tint(&a), 0, "past the end and off the row: still in hand");
+    frame(&mut a)?;
+    shot(&a, "glass_0.png")?;
+    a.input(Input::Move(at(0.25).0, y))?;
+    assert!(file(&a) == before && disk(&a) == old, "nothing saved while it moves");
+    a.input(Input::Up(at(0.25).0, y))?;
+    a.input(Input::Move(at(0.9).0, y))?;
+    assert_eq!(tint(&a), 25, "let go");
+    assert!(a.pending.is_some());
+    let began = Instant::now();
+    a.flush()?;
+    println!("one save: {:?}", began.elapsed());
+    assert_eq!(disk(&a), 25);
+    assert!(a.message.is_empty() || a.message != "Launcher look");
+    // The row's name does not move it; the arrows do, both ways.
+    let name = (track.x - 200., track.y + track.h * 0.5);
+    a.input(Input::Down(name.0, name.1))?;
+    a.input(Input::Up(name.0, name.1))?;
+    assert_eq!(tint(&a), 25);
+    a.input(Input::Key(39))?;
+    assert_eq!(tint(&a), 35);
+    a.input(Input::Key(37))?;
+    a.input(Input::Key(37))?;
+    assert_eq!(tint(&a), 15);
+    a.flush()?;
+    assert_eq!(disk(&a), 15);
+    // Another window taking over keeps the value too.
+    a.input(Input::Down(at(0.6).0, y))?;
+    a.clear_pointer(false);
+    assert!(a.drag.is_none() && tint(&a) == 60);
+    a.flush()?;
+    assert_eq!(disk(&a), 60);
+    Ok(())
+}
+
+/// Every setting's slider can be dragged from end to end; the setting changes once, when it is let go.
+#[test]
+fn every_settings_slider_can_be_dragged() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let mut done = 0;
+    for page in [Page::Graphics, Page::Display, Page::Controls, Page::Overlay, Page::PreLaunch, Page::Experimental] {
+        a.goto(page);
+        for (i, row) in ROWS.iter().enumerate() {
+            let Kind::Slider { min, max, .. } = row.kind else { continue };
+            if !a.items().contains(&Item::Row(i)) || !a.enabled(i) {
+                continue;
+            }
+            // Scrolled until it is on screen.
+            (a.scroll, a.focus) = (0., ROW + i as u32);
+            let track = loop {
+                a.springs.remove(&902);
+                frame(&mut a)?;
+                let h = a.hits.iter().find(|h| h.node == ROW + i as u32 && h.part == Part::SliderTrack);
+                if let Some(h) = h.filter(|h| h.rect.y >= h.clip.y && h.rect.bottom() <= h.clip.bottom()) {
+                    break h.rect;
+                }
+                ensure!(a.scroll < a.scroll_max, "{} is never on screen", row.key);
+                a.scroll = (a.scroll + 200.).min(a.scroll_max);
+            };
+            let at = |f: f32| track.x + track.w * (9. + 210. * f) / 228.;
+            let y = track.y + 5.;
+            let before = row.value(&a.settings);
+            a.input(Input::Down(at(0.5), y))?;
+            a.input(Input::Move(at(1.) + 900., y + 200.))?;
+            assert_eq!(row.value(&a.settings), before, "{}: not before it is let go", row.key);
+            frame(&mut a)?;
+            a.input(Input::Up(at(1.) + 900., y))?;
+            assert_eq!(row.value(&a.settings), max.to_string(), "{}", row.key);
+            frame(&mut a)?;
+            a.input(Input::Down(at(1.), y))?;
+            a.input(Input::Move(at(0.), y))?;
+            a.input(Input::Up(at(0.), y))?;
+            let low = if row.key == "first_person_fov" { 0 } else { min };
+            assert_eq!(row.value(&a.settings), low.to_string(), "{}", row.key);
+            a.flush()?;
+            done += 1;
+        }
+    }
+    println!("{done} sliders dragged");
+    assert!(done >= 3, "{done}");
+    Ok(())
+}
+
+/// The load bar beside the update's text: grows with the download, in pictures with LMB_SHOT.
+#[test]
+fn an_update_shows_a_load_bar_beside_its_text() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    a.start_update("Downloading (MB)", move |_| {
+        let _ = wait.recv();
+        anyhow::bail!("done")
+    })?;
+    let mib = 1u64 << 20;
+    let mut pictures = vec![];
+    use updater::UpdateStage::*;
+    for (name, stage, done) in [("load_bar_8.png", Downloading, 20), ("load_bar_60.png", Downloading, 146), ("load_bar_100.png", Downloading, 243), ("load_bar_check.png", Verifying, 0), ("load_bar_install.png", Applying, 0)] {
+        {
+            let p = a.task.as_ref().unwrap().update_progress.as_ref().unwrap();
+            let mut p = p.lock().unwrap();
+            (p.stage, p.bytes_done, p.bytes_total) = (stage, done * mib, Some(243 * mib));
+        }
+        for _ in 0..40 {
+            frame(&mut a)?;
+        }
+        shot(&a, name)?;
+        pictures.push(a.task.as_ref().unwrap().update_progress.as_ref().unwrap().lock().unwrap().clone());
+    }
+    assert_eq!(pictures[0].summary(), "Downloading · 20 of 243 MB · 8%");
+    assert_eq!(pictures[2].fraction(), Some(1.));
+    assert_eq!(pictures[4].fraction(), None, "moves; it never goes back from full");
+    go.send(())?;
+    Ok(())
+}
+
 #[test]
 fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     let d = tempfile::tempdir()?;
@@ -2298,8 +2437,9 @@ fn gui_update_apply_downloads_verifies_sha256_and_preserves_user_files() -> Resu
 
     frame(&mut a)?;
     click(&mut a, UPDATE_APPLY)?;
-    // Through the Versions system: its download counter shows while it works.
+    // Through the Versions system: its load bar shows while it works.
     assert!(a.task.as_ref().is_some_and(|t| t.label == "Downloading (MB)"));
+    assert!(a.task.as_ref().is_some_and(|t| t.update_progress.is_some()));
     // Paint once while update progress bar is active to validate UI packet invariants.
     frame(&mut a)?;
     finish_task(&mut a)?;
