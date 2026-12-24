@@ -3,6 +3,8 @@ mod gui;
 #[cfg(windows)]
 mod pads;
 #[cfg(windows)]
+mod figure;
+#[cfg(windows)]
 mod scene;
 #[cfg(windows)]
 mod window;

@@ -263,6 +263,15 @@ impl<'a> Painter<'a> {
         self.push(quad);
     }
 
+    /// Light round `at` (px, reaching `reach` px), only within the rounded rectangle.
+    pub fn light(&mut self, r: Rect, color: Rgba, radius: f32, at: [f32; 2], reach: f32) {
+        let mut quad = q(Kind::Light, self.edges(r), color);
+        quad.radii = [pack_radius(radius * self.s); 4];
+        quad.uv = [at[0].max(0.) as u16, at[1].max(0.) as u16, 0, 0];
+        quad.param = reach;
+        self.push(quad);
+    }
+
     pub fn border(
         &mut self,
         r: Rect,

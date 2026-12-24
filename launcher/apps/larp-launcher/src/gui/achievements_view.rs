@@ -366,16 +366,16 @@ impl AppState {
         let id = ACH_ITEM_BASE + idx as u32;
         let r = Rect::new(x + LIST_X, top, LIST_W, ACH_ROW_H);
         let selected = self.ach_selected == idx;
-        let hot = self.highlighted(id);
         let unlocked = item.unlocked();
         let masked = self.cfg.achievements.hide_secrets && item.def.hidden && !unlocked;
         let tc = tier_color(item.def.tier);
 
         p.rect(
             r,
-            super::chrome::veil(if selected { 0.19 } else if hot { 0.15 } else { 0.08 }),
+            super::chrome::veil(if selected { 0.19 } else { 0.08 }),
             12.,
         );
+        self.light(p, id, r, 12.);
         p.border(
             r,
             if selected {
@@ -487,7 +487,7 @@ impl AppState {
             && hit_r.h >= 12.
         {
             p.hit(id, Part::Row, hit_r);
-            self.mark(p, id, hit_r);
+            self.ring(p, id, hit_r, 14.);
         }
     }
 
@@ -654,13 +654,13 @@ impl AppState {
     }
 
     fn paint_ach_toggle_row(&mut self, p: &mut Painter, id: u32, r: Rect, title: &str, on: bool) {
-        let hot = self.highlighted(id);
-        p.rect(r, super::chrome::veil(if hot { 0.16 } else { 0.08 }), 10.);
+        p.rect(r, super::chrome::veil(0.08), 10.);
+        self.light(p, id, r, 10.);
         let t = fit(p, title, r.w - 86., 16.5);
         label(p, &t, r.x + 12., r.y + 26., 16.5, WHITE);
         self.toggle(p, id, r.right() - 62., r.y + 5., on);
         p.hit(id, Part::Toggle, r);
-        self.mark(p, id, r);
+        self.ring(p, id, r, 14.);
     }
 
     fn paint_ach_stepper_row(
@@ -671,8 +671,8 @@ impl AppState {
         title: &str,
         value: &str,
     ) {
-        let hot = self.highlighted(id);
-        p.rect(r, super::chrome::veil(if hot { 0.16 } else { 0.08 }), 10.);
+        p.rect(r, super::chrome::veil(0.08), 10.);
+        self.light(p, id, r, 10.);
 
         // Strictly disjoint right-side StepLeft / Value / StepRight controls
         let right = Rect::new(r.right() - 36., r.y + 3., 32., 34.);
@@ -701,7 +701,7 @@ impl AppState {
         p.hit(id, Part::StepLeft, left);
         p.hit(id, Part::Value, val_r);
         p.hit(id, Part::StepRight, right);
-        self.mark(p, id, r);
+        self.ring(p, id, r, 14.);
     }
 
 }

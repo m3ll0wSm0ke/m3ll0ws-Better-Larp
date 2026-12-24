@@ -141,6 +141,88 @@ impl Character {
     }
 }
 
+/// A character to look at: what the launcher's preview draws. It stands with its face to -y and its head to +z, in metres.
+pub struct Model {
+    pub points: Vec<ModelPoint>,
+    pub tris: Vec<u32>,
+    pub foot: f32,
+    pub top: f32,
+    /// How far it reaches from the line it turns around.
+    pub around: f32,
+}
+/// As the card reads it: the normal in 127ths, the colour as sRGB.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelPoint {
+    pub at: [f32; 3],
+    pub normal: [i8; 4],
+    pub color: [u8; 4],
+}
+impl Character {
+    /// In the game's own colours, read from this PC's game.
+    pub fn model(&self, game: &Path) -> Result<Model> {
+        let tables = Tables::read(&mut File::open(game.join("textures.rpf"))?)?;
+        self.model_in(|table, row, area| tables.color(table, row, area))
+    }
+    fn model_in(&self, color: impl Fn(u32, u8, u8) -> Result<[u8; 3]>) -> Result<Model> {
+        let mut m = Model { points: vec![], tris: vec![], foot: f32::MAX, top: f32::MIN, around: 0. };
+        for piece in &self.pieces {
+            // One row of the table for each of the cloth's three areas.
+            let mut colors = [[0; 3]; 3];
+            for (area, c) in colors.iter_mut().enumerate() {
+                *c = color(piece.table, (piece.rows >> (8 * area)) as u8, area as u8)?;
+            }
+            let first = m.points.len() as u32;
+            for p in &piece.points {
+                let at = p.p.map(|x| x as f32);
+                m.foot = m.foot.min(at[2]);
+                m.top = m.top.max(at[2]);
+                m.around = m.around.max(at[0].hypot(at[1]));
+                let [x, y, z] = p.n.map(|x| (x * 127.).round().clamp(-127., 127.) as i8);
+                let [r, g, b] = colors[usize::from(p.area)];
+                m.points.push(ModelPoint { at, normal: [x, y, z, 0], color: [r, g, b, 255] });
+            }
+            m.tris.extend(piece.tris.iter().flatten().map(|x| first + u32::from(*x)));
+        }
+        Ok(m)
+    }
+}
+/// The game's colour tables (textures.rpf of game 1.0.2.1, checked by name before use): 256 rows of 64 steps from dark to
+/// light. The same as `tables` in convert_character.py.
+const TABLES_AT: u64 = 36_057_104;
+/// How light the cloth is in each area: the step of the row that shows.
+const STEPS: [usize; 3] = [32, 30, 35];
+struct Tables(Vec<(u32, Vec<u8>)>);
+impl Tables {
+    fn read(textures: &mut File) -> Result<Self> {
+        let mut blocks = blocks(textures, TABLES_AT, 5)?;
+        ensure!(blocks.len() > 1, "The game's files are not the version this was made for (1.0.2.1)");
+        let g = blocks.split_off(1).concat();
+        let s = &blocks[0];
+        let mut out = vec![];
+        for name in TABLES {
+            let wanted = [b"\0", name.as_bytes(), b"\0"].concat();
+            let Some(at) = s.windows(wanted.len()).position(|w| w == wanted).and_then(|x| (x + 1).checked_sub(8)) else { bail!("The game's files are not the version this was made for (1.0.2.1)") };
+            let pointer = (SYS + at as u64).to_le_bytes();
+            let Some(rec) = s.windows(8).position(|w| w == pointer).and_then(|x| x.checked_sub(0x30)) else { bail!("The game's files are not the version this was made for (1.0.2.1)") };
+            ensure!(get::<8>(s, rec + 0x38)? == [64, 0, 0, 1, 1, 0, 1, 0x1d], "The game's files are not the version this was made for (1.0.2.1)");
+            let from = g64(s, rec + 0x18)?.wrapping_sub(GPU) as usize;
+            let Some(px) = from.checked_add(65_536).and_then(|to| g.get(from..to)) else { bail!("The game's colours are not as expected") };
+            out.push((joaat(name), px.to_vec()));
+        }
+        Ok(Self(out))
+    }
+    fn color(&self, table: u32, row: u8, area: u8) -> Result<[u8; 3]> {
+        let Some((_, px)) = self.0.iter().find(|t| t.0 == table) else { bail!("The character has colours the game does not know") };
+        get(px, 4 * place(STEPS[usize::from(area)], row.into()))
+    }
+}
+/// Where a pixel of a 64 x 256 picture lies in the file: these bits of its place count across, the others down.
+fn place(x: usize, y: usize) -> usize {
+    let spread = |v: usize, bits: &[usize]| bits.iter().enumerate().map(|(i, b)| (v >> i & 1) << b).sum::<usize>();
+    spread(x, &[0, 1, 5, 7, 9, 10]) | spread(y, &[2, 3, 4, 6, 8, 11, 12, 13])
+}
+
 fn dot(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -199,9 +281,10 @@ struct Part {
     s: Vec<u8>,
     g: Vec<u8>,
 }
-fn template(packs: &mut File, at: u64) -> Result<Part> {
-    let (mut blocks, mut at) = (Vec::<Vec<u8>>::new(), at);
-    while blocks.len() < 4 {
+/// The packed blocks that lie behind each other from `at`, at most `most`.
+fn blocks(packs: &mut File, mut at: u64, most: usize) -> Result<Vec<Vec<u8>>> {
+    let mut blocks = Vec::<Vec<u8>>::new();
+    while blocks.len() < most {
         packs.seek(SeekFrom::Start(at))?;
         let mut head = [0; 2];
         if packs.read_exact(&mut head).is_err() || head != [0x78, 0xda] {
@@ -214,6 +297,10 @@ fn template(packs: &mut File, at: u64) -> Result<Part> {
         at = (at + z.total_in() + 15) & !15;
         blocks.push(b);
     }
+    Ok(blocks)
+}
+fn template(packs: &mut File, at: u64) -> Result<Part> {
+    let mut blocks = blocks(packs, at, 4)?;
     let name = format!("{CLOTH}.#dr");
     if blocks.len() < 2 || !blocks[0].windows(name.len()).any(|w| w == name.as_bytes()) {
         bail!("The game's files are not the version this was made for (1.0.2.1)");
@@ -565,6 +652,41 @@ mod tests {
         assert!(with(points - 16, &[0; 4]).is_err(), "colours");
         assert!(with(7, b"../..\\xx").is_err(), "a name");
         assert!(with(17, b"X").is_err(), "a bone's name");
+    }
+    #[test]
+    fn a_model_has_its_colours_by_area_and_its_measures() {
+        let c = parse(&small()).unwrap();
+        let m = c.model_in(|t, row, area| Ok([(t == joaat(TABLES[0])) as u8, row, area])).unwrap();
+        assert_eq!(m.points.iter().map(|p| p.color).collect::<Vec<_>>(), [[1, 1, 0, 255], [1, 2, 1, 255], [1, 0, 2, 255]]);
+        assert_eq!((m.tris, m.points[0].normal, m.foot, m.top, m.around), (vec![0, 1, 2], [0, -127, 0, 0], 0., 1., 0.2));
+        assert!(c.model_in(|_, _, _| bail!("no colours")).is_err());
+        assert!(c.model(Path::new("no game here")).is_err());
+    }
+    #[test]
+    fn every_pixel_of_a_colour_table_has_its_own_place() {
+        let mut seen = vec![false; 64 * 256];
+        for y in 0..256 {
+            for x in 0..64 {
+                assert!(!std::mem::replace(&mut seen[place(x, y)], true));
+            }
+        }
+        assert!(seen.iter().all(|s| *s));
+    }
+    /// `LARP_TEST_GAME=<game folder> LARP_TEST_VCHAR=<a .vchar>`, `--ignored`: the colours, to compare with the converter's.
+    #[test]
+    #[ignore]
+    fn a_real_character_becomes_a_model() {
+        let env = |k: &str| std::path::PathBuf::from(std::env::var_os(k).expect("both"));
+        let t = std::time::Instant::now();
+        let c = parse(&std::fs::read(env("LARP_TEST_VCHAR")).unwrap()).unwrap();
+        let m = c.model(&env("LARP_TEST_GAME")).unwrap();
+        println!("{} points, {} triangles, {:.2} to {:.2} m, {:.2} m around, in {:?}", m.points.len(), m.tris.len() / 3, m.foot, m.top, m.around, t.elapsed());
+        let tables = Tables::read(&mut File::open(env("LARP_TEST_GAME").join("textures.rpf")).unwrap()).unwrap();
+        for p in &c.pieces {
+            let rgb: Vec<_> = (0..3).map(|a| tables.color(p.table, (p.rows >> (8 * a)) as u8, a).unwrap()).collect();
+            println!("{:08X} {:08X} {rgb:?}", p.table, p.rows);
+        }
+        assert!(m.tris.iter().all(|i| (*i as usize) < m.points.len()));
     }
     /// Any single byte changed: read or refused, never a crash.
     #[test]

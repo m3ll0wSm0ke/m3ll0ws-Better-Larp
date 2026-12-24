@@ -78,6 +78,7 @@ impl AppState {
         let field = Rect::new(x, top, w, 32.);
         let typing = self.mod_upd.typing.clone();
         p.rect(field, BASE, 8.);
+        self.light(p, LINK, field, 8.);
         p.border(field, if typing.is_some() { CYAN } else { LINE }, 1., 8., None);
         let (shown, color) = match (&typing, self.mod_upd.book.repo(&file)) {
             (Some(t), _) => (format!("{t}|"), WHITE),
@@ -87,7 +88,7 @@ impl AppState {
         let shown = fit(p, &shown, w - 20., 15.);
         label(p, &shown, field.x + 10., field.y + 22., 15., color);
         p.hit(LINK, Part::Button, field);
-        self.mark(p, LINK, field);
+        self.ring(p, LINK, field, 14.);
         let status = self.update_status(&file);
         let status = fit(p, &status, w, 15.);
         label(p, &status, x, top + 56., 15., SUB);

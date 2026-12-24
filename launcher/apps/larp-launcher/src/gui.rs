@@ -47,7 +47,7 @@ mod legacy_cache;
 mod lettering;
 mod multiplayer;
 mod mod_updates;
-mod characters_view;
+pub(crate) mod characters_view;
 mod mods_view;
 mod paint;
 mod options;
@@ -219,6 +219,7 @@ const TOP_CHARACTERS: u32 = 5330;
 const CHAR_UPLOAD: u32 = 5331;
 const CHAR_DELETE: u32 = 5340; // one per character
 const CHAR_BRING: u32 = 5040; // one per character
+const CHAR_SHOW: u32 = 4900; // one per character
 const HOME_MUSIC: u32 = 5325;
 const HOME_SHUFFLE: u32 = 5326;
 // The Benchmark tab: 970 to 977 (clear of the Characters page's 5330 and up, from am-not-a-dog's branch).
@@ -489,6 +490,8 @@ pub struct AppState {
     drag: Option<options::Drag>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
+    /// Where the pointer left the window: the light goes out there.
+    pointer_left: Option<(f32, f32)>,
     mode: InputMode,
     scroll: f32,
     scroll_max: f32,
@@ -525,6 +528,10 @@ pub struct AppState {
     characters: Vec<larp_launcher::characters::Character>,
     blender: Option<larp_launcher::characters::Blender>,
     character_report: Option<larp_launcher::characters::Report>,
+    /// The character that is looked at, instead of "What works".
+    figure: Option<characters_view::Figure>,
+    /// What of it this frame shows; the window draws it (`crate::figure`).
+    pub(crate) figure_shown: Option<characters_view::Shown>,
     character_delete_arm: Option<(String, Instant)>,
     mod_delete_arm: Option<(String, Instant)>,
     vise_latest: Option<mods::ViseReleaseInfo>,
@@ -780,6 +787,7 @@ impl AppState {
             drag: None,
             hover: None,
             pointer: None,
+            pointer_left: None,
             mode: InputMode::Pointer,
             scroll: 0.,
             scroll_max: 0.,
@@ -815,6 +823,8 @@ impl AppState {
             characters: vec![],
             blender: None,
             character_report: None,
+            figure: None,
+            figure_shown: None,
             character_delete_arm: None,
             vise_latest: None,
             mod_upd: Default::default(),
@@ -1996,6 +2006,7 @@ impl AppState {
         self.reset_focus();
         self.cleanup.disarm();
         self.page = page;
+        self.figure = None;
         if page == Page::Multiplayer {
             self.load_session_fields();
         }
@@ -2089,7 +2100,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.holiday_live || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.holiday_live || self.picture_wait().is_some() || self.figure_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
     }
     fn start(
         &mut self,
@@ -3436,6 +3447,7 @@ impl AppState {
                 // The file picker always opens; Blender is looked for again once a file is chosen.
                 return Ok(Action::PickCharacter);
             }
+            CHAR_SHOW..=4931 => self.show_character((id - CHAR_SHOW) as usize),
             CHAR_BRING..=5071 => self.bring_character((id - CHAR_BRING) as usize)?,
             CHAR_DELETE..=5371 => self.delete_character((id - CHAR_DELETE) as usize)?,
             MOD_ADD => {
@@ -4101,7 +4113,7 @@ impl AppState {
     }
     pub fn clear_pointer(&mut self, leave: bool) {
         if leave {
-            self.pointer = None;
+            self.pointer_left = self.pointer.take().or(self.pointer_left);
             if self.hover == Some(self.focus) {
                 self.focus = 0;
             }
@@ -4503,7 +4515,7 @@ impl AppState {
                     return self.activate(CHAR_UPLOAD, 1, None);
                 }
                 16384 if self.page == Page::Characters && self.launch.is_none() => {
-                    let row = [CHAR_DELETE, CHAR_BRING].iter().find_map(|&b| (b..b + core::characters::MOST as u32).contains(&self.focus).then(|| self.focus - b));
+                    let row = [CHAR_DELETE, CHAR_BRING, CHAR_SHOW].iter().find_map(|&b| (b..b + core::characters::MOST as u32).contains(&self.focus).then(|| self.focus - b));
                     if let Some(i) = row {
                         return self.activate(CHAR_BRING + i, 1, None);
                     }

@@ -3654,3 +3654,71 @@ fn the_benchmark_tab_fits_and_starts_the_chosen_test() -> Result<()> {
     assert!(a.bench.answered);
     Ok(())
 }
+
+#[test]
+fn everything_that_can_be_pressed_has_the_one_light_and_only_while_pointed_at() -> Result<()> {
+    use larp_ui::primitives::{Kind, QuadInstance};
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 3060 Ti".into());
+    a.hw.gpu_arch = Some("ampere".into());
+    a.hw.dedicated_mib = Some(8192);
+    a.hw.ram_mib = 32 << 10;
+    // At once, without the soft fade.
+    a.os_reduce = true;
+    let lights = |a: &AppState| -> Vec<QuadInstance> { a.packet.quads().iter().filter(|q| q.kind() == Kind::Light).copied().collect() };
+    let pages = [
+        Page::Home, Page::Graphics, Page::Display, Page::Controls, Page::Mods, Page::Tools, Page::Achievements, Page::Shader,
+        Page::Saves, Page::Snapshots, Page::Versions, Page::Overlay, Page::Multiplayer, Page::Experimental, Page::PreLaunch,
+        Page::Presets, Page::Health, Page::Look, Page::Characters, Page::Benchmark, Page::Setup(1), Page::Setup(2), Page::Setup(3), Page::Crash,
+    ];
+    let (mut tried, mut dark) = (0, vec![]);
+    for page in pages {
+        a.goto(page);
+        a.input(Input::Move(2., 2.))?;
+        frame(&mut a)?;
+        assert!(lights(&a).is_empty(), "{page:?}: a light although nothing is pointed at");
+        let spots: Vec<(u32, f32, f32)> = a
+            .hits
+            .iter()
+            .filter(|h| h.part != Part::Label)
+            .map(|h| (h.node, (h.rect.x + h.rect.w * 0.5).round(), (h.rect.y + h.rect.h * 0.5).round()))
+            .collect();
+        for (id, x, y) in spots {
+            a.input(Input::Move(x, y))?;
+            if a.hover != Some(id) {
+                continue;
+            }
+            tried += 1;
+            frame(&mut a)?;
+            let lit = lights(&a);
+            let on_it = |q: &QuadInstance| q.rect[0] <= x && x <= q.rect[2] && q.rect[1] <= y && y <= q.rect[3] && [q.uv[0], q.uv[1]] == [x as u16, y as u16];
+            // A row and the button on it at most.
+            if !lit.iter().any(on_it) || lit.len() > 2 {
+                dark.push(format!("{page:?} {id}: {}", lit.len()));
+            }
+        }
+        a.input(Input::Move(2., 2.))?;
+        frame(&mut a)?;
+        assert!(lights(&a).is_empty(), "{page:?}: a light stays behind");
+        assert!(!a.springs.keys().any(|k| *k >= GLASS_GLOW), "{page:?}: a light that went out keeps its spring");
+    }
+    assert!(tried > 200, "{tried}");
+    assert!(dark.is_empty(), "{dark:?}");
+    Ok(())
+}
+
+#[test]
+fn the_light_goes_out_where_the_pointer_left_the_window() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Tools);
+    frame(&mut a)?;
+    let r = a.hits.iter().find(|h| h.node == LOGS).unwrap().rect;
+    let at = ((r.x + 9.).round(), (r.y + 9.).round());
+    a.input(Input::Move(at.0, at.1))?;
+    a.clear_pointer(true);
+    assert_eq!(a.glow_at(r, 1.), [at.0, at.1, 90.]);
+    Ok(())
+}
