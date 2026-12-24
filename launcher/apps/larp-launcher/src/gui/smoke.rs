@@ -847,8 +847,7 @@ fn characters_page_lists_reports_and_deletes_with_two_presses() -> Result<()> {
     shot(&mut a, "pad")?;
     a.mode = InputMode::Pointer;
     a.blender = None;
-    ensure!(a.activate(CHAR_UPLOAD, 1, None).is_err());
-    ensure!(a.upload_character(root.join("x.blend")).is_err());
+    ensure!(a.activate(CHAR_UPLOAD, 1, None)? == Action::PickCharacter, "the picker opens even before Blender is found");
     Ok(())
 }
 

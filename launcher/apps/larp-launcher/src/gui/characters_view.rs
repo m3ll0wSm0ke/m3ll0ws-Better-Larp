@@ -18,7 +18,9 @@ impl AppState {
     }
     pub(crate) fn upload_character(&mut self, file: PathBuf) -> Result<()> {
         ensure!(self.writable(), "Close the game first");
-        ensure!(self.blender.is_some(), "Blender 4.2 or newer is needed to upload a model (blender.org)");
+        // Looked for again: it may have been installed while the launcher was open.
+        self.blender = characters::find_blender();
+        ensure!(self.blender.is_some(), "Blender 4.2 or newer was not found on this PC. Install it from blender.org, then try again");
         launch::ensure_idle(&self.root)?;
         let (root, game) = (self.root.clone(), PathBuf::from(self.cfg.meta.game_dir.trim()));
         ensure!(game.is_absolute(), "Choose your game folder first");
@@ -76,7 +78,7 @@ impl AppState {
         let left = Rect::new(x + 48., y + 180., 700., 532.);
         self.pane(p, 0, left, 26., 0.55, None);
         let step = self.task.as_ref().filter(|t| t.label == UPLOADING).map(|t| t.progress.load(Ordering::Relaxed));
-        let can = step.is_none() && self.blender.is_some();
+        let can = step.is_none();
         let count = if self.characters.is_empty() { String::new() } else { format!("  {} of {}", self.characters.len(), characters::MOST) };
         strong(p, "Your characters", left.x + 24., left.y + 40., 21., WHITE);
         if !count.is_empty() {

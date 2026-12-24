@@ -168,24 +168,91 @@ pub fn delete(root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The newest Blender on this PC that can do it (4.2 or newer).
+/// The newest Blender on this PC that can do it (4.2 or newer), wherever it was installed.
 pub fn find_blender() -> Option<Blender> {
-    let bases = ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os);
-    bases.filter_map(|b| newest_in(&PathBuf::from(b).join("Blender Foundation"))).max_by_key(|b| b.version)
+    let mut folders: Vec<PathBuf> = vec![];
+    for base in ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os) {
+        if let Ok(all) = fs::read_dir(PathBuf::from(base).join("Blender Foundation")) {
+            folders.extend(all.flatten().map(|e| e.path()));
+        }
+    }
+    #[cfg(windows)]
+    folders.extend(windows_knows());
+    folders.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths).filter(|p| p.is_absolute()));
+    folders.iter().filter_map(|f| blender_in(f)).max_by_key(|b| b.version)
 }
-fn newest_in(folder: &Path) -> Option<Blender> {
+/// The Blender in `folder`: its version is the name of the folder that holds its own Python.
+fn blender_in(folder: &Path) -> Option<Blender> {
+    let exe = folder.join("blender.exe");
+    if !exe.is_file() {
+        return None;
+    }
     fs::read_dir(folder)
         .ok()?
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let (a, b) = name.strip_prefix("Blender ")?.split_once('.')?;
+            let (a, b) = name.split_once('.')?;
             let version = (a.parse().ok()?, b.parse().ok()?);
-            let exe = e.path().join("blender.exe");
-            let python = e.path().join(format!("{}.{}/python/bin/python.exe", version.0, version.1));
-            (version >= (4, 2) && exe.is_file() && python.is_file()).then_some(Blender { exe, python, version })
+            let python = e.path().join("python/bin/python.exe");
+            (version >= (4, 2) && python.is_file()).then(|| Blender { exe: exe.clone(), python, version })
         })
         .max_by_key(|b| b.version)
+}
+/// The program's folder in an "open with" command: `"E:\Blender\blender-launcher.exe" "%1"`.
+fn folder_of(command: &str) -> Option<PathBuf> {
+    let c = command.trim();
+    let exe = match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => &c[..c.to_ascii_lowercase().find(".exe")? + 4],
+    };
+    Path::new(exe).parent().filter(|p| p.is_absolute()).map(Path::to_path_buf)
+}
+/// Where Windows says Blender is: its list of installed programs (Steam's too), and what opens a .blend file.
+#[cfg(windows)]
+fn windows_knows() -> Vec<PathBuf> {
+    use windows::{
+        Win32::System::Registry::*,
+        core::{HSTRING, PWSTR},
+    };
+    let text = |root: HKEY, key: &str, name: &str| -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: the buffer and its size in bytes; Windows ends the text inside it.
+        let got = unsafe {
+            RegGetValueW(root, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size))
+        };
+        got.is_ok().then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)])).filter(|s| !s.trim().is_empty())
+    };
+    let mut out = vec![];
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        for list in ["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"] {
+            let mut key = HKEY::default();
+            // SAFETY: a key opened for reading, listed by number until the end, and closed.
+            unsafe {
+                if RegOpenKeyExW(root, &HSTRING::from(list), None, KEY_READ, &mut key).is_err() {
+                    continue;
+                }
+                for i in 0.. {
+                    let mut name = [0u16; 256];
+                    let mut len = name.len() as u32;
+                    if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+                        break;
+                    }
+                    let at = format!("{list}\\{}", String::from_utf16_lossy(&name[..len as usize]));
+                    if text(root, &at, "DisplayName").is_some_and(|n| n.to_ascii_lowercase().starts_with("blender")) {
+                        out.extend(text(root, &at, "InstallLocation").map(|p| PathBuf::from(p.trim().trim_matches('"'))));
+                    }
+                }
+                let _ = RegCloseKey(key);
+            }
+        }
+    }
+    if let Some(kind) = text(HKEY_CLASSES_ROOT, ".blend", "") {
+        out.extend(text(HKEY_CLASSES_ROOT, &format!("{kind}\\shell\\open\\command"), "").and_then(|c| folder_of(&c)));
+    }
+    out.retain(|p| p.is_absolute());
+    out
 }
 
 fn run(python: &Path, dir: &Path, script: &str, args: &[&std::ffi::OsStr], seconds: u64) -> Result<Said> {
@@ -363,6 +430,26 @@ mod tests {
         assert!(session_env(&root, false).unwrap().is_empty());
     }
     #[test]
+    fn blender_is_found_in_any_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let at = t.path().join("My Programs");
+        let put = |v: &str| {
+            fs::create_dir_all(at.join(v).join("python/bin")).unwrap();
+            fs::write(at.join(v).join("python/bin/python.exe"), b"").unwrap();
+        };
+        put("4.1");
+        assert!(blender_in(&at).is_none(), "no program");
+        fs::write(at.join("blender.exe"), b"").unwrap();
+        assert!(blender_in(&at).is_none(), "4.1 is too old");
+        put("5.2");
+        let b = blender_in(&at).unwrap();
+        assert!(b.version == (5, 2) && b.exe == at.join("blender.exe") && b.python.is_file());
+        assert_eq!(folder_of(r#""E:\Blender\blender-launcher.exe" "%1""#), Some(PathBuf::from(r"E:\Blender")));
+        assert_eq!(folder_of(r"D:\Old Tools\blender.exe %1"), Some(PathBuf::from(r"D:\Old Tools")));
+        assert_eq!(folder_of("blender.exe %1"), None);
+    }
+
+    #[test]
     fn half_an_upload_leaves_nothing() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("root");
@@ -381,6 +468,7 @@ mod tests {
 #[test]
 #[ignore]
 fn real_files_become_characters_or_are_refused() {
+    println!("{:?}", find_blender().expect("Blender"));
     let env = |k: &str| PathBuf::from(std::env::var_os(k).expect("both folders"));
     let (game, blends) = (env("LARP_TEST_GAME"), env("LARP_TEST_BLENDS"));
     let t = tempfile::tempdir().unwrap();
