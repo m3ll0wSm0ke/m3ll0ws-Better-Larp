@@ -369,6 +369,8 @@ pub fn run(
         }) {
             tracing::warn!(why, "pause menu: installation skipped");
         }
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        unsafe { larp_hle::native_settings::install(&image) };
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
@@ -494,12 +496,14 @@ pub fn run(
         crate::tupdate_trace::install_push_observers(image.base(), image_size);
         larp_hle::on_frame_present(|interval, draws| {
             crate::tupdate_trace::frame(interval, draws);
+            larp_hle::native_settings::dump::poll_frame();
             larp_hle::settings::inbox::poll_present();
             larp_gpu::qa_remote::set_inbox_seq(larp_hle::settings::inbox::last_inbox_seq());
         });
     } else {
         larp_hle::on_frame_present(|interval, draws| {
             larp_loader::rea_profiler_frame(interval, draws);
+            larp_hle::native_settings::dump::poll_frame();
             larp_hle::settings::inbox::poll_present();
             larp_gpu::qa_remote::set_inbox_seq(larp_hle::settings::inbox::last_inbox_seq());
         });

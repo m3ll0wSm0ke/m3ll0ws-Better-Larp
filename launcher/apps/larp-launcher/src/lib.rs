@@ -377,6 +377,7 @@ pub mod brand;
 pub mod changelog;
 pub mod rename;
 pub mod steam_shortcut;
+pub mod sound;
 
 mod nvidia;
 

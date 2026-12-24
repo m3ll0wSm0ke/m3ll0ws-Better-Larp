@@ -303,6 +303,7 @@ impl AppState {
             p.rect(field, BASE, 8.);
             p.border(field, if typing { CYAN } else { LINE }, 1., 8., None);
             let value = self.multi.shown(i);
+            let chosen = typing && self.multi.all && !value.is_empty();
             let (shown, color) = if typing {
                 (format!("{value}|"), WHITE)
             } else if value.is_empty() {
@@ -311,6 +312,11 @@ impl AppState {
                 (value, WHITE)
             };
             let shown = fit(p, &shown, 506., 17.);
+            if chosen {
+                // Ctrl+A: the chosen text, in the field's own cyan.
+                let w = p.measure(shown.trim_end_matches('|'), ty(17.), false);
+                p.rect(Rect::new(field.x + 11., field.y + 10., w + 6., 26.), CYAN.alpha(0.32), 4.);
+            }
             label(p, &shown, field.x + 14., field.y + 30., 17., color);
             p.hit(id, Part::Button, field);
             self.mark(p, id, field);
@@ -456,6 +462,10 @@ impl AppState {
         let mut p = Painter::new(&mut packet, &mut text);
         p.s = s;
         p.begin_slot(SLOT_MIDDLE);
+        // The holiday look (owner, 2026-12-23): lights behind the page, snow and fireworks over it; they move only
+        // while the launcher is in front.
+        let (holiday_moving, holiday_now) = (self.in_front && !self.reduced(), self.now());
+        self.holiday.behind(&mut p, w as f32 / s, h as f32 / s, holiday_now, holiday_moving);
         let slide = self.spring(900, 12., 0., SPRING_PAGE);
         if let Page::Setup(n) = self.page {
             self.setup(&mut p, x + slide, y, n)
@@ -487,6 +497,11 @@ impl AppState {
             }
             self.footer(&mut p, x, y);
         }
+        self.holiday_live = self.holiday.paint(&mut p, w as f32 / s, h as f32 / s, holiday_now, holiday_moving);
+        if let Some(from) = self.holiday.show_from(holiday_now) {
+            self.music.fireworks(from, holiday::cues);
+        }
+        self.music.step(self.game_running || self.launch.is_some(), holiday_now);
         if let Some(error) = self.save_error.clone()
             && !self.external
         {

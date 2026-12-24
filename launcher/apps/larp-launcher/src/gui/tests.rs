@@ -1782,6 +1782,23 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     a.input(Input::Key(27))?;
     assert_eq!(a.page, Page::Multiplayer);
     assert_eq!((a.multi.typing, a.multi.shown(0).as_str()), (None, "Jayx"));
+    // Ctrl+A: a key typed replaces the whole name, Backspace clears it, and leaving the field forgets the choice.
+    type_into(&mut a, 0, "")?;
+    a.input(Input::SelectAll)?;
+    frame(&mut a)?;
+    shot(&a, "multiplayer_select_all.png")?;
+    for c in "Pal".chars() {
+        a.input(Input::Char(c))?;
+    }
+    assert_eq!(a.multi.shown(0), "Pal");
+    a.input(Input::SelectAll)?;
+    a.input(Input::Key(8))?;
+    assert_eq!(a.multi.shown(0), "");
+    a.input(Input::Char('Q'))?;
+    a.input(Input::SelectAll)?;
+    a.input(Input::Key(27))?;
+    type_into(&mut a, 0, "z")?;
+    assert_eq!(a.multi.shown(0), "Qz");
     Ok(())
 }
 
@@ -3225,5 +3242,183 @@ fn every_new_page_works_with_keys_or_a_controller_alone() -> Result<()> {
     frame(&mut a)?;
     a.input(Input::Pad(8192))?;
     assert_eq!(a.page, Page::Home, "B goes back");
+    Ok(())
+}
+
+#[test]
+fn a_controller_alone_reaches_everything_on_every_page() -> Result<()> {
+    // Owner, 2026-12-23: every page, button, list and popup with a controller. A pad has no Tab: only the d-pad moves.
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.hw.vendor = Some(0x10de);
+    a.hw.gpu = Some("NVIDIA GeForce RTX 3060 Ti".into());
+    a.hw.gpu_arch = Some("ampere".into());
+    a.hw.dedicated_mib = Some(8192);
+    a.hw.ram_mib = 32 << 10;
+    let pages = [
+        Page::Home, Page::Graphics, Page::Display, Page::Controls, Page::Mods, Page::Tools, Page::Achievements, Page::Shader,
+        Page::Saves, Page::Snapshots, Page::Versions, Page::Overlay, Page::Multiplayer, Page::Experimental, Page::PreLaunch,
+        Page::Presets, Page::Health, Page::Look, Page::Setup(1), Page::Setup(2), Page::Setup(3), Page::Crash,
+    ];
+    let mut report = vec![];
+    for page in pages {
+        a.goto(page);
+        a.springs.clear();
+        frame(&mut a)?;
+        let mut ids: std::collections::BTreeSet<u32> = a.hits.iter().filter(|h| h.part != Part::Label).map(|h| h.node).collect();
+        if a.page.list() {
+            ids.extend(a.items().iter().filter_map(|i| if let Item::Row(i) = i { Some(ROW + *i as u32) } else { None }));
+        }
+        // A setting's choices side by side are the mouse's way to what left and right do on the setting: not counted.
+        ids.retain(|id| !(SEGMENT..SEGMENT_END).contains(id));
+        let mut seen = std::collections::BTreeSet::from([a.focus]);
+        for button in [2u16, 1] {
+            for _ in 0..ids.len() * 2 + 300 {
+                a.input(Input::Pad(button))?;
+                a.springs.remove(&902);
+                frame(&mut a)?;
+                seen.insert(a.focus);
+                if a.page != page {
+                    a.goto(page);
+                    frame(&mut a)?;
+                }
+            }
+        }
+        // Buttons side by side in one item: left and right from the one up and down stops on.
+        for (from, side) in [(MFG_DOWNLOAD, MFG_INSTALL), (MFG_INSTALL, MFG_REMOVE)] {
+            if seen.contains(&from) && ids.contains(&side) {
+                a.focus = from;
+                a.input(Input::Pad(8))?;
+                frame(&mut a)?;
+                seen.insert(a.focus);
+            }
+        }
+        let missed: Vec<_> = ids.difference(&seen).copied().collect();
+        if !missed.is_empty() {
+            report.push(format!("{page:?}: {missed:?}"));
+        }
+    }
+    assert!(report.is_empty(), "not reached with the d-pad:\n{}", report.join("\n"));
+    Ok(())
+}
+
+
+#[test]
+fn a_controller_alone_opens_picks_and_closes_lists() -> Result<()> {
+    // The lists a setting opens, and the preset list: A opens, the d-pad goes through, A picks, B closes.
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let mut tried = 0;
+    for page in [Page::Graphics, Page::Display, Page::Controls, Page::Overlay, Page::Experimental, Page::PreLaunch] {
+        a.goto(page);
+        frame(&mut a)?;
+        let rows: Vec<usize> = a.items().iter().filter_map(|i| if let Item::Row(i) = i { Some(*i) } else { None }).collect();
+        let Some(&row) = rows.iter().find(|&&i| a.dropdown(i) && a.choices(i).len() > 1) else { continue };
+        a.focus = ROW + row as u32;
+        a.input(Input::Pad(4096))?;
+        frame(&mut a)?;
+        assert_eq!(a.open_choice, Some(row), "{page:?}: A opens {}", ROWS[row].key);
+        a.input(Input::Pad(2))?;
+        frame(&mut a)?;
+        assert!((CHOICE..TEMPLATE).contains(&a.focus), "{page:?}: down goes into the list ({})", a.focus);
+        let pick = a.choices(row)[(a.focus - CHOICE) as usize].0.clone();
+        a.input(Input::Pad(4096))?;
+        frame(&mut a)?;
+        assert_eq!((a.open_choice, a.focus), (None, ROW + row as u32), "{page:?}: A picks and closes");
+        assert_eq!(a.choices(row).iter().position(|c| c.0 == pick).is_some(), true);
+        a.input(Input::Pad(4096))?;
+        frame(&mut a)?;
+        a.input(Input::Pad(8192))?;
+        frame(&mut a)?;
+        assert_eq!((a.open_choice, a.page), (None, page), "{page:?}: B closes the list, not the page");
+        tried += 1;
+    }
+    assert!(tried >= 2, "lists tried on {tried} pages");
+    Ok(())
+}
+
+/// The holiday look (owner, 2026-12-23): snow and lights on December 24, none in June; fireworks on New Year's night,
+/// only for a launcher that was open before twelve.
+#[test]
+fn the_holiday_look_follows_the_date() -> Result<()> {
+    use super::holiday::Local;
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.smoke = false; // motion as on a player's PC
+    frame(&mut a)?;
+    assert!(!a.holiday_live, "June: nothing");
+    let quads = a.packet.quads().len();
+    a.holiday.clock = Some(Local { year: 2026, month: 12, day: 24, hour: 20, minute: 0, second: 0 });
+    for _ in 0..3 {
+        frame(&mut a)?;
+    }
+    assert!(a.holiday_live, "December 24: snow and lights move");
+    assert!(a.packet.quads().len() > quads + 300, "snow and lights are drawn");
+    shot(&a, "holiday_home.png")?;
+    click(&mut a, NAV + 9)?; // Multiplayer
+    frame(&mut a)?;
+    shot(&a, "holiday_multiplayer.png")?;
+    // Behind another window: drawn, but still.
+    a.in_front = false;
+    frame(&mut a)?;
+    assert!(!a.holiday_live);
+    a.in_front = true;
+    // New Year's Eve, then twelve: the fireworks.
+    a.goto(Page::Home);
+    a.holiday.clock = Some(Local { year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 58 });
+    frame(&mut a)?;
+    a.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 0, minute: 0, second: 1 });
+    frame(&mut a)?;
+    assert!(a.holiday_live, "twelve: the show plays");
+    for (n, ago) in [(1, 2.4), (2, 5.0), (3, 9.0), (4, 15.5), (5, 26.2), (6, 27.4)] {
+        // The clock now, not when the loop began: drawing a picture takes seconds in a debug build.
+        a.holiday.begin_show(a.now() - ago, 2027);
+        frame(&mut a)?;
+        shot(&a, &format!("holiday_fireworks_{n}.png"))?;
+    }
+    // Once a year: the same launcher opened again on New Year's Day plays nothing more.
+    let mut again = app(d.path())?;
+    again.smoke = false;
+    again.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 10, minute: 0, second: 0 });
+    frame(&mut again)?;
+    assert!(!again.holiday_live, "already seen at twelve");
+    // Not open at twelve: the first time it is opened after, the show is the first thing; then never again that year.
+    let open = |day: u8, year: u16| -> Result<bool> {
+        let mut b = app(&d.path().join("b"))?;
+        b.smoke = false;
+        b.holiday.clock = Some(Local { year, month: 1, day, hour: 15, minute: 0, second: 0 });
+        frame(&mut b)?;
+        Ok(b.holiday_live)
+    };
+    assert!(open(3, 2027)?, "first open after New Year's");
+    assert!(!open(4, 2027)?, "once a year");
+    assert!(open(2, 2028)?, "next year again");
+    Ok(())
+}
+
+#[test]
+fn the_music_button_turns_it_on_and_off_and_shuffle_says_why_not() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    frame(&mut a)?;
+    assert!(a.music.choice.on, "on to begin with");
+    click(&mut a, HOME_MUSIC)?;
+    assert!(!a.music.choice.on);
+    let saved: music::Choice = serde_json::from_slice(&fs::read(a.root.join("music.json"))?)?;
+    assert!(!saved.on, "kept for next time");
+    click(&mut a, HOME_MUSIC)?;
+    assert!(a.music.choice.on);
+    // The pause menu music: once this PC's game has played it, Shuffle goes to it; until then it says how it comes.
+    let before = a.music.track;
+    click(&mut a, HOME_SHUFFLE)?;
+    let kept = larp_launcher::sound::pause_menu_file().is_some_and(|p| p.is_file());
+    if kept {
+        assert_ne!(a.music.track, before);
+    } else {
+        assert_eq!(a.music.track, before);
+        assert!(a.message.contains("pause menu"), "says why: {}", a.message);
+    }
+    frame(&mut a)?;
+    shot(&a, "home_music.png")?;
     Ok(())
 }

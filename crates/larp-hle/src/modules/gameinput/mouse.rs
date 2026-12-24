@@ -287,6 +287,24 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static OVERLAY_WHEEL: AtomicI32 = AtomicI32::new(0);
+/// Wheel turns over the mod's one menu (Start + Select with the multiplayer mod), taken by `LarpMenuWheel`.
+static MOD_MENU_WHEEL: AtomicI32 = AtomicI32::new(0);
+
+/// A menu is open that wants Windows' cursor: the engine's own, or a mod's (`LarpMenuHoldInput`, owner 2026-12-23:
+/// the mod's menu works fully with the mouse too).
+pub(crate) fn menu_cursor() -> bool {
+    crate::settings::is_open() || larp_gpu::overlay::ingame::input_held()
+}
+
+/// Whole wheel notches turned over the mod's menu since the last call, away from the player positive.
+pub fn take_mod_menu_wheel() -> i32 {
+    let mut notches = 0;
+    let _ = MOD_MENU_WHEEL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notches = acc / 120;
+        Some(acc - notches * 120)
+    });
+    notches
+}
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -3499,7 +3517,13 @@ pub(super) fn overlay_pointer() -> Option<Pointer> {
 #[cfg(windows)]
 fn sheet_wheel(open: bool, wparam: usize) -> bool {
     if open {
-        OVERLAY_WHEEL.fetch_add(i32::from(((wparam >> 16) as u16) as i16), Ordering::Relaxed);
+        let delta = i32::from(((wparam >> 16) as u16) as i16);
+        // The mod's menu (it holds the input, the sheet is shut) reads its own with LarpMenuWheel.
+        if larp_gpu::overlay::ingame::input_held() && !larp_gpu::overlay::ingame::is_open() {
+            MOD_MENU_WHEEL.fetch_add(delta, Ordering::Relaxed);
+        } else {
+            OVERLAY_WHEEL.fetch_add(delta, Ordering::Relaxed);
+        }
     }
     open
 }
@@ -3524,7 +3548,7 @@ pub(super) fn overlay_wheel_notches(open: bool) -> i8 {
 pub(super) fn refresh_overlay_cursor() {
     use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
     static WAS_OPEN: AtomicBool = AtomicBool::new(false);
-    let open = crate::settings::is_open();
+    let open = menu_cursor();
     if WAS_OPEN.swap(open, Ordering::Relaxed) != open
         && let Some(&message) = CURSOR_REFRESH_MESSAGE.get()
         && message != 0
@@ -3638,7 +3662,7 @@ fn arrow_may_hide(settings_open: bool, user_released: bool) -> bool {
 #[cfg(windows)]
 fn arrow_may_hide_now() -> bool {
     arrow_may_hide(
-        crate::settings::is_open(),
+        menu_cursor(),
         USER_RELEASED.load(Ordering::Relaxed),
     )
 }
@@ -3683,7 +3707,7 @@ pub fn handle_window_message(
     wparam: usize,
     lparam: isize,
 ) -> bool {
-    window_message(hwnd, message, wparam, lparam, larp_gpu::overlay::ingame::is_open, mnk_enabled)
+    window_message(hwnd, message, wparam, lparam, menu_cursor, mnk_enabled)
 }
 
 /// [`handle_window_message`] with whether the Quick Sheet is open and whether the mouse drives the game.
@@ -3726,7 +3750,7 @@ fn window_message(
     }
 
     if refresh != 0 && message == refresh {
-        let settings_open = crate::settings::is_open();
+        let settings_open = menu_cursor();
         if settings_open {
             set_capture(hwnd, false);
         }
@@ -3806,7 +3830,7 @@ fn window_message(
             message,
             lparam,
             unsafe { wm::GetForegroundWindow() == hwnd },
-            crate::settings::is_open(),
+            menu_cursor(),
             USER_RELEASED.load(Ordering::Relaxed),
         )
     {
@@ -3843,7 +3867,7 @@ fn window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if crate::settings::is_open() {
+            if menu_cursor() {
                 return false;
             }
             super::note_kbm_activity();
@@ -3859,7 +3883,7 @@ fn window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
-            if !crate::settings::is_open() {
+            if !menu_cursor() {
                 super::note_kbm_activity();
             }
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
@@ -3870,7 +3894,7 @@ fn window_message(
             false
         }
         wm::WM_MBUTTONDOWN => {
-            if !crate::settings::is_open() {
+            if !menu_cursor() {
                 super::note_kbm_activity();
             }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
@@ -3882,7 +3906,7 @@ fn window_message(
         }
         wm::WM_XBUTTONDOWN => {
             let hi = (wparam >> 16) as u16;
-            if !crate::settings::is_open() && (hi == 1 || hi == 2) {
+            if !menu_cursor() && (hi == 1 || hi == 2) {
                 super::note_kbm_activity();
             }
             if hi == 1 {
@@ -3925,7 +3949,7 @@ fn window_message(
                 set_capture(hwnd, false);
                 sync_cursor_at_pointer(hwnd, false);
             } else if !is_repeat
-                && !crate::settings::is_open()
+                && !menu_cursor()
             {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -6368,6 +6392,22 @@ melee = Mouse4
         assert_eq!(overlay_wheel_notches(true), 0, "the half notch from before the close is gone");
         assert!(window_message(hwnd, WM_MOUSEWHEEL, turn(60), 0, || true, || false));
         assert_eq!(overlay_wheel_notches(true), 1);
+    }
+
+    #[test]
+    fn the_mods_menu_gets_the_wheel_while_it_holds_the_input_and_the_sheet_none() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
+        let turn = |delta: i16| (delta as u16 as usize) << 16;
+        let hwnd = std::ptr::null_mut();
+        let _ = overlay_wheel_notches(false);
+        let _ = take_mod_menu_wheel();
+        larp_gpu::overlay::ingame::hold_input(true);
+        assert!(window_message(hwnd, WM_MOUSEWHEEL, turn(-240), 0, || true, || true));
+        assert!(window_message(hwnd, WM_MOUSEWHEEL, turn(60), 0, || true, || true));
+        larp_gpu::overlay::ingame::hold_input(false);
+        assert_eq!(overlay_wheel_notches(true), 0, "the sheet gets none of it");
+        assert_eq!(take_mod_menu_wheel(), -1, "whole notches; the half one waits");
+        assert_eq!(take_mod_menu_wheel(), 0);
     }
 
     #[test]

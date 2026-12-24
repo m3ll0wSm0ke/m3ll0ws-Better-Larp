@@ -7,6 +7,14 @@ use std::sync::mpsc;
 
 /// How long one picture turns into the next.
 pub(crate) const FADE: f64 = 1.6;
+/// How long the first picture takes to come in over the plain colour before it (owner, 2026-12-23: no picture
+/// shows before the slides, so what is there before is only the window's own colour, and briefly).
+pub(crate) const FIRST_IN: f64 = 0.35;
+
+/// What is there before the first real picture: only the launcher's own dark colour, no picture of its own.
+pub(crate) fn before_first() -> DynamicImage {
+    DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 5, image::Rgba([0x17, 0x13, 0x2b, 0xff])))
+}
 /// A picture is kept at most this wide: more is not seen in a window.
 const WIDEST: u32 = 2560;
 /// How far a picture drifts while it is shown, of its size.
@@ -179,6 +187,11 @@ impl Slides {
         };
         // Not the picture the last start began with.
         s.deal(last.and_then(|l| s.files.iter().position(|f| f.file_name().is_some_and(|n| n == l))));
+        // Read at once, while the window and the card are still being made, so that it is there for the first frames.
+        if let Some(i) = s.round.pop() {
+            s.asked = true;
+            s.load(Source::File(s.files[i].clone()), before_first);
+        }
         s
     }
 
@@ -277,8 +290,9 @@ impl Slides {
             self.load(source, standing);
             return new;
         }
+        let first_in = self.now.as_ref().is_some_and(|p| p.id == 0);
         if let Some(f) = &mut self.fading {
-            *f += passed / if quiet.reduced { 0.5 } else { FADE };
+            *f += passed / if first_in { FIRST_IN } else if quiet.reduced { 0.5 } else { FADE };
             if *f >= 1. {
                 self.fading = None;
                 self.now = self.next.take();
@@ -509,11 +523,40 @@ mod tests {
     }
 
     #[test]
+    fn no_picture_of_its_own_comes_before_the_slides() {
+        // Owner, 2026-12-23: the first thing seen is one of the slides; before it only the plain colour, briefly.
+        let d = folder(3);
+        let mut s = Slides::new(slide_files(d.path()), None, 11, before_first);
+        assert!(s.waiting(), "the first slide is read from the start, before any frame");
+        let plain = s.now.clone().unwrap();
+        assert_eq!(plain.id, 0);
+        assert!((0..8).all(|x| (0..5).all(|y| (plain.light[y][x] - plain.light[0][0]).abs() < 1e-6)), "one plain colour");
+        // Once it is there, it is in front within FIRST_IN.
+        while s.done.is_some() && !s.collect() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut t = 0.;
+        while t <= FIRST_IN + 0.1 {
+            s.step(t, 8., true, Quiet::default(), before_first);
+            t += 0.016;
+        }
+        assert!(s.now.as_ref().is_some_and(|p| p.id != 0 && p.path.is_some()), "a slide in front");
+        // Back from the game: the plain colour again, never a drawn picture.
+        s.stop();
+        s.resume();
+        assert!(s.now.as_ref().is_some_and(|p| p.id == 0 && p.light == plain.light));
+    }
+
+    #[test]
     fn the_first_picture_is_not_the_one_of_the_last_start() {
         let d = folder(3);
         for seed in 1..40 {
-            let s = Slides::new(slide_files(d.path()), Some("1.png"), seed * 7919, first);
-            assert_ne!(s.round.last(), Some(&1));
+            let mut s = Slides::new(slide_files(d.path()), Some("1.png"), seed * 7919, first);
+            while s.done.is_some() && !s.collect() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let started = s.next.as_ref().and_then(|p| p.path.as_ref()).and_then(|p| p.file_name()).unwrap().to_owned();
+            assert_ne!(started, "1.png");
         }
     }
 

@@ -254,6 +254,7 @@ impl Chain {
                 let hr = swap.Present(1, DXGI_PRESENT(0));
                 self.shown_in = began.elapsed();
                 hr.ok()?;
+                first_shown();
                 self.occluded = hr == DXGI_STATUS_OCCLUDED;
             }
             let (hits, mask) = self
@@ -359,6 +360,18 @@ fn character(unit: u16) {
         }
     })
 }
+/// Set once the first frame is on the window. Until then an erase paints the card's own colour
+/// (`scenery::before_first`, 0x17132b): Windows otherwise shows the new window white for half a second before the
+/// first frame (owner, 2026-12-23: nothing before the slides). After it, erasing stays off, so resizing never flickers.
+static FIRST_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn first_shown() {
+    FIRST_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The card's colour before the first frame, as Windows wants it (0x00BBGGRR).
+const BEFORE_FIRST: COLORREF = COLORREF(0x002b_1317);
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -427,6 +440,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 for ch in text.trim().chars().filter(|c| !c.is_control()).take(256) {
                     send(Event::Input(Input::Char(ch)));
                 }
+                LRESULT(0)
+            }
+            WM_CHAR if w.0 == 0x01 => {
+                // Ctrl+A: select the open field's text.
+                send(Event::Input(Input::SelectAll));
                 LRESULT(0)
             }
             WM_CHAR => {
@@ -518,7 +536,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 );
                 LRESULT(0)
             }
-            WM_ERASEBKGND => LRESULT(1),
+            WM_ERASEBKGND => {
+                if !FIRST_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut r = RECT::default();
+                    if GetClientRect(hwnd, &mut r).is_ok() {
+                        let brush = CreateSolidBrush(BEFORE_FIRST);
+                        let _ = FillRect(HDC(w.0 as _), &r, brush);
+                        let _ = DeleteObject(brush.into());
+                    }
+                }
+                LRESULT(1)
+            }
             WM_CLOSE => {
                 send(Event::Close);
                 LRESULT(0)
@@ -557,6 +585,7 @@ impl Surface {
                 lpszClassName: class,
                 lpfnWndProc: Some(proc),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hbrBackground: CreateSolidBrush(BEFORE_FIRST),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
@@ -776,6 +805,7 @@ impl Surface {
             );
             ReleaseDC(Some(self.hwnd), dc);
             ensure!(copied > 0, "DIB copy failed");
+            first_shown();
         }
         a.soft_publish();
         Ok(if capture {
@@ -1268,6 +1298,8 @@ fn interact(root: &Path) -> Result<()> {
     VIEW.with_borrow_mut(|v| *v = Rc::downgrade(&state));
     let mut pad = 0u16;
     let mut next_pad = Instant::now();
+    // Controllers through the game's SDL3.dll (DualSense without Steam and the rest), XInput without it.
+    let pads = crate::pads::Pads::start(root);
     let mut repeat = next_pad;
     let mut dirty = true;
     unsafe {
@@ -1297,9 +1329,17 @@ fn interact(root: &Path) -> Result<()> {
                 v.app.in_front = active;
                 dirty = true;
             }
+            // The game takes the pads while it starts and runs: the launcher lets go of them then.
+            pads.want(active && !v.exit.closing() && !v.app.launch_hides());
             if active && now >= next_pad && !v.exit.closing() {
                 let mut input = XINPUT_STATE::default();
-                let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
+                let connected = match pads.read() {
+                    Some(s) => {
+                        (input.Gamepad.wButtons, input.Gamepad.sThumbLX, input.Gamepad.sThumbLY) = (s.buttons, s.left_x, s.left_y);
+                        true
+                    }
+                    None => (0..4).any(|i| XInputGetState(i, &mut input) == 0),
+                };
                 let b = if connected { buttons(&input) } else { 0 };
                 let mut pressed = b & !pad;
                 if b & 15 != pad & 15 {
@@ -1359,6 +1399,10 @@ fn interact(root: &Path) -> Result<()> {
             }
             if v.app.tip_due {
                 wait = wait.min(60);
+            }
+            if visible && v.app.holiday_live {
+                // Snow and lights at 30 fps: smooth, and light on the PC.
+                wait = wait.min(33);
             }
             wait = wait.min(750);
             if active {

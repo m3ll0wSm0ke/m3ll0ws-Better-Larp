@@ -64,6 +64,8 @@ pub(super) struct Multi {
     loaded: bool,
     fields: [String; 3],
     pub typing: Option<usize>,
+    /// Ctrl+A chose the open field's whole text: a key typed replaces it, Backspace or Delete clears it.
+    pub all: bool,
     pub host: Option<Host>,
     pub addresses: Vec<(&'static str, std::net::Ipv4Addr)>,
     request: Option<Request>,
@@ -98,6 +100,9 @@ impl Multi {
     pub fn push(&mut self, c: char) {
         let Some(i) = self.typing else { return };
         let room = [24, 600, 64][i];
+        if !c.is_control() && std::mem::take(&mut self.all) {
+            self.fields[i].clear();
+        }
         if !c.is_control() && self.fields[i].chars().count() < room {
             self.fields[i].push(c);
         }
@@ -132,6 +137,7 @@ impl AppState {
     }
     /// Ends typing. An invite (a join code, or "address password") fills both fields; name and address are remembered.
     pub(super) fn commit_session_field(&mut self) {
+        self.multi.all = false;
         let Some(i) = self.multi.typing.take() else {
             return;
         };
@@ -261,7 +267,9 @@ impl AppState {
         let Some(i) = self.multi.typing else {
             return false;
         };
+        let all = std::mem::take(&mut self.multi.all);
         match key {
+            8 | 46 if all => self.multi.fields[i].clear(),
             8 => {
                 self.multi.fields[i].pop();
             }
