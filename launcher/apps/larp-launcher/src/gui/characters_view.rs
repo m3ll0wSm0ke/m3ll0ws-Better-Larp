@@ -136,7 +136,7 @@ impl AppState {
                     "A person with a skeleton: Mixamo, Rigify, Unreal or the game's own bone names.",
                     "Standing upright, facing you in front view, 1.5 to 2.2 m tall.",
                     "Up to 65,535 triangles in each object, 200,000 in all, and a file of up to 200 MB.",
-                    "Colours become the nearest of black, white, red and navy for now. Pack the pictures: File, External Data, Pack Resources.",
+                    "Up to 21 colours, chosen for your model: one plain colour per triangle. Pack the pictures: File, External Data, Pack Resources.",
                 ] {
                     para(p, s, WHITE);
                 }
