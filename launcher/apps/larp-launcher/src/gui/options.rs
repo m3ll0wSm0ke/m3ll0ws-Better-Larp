@@ -27,6 +27,11 @@ const GROUP_H: f32 = 40.;
 const CHOICE_H: f32 = 38.;
 const GUARD_H: f32 = 56.;
 const MFG_H: f32 = 58.;
+/// The glass slider: its length, and half its grip.
+const TINT_W: f32 = 300.;
+const GRIP: f32 = 9.;
+/// The note of a saved glass change: no message is shown for it.
+pub(super) const GLASS_NOTE: &str = "Launcher look";
 
 /// When the game was last played and for how long, from the start script's own record.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -572,13 +577,14 @@ impl AppState {
         strong(p, "Reading", l, top + 27., 16., CYAN);
         top += GROUP_H;
         let row = self.look_row(p, LOOK_TINT, l, top, "Glass", "Clear to tinted");
-        let track = Rect::new(right - 300., row.y + ROW_H * 0.5 - 3., 300., 6.);
+        let track = Rect::new(right - TINT_W, row.y + ROW_H * 0.5 - 3., TINT_W, 6.);
         let f = ui.glass_tint.min(100) as f32 / 100.;
         p.rect(track, veil(0.22), 3.);
         p.rect(Rect::new(track.x, track.y, track.w * f, 6.), CYAN, 3.);
         p.rect(Rect::new(track.x + track.w * f - 9., track.y - 6., 18., 18.), WHITE, 9.);
         p.hit(LOOK_TINT, Part::Row, row);
-        p.hit(LOOK_TINT, Part::SliderTrack, track);
+        // As tall as the row, and past both ends by half the grip: easy to catch.
+        p.hit(LOOK_TINT, Part::SliderTrack, Rect::new(track.x - GRIP, row.y, TINT_W + 2. * GRIP, ROW_H));
         self.ring(p, LOOK_TINT, row, 14.);
         top += ROW_H;
         let row = self.look_row(p, LOOK_TIPS, l, top, "Explain things when I rest on them", "");
@@ -676,7 +682,12 @@ impl AppState {
             LOOK_TIPS => self.look(|ui| ui.tooltips = !ui.tooltips)?,
             LOOK_TINT => {
                 let step = dir * 10;
-                self.look(|ui| ui.glass_tint = (ui.glass_tint as i32 + step).clamp(0, 100) as u32)?;
+                self.sync_external_if_clean();
+                let to = (self.cfg.ui.glass_tint as i32 + step).clamp(0, 100) as u32;
+                if to != self.cfg.ui.glass_tint {
+                    self.cfg.ui.glass_tint = to;
+                    self.save_tint_soon();
+                }
             }
             LOOK_FOLDER => {
                 let dir = core::inside(&self.root, Path::new("artwork/slides"))?;
@@ -716,6 +727,30 @@ impl AppState {
             _ => {}
         }
         Ok(Action::None)
+    }
+    /// The grip follows the pointer, and the glass with it. Nothing is saved until it is let go.
+    pub(super) fn drag_tint(&mut self, x: f32) {
+        if let Some((r, _)) = self.tint_drag {
+            let end = r.w * GRIP / (TINT_W + 2. * GRIP);
+            self.cfg.ui.glass_tint = ((x - r.x - end) / (r.w - 2. * end) * 100.).round().clamp(0., 100.) as u32;
+        }
+    }
+    pub(super) fn drop_tint(&mut self) {
+        if let Some((_, before)) = self.tint_drag.take()
+            && self.cfg.ui.glass_tint != before
+        {
+            self.save_tint_soon();
+        }
+    }
+    /// One save a moment after the last step: a save checks the game and writes a backup, too slow for every step.
+    fn save_tint_soon(&mut self) {
+        if self.writable() && !self.external {
+            // A setting changed just before keeps its own message.
+            if self.pending.is_none() {
+                self.note = GLASS_NOTE.into();
+            }
+            self.pending = Some(Instant::now() + Duration::from_millis(500));
+        }
     }
     /// A change of the launcher's own look: saved at once if it can be, and it shows either way.
     pub(super) fn look(&mut self, change: impl Fn(&mut larp_settings::lmb_config::UiConfig)) -> Result<()> {

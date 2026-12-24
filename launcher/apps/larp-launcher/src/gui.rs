@@ -485,6 +485,8 @@ pub struct AppState {
     page: Page,
     focus: u32,
     down: Option<(u32, Part)>,
+    /// The glass slider in hand: where its grip can be, in pixels, and the value before.
+    tint_drag: Option<(Rect, u32)>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
     mode: InputMode,
@@ -775,6 +777,7 @@ impl AppState {
             page: Page::Home,
             focus: PLAY,
             down: None,
+            tint_drag: None,
             hover: None,
             pointer: None,
             mode: InputMode::Pointer,
@@ -1444,7 +1447,10 @@ impl AppState {
                 }
                 if id.is_some() {
                     let note = std::mem::take(&mut self.note);
-                    self.toast(note, id);
+                    // The glass can be seen; no message needed.
+                    if note != options::GLASS_NOTE {
+                        self.toast(note, id);
+                    }
                 }
                 Ok(())
             }
@@ -4095,10 +4101,12 @@ impl AppState {
             }
             self.hover = None
         } else {
-            self.down = None
+            self.down = None;
+            self.drop_tint();
         }
     }
     pub fn prepare_close(&mut self) {
+        self.drop_tint();
         if let Err(e) = self.commit_edits(false).and_then(|_| self.flush()) {
             self.log(&format!("Close: unsaved changes dropped: {e:#}"));
         }
@@ -4307,6 +4315,10 @@ impl AppState {
         let typing_id = self.typing.as_ref().map(|(i, _)| ROW + *i as u32);
         let key = match input {
             Input::Wheel(_) | Input::DropFiles(_) => return Ok(Action::None),
+            Input::Move(x, _) if self.tint_drag.is_some() => {
+                self.drag_tint(x);
+                return Ok(Action::None);
+            }
             Input::Move(x, y) => {
                 self.hover = hit(x, y).map(|h| h.node);
                 if let Some(h) = hit(x, y) {
@@ -4316,7 +4328,20 @@ impl AppState {
             }
             Input::Down(x, y) => {
                 self.tip_closed = true;
-                self.down = hit(x, y).map(|h| (h.node, h.part));
+                let h = hit(x, y);
+                self.down = h.map(|h| (h.node, h.part));
+                if let Some(h) = h.filter(|h| h.node == LOOK_TINT && h.part == Part::SliderTrack) {
+                    self.sync_external_if_clean();
+                    self.focus = LOOK_TINT;
+                    self.tint_drag = Some((h.rect, self.cfg.ui.glass_tint));
+                    self.drag_tint(x);
+                }
+                return Ok(Action::None);
+            }
+            Input::Up(x, _) if self.tint_drag.is_some() => {
+                self.down = None;
+                self.drag_tint(x);
+                self.drop_tint();
                 return Ok(Action::None);
             }
             Input::Up(x, y) => {
@@ -4339,7 +4364,8 @@ impl AppState {
                     return Ok(Action::None);
                 };
                 self.focus = h.node;
-                if h.part == Part::Label {
+                // The glass row's name only chooses it: its slider is dragged, or moved with the arrows.
+                if h.part == Part::Label || (h.node == LOOK_TINT && h.part == Part::Row) {
                     return Ok(Action::None);
                 }
                 if h.node == SETTINGS_SEARCH {
@@ -4594,7 +4620,7 @@ impl AppState {
                     && ((ROW..TITLE).contains(&self.focus)
                         || matches!(
                             self.focus,
-                            ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION
+                            LOOK_TINT | ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION
                         )))
         {
             // Enter opens a list of choices; left and right step through it.
