@@ -1273,6 +1273,13 @@ mod tests {
         until("the server", &mut || host.status().online || host.ended().is_some())?;
         ensure!(host.ended().is_none(), "{:?}", host.ended());
         assert_eq!(host.status(), HostStatus { online: true, players: 0, max: 8, open: false });
+        // The new multiplayer is off as shipped, and on when the host turned the switch on.
+        assert!(!fs::read_to_string(root.join(SERVER_LOG))?.contains("new multiplayer: on"));
+        drop(host);
+        host = Host::start(&root, here, port, "SECRETWORD", &[], false, true)?;
+        until("the server with the new parts", &mut || host.status().online || host.ended().is_some())?;
+        ensure!(host.ended().is_none(), "{:?}", host.ended());
+        assert!(fs::read_to_string(root.join(SERVER_LOG))?.contains("new multiplayer: on"));
         let log = || fs::read_to_string(root.join(SERVER_LOG)).unwrap_or_default();
         let bot = |password: &str| {
             std::process::Command::new(vimp.join("vimp-bot.exe"))
@@ -1306,7 +1313,7 @@ mod tests {
         assert!(log().contains("masterlist: off") && !log().contains("SECRETWORD"), "{}", log());
         // A server that asks for no password (here: an empty one) is stopped, not left open.
         let free = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut unlocked = Host::launch(&root, here, free, "", None, Ok(Shared::default()), false)?;
+        let mut unlocked = Host::launch(&root, here, free, "", None, Ok(Shared::default()), false, false)?;
         until("the open server to be stopped", &mut || unlocked.ended().is_some_and(|w| w.contains("did not ask")))?;
         drop(unlocked);
         // A second one on the same port says why it cannot run.
