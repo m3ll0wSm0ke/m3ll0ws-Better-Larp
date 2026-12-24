@@ -20,6 +20,8 @@ pub(super) const SEE: u32 = 951; // other players' characters, on or off
 pub(super) const ALLOW: u32 = 952; // hosting: players may bring theirs, on or off
 pub(super) const TAKE: u32 = 953;
 pub(super) const SKIP: u32 = 954;
+pub(super) const LINK: u32 = 955; // the join code as a link
+pub(super) const OPENS: u32 = 956; // links open this launcher, on or off
 pub(super) const MOD: u32 = 960; // the player's mods, on or off
 pub(super) const MOD_LAST: u32 = MOD + 5;
 
@@ -61,6 +63,8 @@ pub(super) struct Multi {
     list: Option<JoinHandle<Vec<String>>>,
     pub mods: Vec<String>,
     pub prefs: Prefs,
+    /// Windows opens invite links with this launcher.
+    pub links: bool,
     loaded: bool,
     fields: [String; 3],
     pub typing: Option<usize>,
@@ -134,12 +138,23 @@ impl AppState {
             let p = Prefs::load(&self.root);
             self.multi.fields = [p.name.clone(), p.address.clone(), String::new()];
             self.multi.prefs = p;
+            self.multi.links = session::links_on(&self.root);
             if session::installed(&self.root) {
                 let root = self.root.clone();
                 self.multi.list = Some(std::thread::spawn(move || session::own_mods(&root).unwrap_or_default()));
             }
             self.multi.loaded = true;
         }
+    }
+    /// A clicked invite link: its code goes in the field, and joining is the player's own press.
+    pub fn take_invite(&mut self) {
+        let Some(code) = session::take_link(&self.root) else { return };
+        self.goto(Page::Multiplayer);
+        self.multi.fields[PASSWORD] = session::code_password(&code);
+        self.multi.fields[ADDRESS] = code.clone();
+        self.multi.prefs.address = code;
+        self.save_session_prefs();
+        self.toast("Invite taken: press Join game".into(), None);
     }
     /// Ends typing. An invite (a join code, or "address password") fills both fields; name and address are remembered.
     pub(super) fn commit_session_field(&mut self) {
@@ -337,6 +352,20 @@ impl AppState {
                 }
                 self.save_session_prefs();
                 Ok(Action::None)
+            }
+            OPENS => {
+                let on = !self.multi.links;
+                if !cfg!(test) {
+                    session::set_links(&self.root, on)?;
+                }
+                self.multi.links = on;
+                self.toast(if on { "Invite links open Better Larp now" } else { "Invite links are off" }.into(), None);
+                Ok(Action::None)
+            }
+            LINK => {
+                let h = self.multi.host.as_ref().context("The server is not running")?;
+                let Code::Ready(code) = h.code() else { anyhow::bail!("The join code is not ready yet") };
+                Ok(Action::Copy(session::link_text(&code)))
             }
             ACCEPT => {
                 let found = self.multi.offer.take().context("Nothing to accept")?;

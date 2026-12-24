@@ -1508,6 +1508,7 @@ impl AppState {
         self.recheck();
     }
     pub(crate) fn activated(&mut self) {
+        self.take_invite();
         self.refresh_developer_mode();
         self.check_external();
         if matches!(self.page, Page::Mods | Page::Home | Page::Achievements) {
@@ -3610,7 +3611,7 @@ impl AppState {
                 _ => Home,
             }),
             mod_updates::LINK..=mod_updates::CHECK_ALL => return self.mod_update_action(id),
-            multiplayer::FIELD..=multiplayer::SKIP | multiplayer::MOD..=multiplayer::MOD_LAST => {
+            multiplayer::FIELD..=multiplayer::OPENS | multiplayer::MOD..=multiplayer::MOD_LAST => {
                 return self.session_action(id);
             }
             PLAY | DONE => {

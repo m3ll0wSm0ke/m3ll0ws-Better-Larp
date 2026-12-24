@@ -2121,17 +2121,47 @@ fn multiplayer_page_hosts() -> Result<()> {
     assert_eq!(click(&mut a, multiplayer::OWN)?, Action::Play);
     let r = a.take_session().context("no session")?;
     assert_eq!((r.server.as_str(), &r.password), ("127.0.0.1:7788", &password));
+    assert!(click(&mut a, multiplayer::LINK).is_err() || parts(&a, multiplayer::LINK).is_empty(), "a long code has no link");
+    let code = "K7QX-M2PA-9TRF-W4HN";
+    a.multi.host.as_ref().unwrap().set_code(core::multiplayer::Code::Ready(code.into()));
+    frame(&mut a)?;
+    shot(&a, "multiplayer_host_link.png")?;
+    assert_eq!(click(&mut a, multiplayer::LINK)?, Action::Copy(core::multiplayer::link_text(code)));
     frame(&mut a)?;
     click(&mut a, multiplayer::HOST)?;
     assert!(!a.multi.hosting());
     Ok(())
 }
 
+/// A clicked invite link brings the page up with the code in it, and joins nothing by itself.
+#[test]
+fn an_invite_link_fills_the_code_in() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.activated();
+    assert!(a.page != Page::Multiplayer, "no link: the page stays");
+    fs::create_dir_all(a.root.join("multiplayer"))?;
+    fs::write(a.root.join("multiplayer/vimp.exe"), b"fixture")?;
+    let code = "K7QX-M2PA-9TRF-W4HN";
+    assert!(core::multiplayer::keep_link(&a.root, &core::multiplayer::link(code))?);
+    a.activated();
+    assert!(a.page == Page::Multiplayer && a.multi.joining().is_none());
+    frame(&mut a)?;
+    type_into(&mut a, 0, "Jay")?;
+    let r = a.multi.asked()?;
+    assert_eq!((r.server.as_str(), r.password.as_str()), (code, core::multiplayer::code_password(code).as_str()));
+    let on = a.multi.links;
+    click(&mut a, multiplayer::OPENS)?;
+    assert_eq!(a.multi.links, !on);
+    frame(&mut a)?;
+    shot(&a, "multiplayer_link.png")
+}
+
 #[test]
 fn home_tabs_do_not_share_a_number_with_the_multiplayer_page() {
     // Owner 2026-12-20: What's new / System health took 88-89 once, and typing on Multiplayer went to the tab.
     for id in [NEWS_TAB, HEALTH_TAB] {
-        assert!(!(multiplayer::FIELD..=multiplayer::SKIP).contains(&id), "{id}");
+        assert!(!(multiplayer::FIELD..=multiplayer::OPENS).contains(&id), "{id}");
         assert!(!(multiplayer::MOD..=multiplayer::MOD_LAST).contains(&id), "{id}");
     }
 }

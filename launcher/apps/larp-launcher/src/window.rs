@@ -1320,6 +1320,7 @@ fn interact(root: &Path) -> Result<()> {
     let mut app = AppState::open(root, core::state_dir()?.join("art"), false)?;
     app.os_reduce = motion();
     (app.plain_windows, app.saving_power) = appearance();
+    app.take_invite();
     QUEUE.with_borrow_mut(VecDeque::clear);
     let surface = Surface::new(false)?;
     let hwnd = surface.hwnd;
@@ -1494,6 +1495,26 @@ fn handoff(
         .current_dir(root)
         .spawn()?)
 }
+/// The launcher is open already: it comes to the front and takes the clicked invite. False: no window took it (none is
+/// open, or it is another copy's).
+pub fn handed_over(root: &Path) -> bool {
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("LarpLauncherWindow"), None) }) else { return false };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = PostMessageW(Some(hwnd), WM_SETFOCUS, WPARAM(0), LPARAM(0));
+    }
+    for _ in 0..30 {
+        if !larp_launcher::multiplayer::link_waits(root) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
 pub fn run(root: &Path) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
