@@ -22,9 +22,10 @@ impl std::fmt::Display for GameStart {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CliAction {
     Gui,
+    Link(String),
     HardwareJson,
     Play {
         hardware: Option<String>,
@@ -56,6 +57,7 @@ fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
         return Ok(CliAction::Gui);
     }
     match args {
+        [link] if link.starts_with(larp_launcher::multiplayer::LINK) => return Ok(CliAction::Link((*link).into())),
         ["--hardware-json"] => return Ok(CliAction::HardwareJson),
         ["--self-test", "--fixture", "v0.6.0", "--no-spawn"] | ["--self-test"] => {
             return Ok(CliAction::SelfTest);
@@ -285,7 +287,7 @@ fn run() -> Result<()> {
     {
         return Ok(());
     }
-    match action {
+    match action.clone() {
         CliAction::HardwareJson => {
             println!("{}", serde_json::to_string(&discover::hardware())?);
             Ok(())
@@ -343,9 +345,15 @@ fn run() -> Result<()> {
             Ok(())
         }
         CliAction::GuiSmoke(dir) => gui::smoke::run(root, &std::path::absolute(dir)?),
-        CliAction::Gui => {
+        CliAction::Gui | CliAction::Link(_) => {
             #[cfg(windows)]
             {
+                if let CliAction::Link(link) = &action
+                    && larp_launcher::multiplayer::keep_link(root, link)?
+                    && window::handed_over(root)
+                {
+                    return Ok(());
+                }
                 window::run(root)
             }
             #[cfg(not(windows))]

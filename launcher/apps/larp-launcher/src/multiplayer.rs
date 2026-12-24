@@ -190,6 +190,114 @@ pub fn invite(text: &str) -> Option<(String, String)> {
     host.bytes().all(|b| b.is_ascii_alphanumeric()).then(|| (format!("{CODE}{host}"), password.into()))
 }
 
+/// Invite links: `better-larp://join/K7QX-M2PA-9TRF-W4HN`. One opens the launcher with the code filled in; nobody joins
+/// before pressing Join game. Windows knows them only on PCs where the player turned [`links_on`] on.
+pub const LINK: &str = "better-larp://";
+
+pub fn link(code: &str) -> String {
+    format!("{LINK}join/{code}")
+}
+
+/// What goes on the clipboard: the link, and the code for a friend whose PC does not open links. Pasted whole into the
+/// join code field it works too.
+pub fn link_text(code: &str) -> String {
+    format!("Join my game in Better Larp: {} (or paste the code {code} on the Multiplayer page)", link(code))
+}
+
+/// The short code of a clicked link; anything else in it is dropped.
+fn link_code(link: &str) -> Option<String> {
+    let rest = link.get(..LINK.len()).filter(|p| p.eq_ignore_ascii_case(LINK)).map(|_| &link[LINK.len()..])?;
+    let code = rest.get(..5).filter(|p| p.eq_ignore_ascii_case("join/")).map(|_| &rest[5..])?;
+    short_code(code.trim_end_matches('/'))
+}
+
+fn link_file(root: &Path) -> std::path::PathBuf {
+    root.join("multiplayer").join("open.link")
+}
+
+/// Keeps a clicked link's code for the launcher's window. False: it is no invite.
+pub fn keep_link(root: &Path, link: &str) -> Result<bool> {
+    let Some(code) = link_code(link).filter(|_| installed(root)) else { return Ok(false) };
+    crate::atomic(&link_file(root), code.as_bytes())?;
+    Ok(true)
+}
+
+pub fn link_waits(root: &Path) -> bool {
+    link_file(root).exists()
+}
+
+/// The code of a link clicked in the last ten minutes, once.
+pub fn take_link(root: &Path) -> Option<String> {
+    let file = link_file(root);
+    let fresh = fs::metadata(&file).ok()?.modified().ok()?.elapsed().is_ok_and(|d| d.as_secs() < 600);
+    let code = fs::read_to_string(&file).ok();
+    fs::remove_file(&file).ok()?;
+    code.filter(|_| fresh).and_then(|c| short_code(&c))
+}
+
+#[cfg(windows)]
+const LINK_KEY: &str = "Software\\Classes\\better-larp";
+
+#[cfg(windows)]
+fn link_command(root: &Path) -> String {
+    format!("\"{}\" \"%1\"", crate::current_launcher_exe(root).display())
+}
+
+/// Whether Windows opens invite links with this launcher (the player's own switch; only their Windows account).
+#[cfg(windows)]
+pub fn links_on(root: &Path) -> bool {
+    use windows::{Win32::System::Registry::*, core::HSTRING};
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let key = HSTRING::from(format!("{LINK_KEY}\\shell\\open\\command"));
+    // SAFETY: the buffer and its size in bytes; Windows ends the text inside it.
+    let got = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, &key, None, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size))
+    };
+    got.is_ok() && String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]) == link_command(root)
+}
+
+#[cfg(windows)]
+pub fn set_links(root: &Path, on: bool) -> Result<()> {
+    use windows::{Win32::Foundation::ERROR_FILE_NOT_FOUND, Win32::System::Registry::*, core::HSTRING};
+    if !on {
+        // SAFETY: a key of ours alone, under the player's own classes.
+        let done = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(LINK_KEY)) };
+        return if done == ERROR_FILE_NOT_FOUND { Ok(()) } else { Ok(done.ok()?) };
+    }
+    let command = format!("{LINK_KEY}\\shell\\open\\command");
+    for (key, name, value) in [
+        (LINK_KEY, "", "URL:Better Larp invite".to_string()),
+        (LINK_KEY, "URL Protocol", String::new()),
+        (command.as_str(), "", link_command(root)),
+    ] {
+        let wide: Vec<u16> = value.encode_utf16().chain([0]).collect();
+        // SAFETY: the text with its end, and its size in bytes.
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(key),
+                &HSTRING::from(name),
+                REG_SZ.0,
+                Some(wide.as_ptr().cast()),
+                (wide.len() * 2) as u32,
+            )
+        }
+        .ok()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn links_on(_: &Path) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_links(_: &Path, _: bool) -> Result<()> {
+    anyhow::bail!("Invite links need Windows")
+}
+
 fn valid_server(s: &str) -> bool {
     let (host, port) = s.rsplit_once(':').map_or((s, None), |(h, p)| (h, Some(p)));
     let label = |l: &str| {
@@ -1011,6 +1119,27 @@ mod tests {
         }
         let old: Prefs = serde_json::from_str(r#"{"name":"Jay","address":"x"}"#).unwrap();
         assert!(old.trusted.is_empty() && old.mods_off.is_empty());
+    }
+
+    #[test]
+    fn invite_links() -> Result<()> {
+        let code = "K7QX-M2PA-9TRF-W4HN";
+        assert_eq!(link_code(&link(code)).as_deref(), Some(code));
+        assert_eq!(link_code("BETTER-LARP://join/k7qxm2pa9trfw4hn/").as_deref(), Some(code));
+        let bad = ["better-larp://join/", "better-larp://join/K7QX", "better-larp://run/K7QX-M2PA-9TRF-W4HN", "http://join/x", "é", ""];
+        for bad in bad.into_iter().chain(["better-larp://join/K7QX-M2PA-9TRF-W4HN --play", "better-larp://join/../x"]) {
+            assert_eq!(link_code(bad), None, "{bad}");
+        }
+        // The whole text pasted fills the code in, as a bare code does.
+        assert_eq!(invite(&link_text(code)), invite(code));
+        let d = tempfile::tempdir()?;
+        assert!(!keep_link(d.path(), &link(code))?, "no multiplayer in this copy");
+        fs::create_dir_all(d.path().join("multiplayer"))?;
+        fs::write(d.path().join("multiplayer").join("vimp.exe"), b"")?;
+        assert!(installed(d.path()) && keep_link(d.path(), &link(code))? && link_waits(d.path()));
+        assert_eq!(take_link(d.path()).as_deref(), Some(code));
+        assert_eq!((take_link(d.path()), link_waits(d.path())), (None, false), "once");
+        Ok(())
     }
 
     #[test]

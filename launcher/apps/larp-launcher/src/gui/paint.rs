@@ -275,6 +275,10 @@ impl AppState {
         }
         label(p, "Host a game", right.x + 24., right.y + 40., 21., WHITE);
         self.host_panel(p, right);
+        // Under the panes: the switch sits where a pane's own would, 122 above its bottom.
+        let under = Rect::new(left.x, left.bottom() + 14. + 122. - left.h, left.w, left.h);
+        let on = self.multi.links;
+        self.switch_row(p, OPENS, under, "Open invite links (better-larp://) with this launcher", on);
     }
     fn join_fields(&mut self, p: &mut Painter, left: Rect) {
         use super::multiplayer::*;
@@ -399,15 +403,19 @@ impl AppState {
         use larp_launcher::multiplayer::Code;
         let code = self.multi.host.as_ref().map(|h| h.code()).unwrap_or_default();
         let (said, color) = match &code {
-            Code::Ready(c) => (format!("{}…", &c[..c.len().min(19)]), WHITE),
+            Code::Ready(c) if c.len() <= 19 => (c.clone(), WHITE),
+            Code::Ready(c) => (format!("{}…", &c[..19]), WHITE),
             Code::Waiting => ("Getting a code…".into(), AMBER),
             Code::Offline => ("No internet connection".into(), AMBER),
             Code::Failed(_) => ("Not available, see the log".into(), AMBER),
         };
-        label(p, "Join code for friends anywhere", right.x + 24., right.y + 106., 14., SUB);
+        label(p, "Join code, from any home", right.x + 24., right.y + 106., 14., SUB);
         label(p, &said, right.x + 24., right.y + 130., 18., color);
         let copy = Rect::new(right.right() - 184., right.y + 92., 160., 42.);
         self.button(p, CODE, copy, "Copy join code", matches!(code, Code::Ready(_)));
+        if matches!(&code, Code::Ready(c) if !c.starts_with("MP-")) {
+            self.button(p, LINK, Rect::new(copy.x - 112., copy.y, 104., 42.), "Copy link", false);
+        }
         let mine = self.multi.addresses.clone();
         for (i, (how, ip)) in mine.iter().take(2).enumerate() {
             let top = right.y + 144. + i as f32 * 54.;
