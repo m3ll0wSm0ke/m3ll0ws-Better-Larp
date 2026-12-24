@@ -766,12 +766,19 @@ fn prepare(
             frontier::ReleaseShaders::of(&r),
             local_app_data.as_deref(),
         );
+        // A benchmark run never writes the player's settings (crate::benchmark).
+        let bench = std::env::var_os(crate::benchmark::ENV).map(PathBuf::from).filter(|d| d.is_dir());
         if reconciled.changed
+            && bench.is_none()
             && let Some(edit) = store::preview_lmb(root, &cfg)?
         {
             store::save_locked(root, &[edit])?;
         }
-        if let Some(p) = profile {
+        if let Some(dir) = &bench {
+            // Its own settings: the player's with the Series S preset over them, written to the run's folder.
+            cfg = crate::benchmark::settings(cfg, &preset_library::discover(root), dir)?;
+            fs::write(dir.join("lmb.toml"), cfg.document().to_toml())?;
+        } else if let Some(p) = profile {
             let presets = preset_library::discover(root);
             let preset =
                 preset_library::find(&presets, p).with_context(|| format!("Unknown preset {p}"))?;
@@ -818,7 +825,12 @@ fn prepare(
         warnings.extend(mig.warnings);
         crate::nvidia::check_v07(root, &cfg, &hw)?;
 
-        let argv = args_v07(root, &title, &cfg)?;
+        let mut argv = args_v07(root, &title, &cfg)?;
+        if let Some(dir) = &bench
+            && let Some(i) = argv.iter().position(|a| a == "--config")
+        {
+            argv[i + 1] = dir.join("lmb.toml").to_str().context("config path")?.into();
+        }
         let screen = hw.selected_resolution(&cfg.display.monitor);
         let slot =
             frontier::LaunchSlot::of(root, &cfg, local_app_data.as_deref(), reconciled.carry);
@@ -1322,6 +1334,15 @@ pub(crate) fn play_session(
         let (req, tunnel) = crate::multiplayer::reach(root, req)?;
         _tunnel = tunnel;
         let title = PathBuf::from(&argv[1]);
+        // A benchmark: the session's data comes from the run's folder, with only the player's profile in it.
+        if let Some(dir) = std::env::var_os(crate::benchmark::ENV).map(PathBuf::from).filter(|d| d.is_dir()) {
+            let data = dir.join("data");
+            fs::create_dir_all(&data)?;
+            if let Some(from) = vars.get("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+                crate::benchmark::profile_only(Path::new(from), &data)?;
+            }
+            vars.insert("LARP_DATA_DIR".into(), data.display().to_string());
+        }
         let session = crate::multiplayer::prepare(root, &title, &vars, &req)?;
         ensure!(
             session.vars.keys().all(|k| !env.contains_key(k)),

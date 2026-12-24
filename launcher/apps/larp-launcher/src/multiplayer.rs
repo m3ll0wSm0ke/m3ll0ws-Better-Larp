@@ -795,7 +795,7 @@ impl Drop for Host {
 
 /// Windows ends `child` when the returned handle closes, however this process ends.
 #[cfg(windows)]
-fn end_with_us(child: &std::process::Child) -> Result<std::os::windows::io::OwnedHandle> {
+pub(crate) fn end_with_us(child: &std::process::Child) -> Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
     unsafe {
