@@ -841,7 +841,8 @@ impl AppState {
         // The New Year whose show was seen: per Windows user, so an update or a second copy never plays it again.
         s.holiday.seen_file = if cfg!(test) { Some(s.root.join("new-year.txt")) } else { larp_launcher::state_dir().ok().map(|d| d.join("new-year.txt")) };
         let state = if cfg!(test) { Some(s.root.clone()) } else { larp_launcher::state_dir().ok() };
-        s.music = music::Music::new(state.map(|d| d.join("music.json")), s.game.clone());
+        let christmas = s.holiday.clock.unwrap_or_else(holiday::Local::now).christmas();
+        s.music = music::Music::new(state.map(|d| d.join("music.json")), s.game.clone(), christmas);
         s.check_game_owner();
         s.load_config();
         if s.writable() {

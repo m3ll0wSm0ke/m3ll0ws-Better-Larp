@@ -36,7 +36,8 @@ pub struct Music {
 }
 
 impl Music {
-    pub fn new(file: Option<PathBuf>, game: Option<PathBuf>) -> Self {
+    /// `christmas`: today is in the Christmas holidays (December 23 through New Year's Eve).
+    pub fn new(file: Option<PathBuf>, game: Option<PathBuf>, christmas: bool) -> Self {
         let choice: Choice = file
             .as_ref()
             .and_then(|f| fs::read(f).ok())
@@ -44,12 +45,7 @@ impl Music {
             .unwrap_or_default();
         let mut m = Music { choice, file, game, ..Default::default() };
         m.look();
-        m.track = TRACKS.iter().position(|t| t.name == m.choice.track).filter(|i| m.playable(*i)).unwrap_or_else(|| {
-            // Nothing chosen yet: one of the tracks that play here, at random.
-            let ok: Vec<usize> = (0..TRACKS.len()).filter(|i| m.playable(*i)).collect();
-            let pick = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) as usize) % ok.len().max(1);
-            ok.get(pick).copied().unwrap_or(0)
-        });
+        m.track = m.opening(christmas);
         m
     }
     /// Which tracks can play here now; those that cannot say why (on the Shuffle button). A track can come later:
@@ -64,6 +60,15 @@ impl Music {
                 self.missing.push((i, why));
             }
         }
+    }
+    /// The track the launcher opens with, whatever played last time (owner, 2026-12-23): in the Christmas holidays
+    /// the Christmas music, otherwise the game's pause menu music; if that one can't play here yet, the first that can.
+    fn opening(&self, christmas: bool) -> usize {
+        let want = if christmas { sound::First::Christmas } else { sound::First::OtherDays };
+        (0..TRACKS.len())
+            .find(|i| TRACKS[*i].first == want && self.playable(*i))
+            .or_else(|| (0..TRACKS.len()).find(|i| self.playable(*i)))
+            .unwrap_or(0)
     }
     pub fn playable(&self, i: usize) -> bool {
         i < TRACKS.len() && !self.missing.iter().any(|(j, _)| *j == i)
@@ -132,5 +137,22 @@ impl Music {
             });
         }
         let _ = now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_launcher_opens_with_christmas_in_the_holidays_and_the_pause_menu_music_otherwise() {
+        let christmas = TRACKS.iter().position(|t| t.first == sound::First::Christmas).unwrap();
+        let pause = TRACKS.iter().position(|t| t.first == sound::First::OtherDays).unwrap();
+        // The pause menu music was playing last time: in the holidays the launcher still opens with Christmas.
+        let mut m = Music { choice: Choice { on: true, track: TRACKS[pause].name.into() }, ..Default::default() };
+        assert_eq!(m.opening(true), christmas);
+        assert_eq!(m.opening(false), pause);
+        // Before this PC's game has played the pause menu music: Christmas the rest of the year too.
+        m.missing = vec![(pause, "not yet".into())];
+        assert_eq!(m.opening(false), christmas);
     }
 }
