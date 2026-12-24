@@ -273,6 +273,12 @@ pub struct Prefs {
     pub mods_off: Vec<String>,
     /// Friends' mods the player said yes to ([`Shared::set`]).
     pub trusted: Vec<String>,
+    /// The player's own character for multiplayer (characters.rs); empty: none is sent.
+    pub character: String,
+    /// Other players' characters stay out of the game.
+    pub others_off: bool,
+    /// Hosting: players may bring their own characters.
+    pub allow_characters: bool,
 }
 
 /// Mods a host gives to friends, as the session program tells it.
@@ -886,6 +892,9 @@ pub fn prepare(root: &Path, title: &Path, vars: &Map<String, String>, req: &Requ
     if !req.password.is_empty() {
         session.vars.insert("VIMP_PASSWORD".into(), req.password.clone());
     }
+    // The players' characters are this launcher's own business, never from the handoff.
+    session.vars.retain(|k, _| !k.starts_with("VIMP_CHARACTERS_"));
+    session.vars.extend(crate::characters::session_env(root, !Prefs::load(root).others_off)?);
     Ok(session)
 }
 
