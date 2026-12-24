@@ -885,6 +885,9 @@ impl Server {
             _job,
         })
     }
+    fn ended(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
     fn say(&mut self, line: &str) -> Result<()> {
         use std::io::Write;
         let input = self.child.stdin.as_mut().context("the server's console")?;
@@ -901,13 +904,40 @@ impl Drop for Server {
     }
 }
 
+/// A port free for both of the server's sockets: the players' (UDP) and the files' (TCP). Another program's UDP
+/// port is free for TCP.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-        .filter(|p| *p != 0)
+    (0..50)
+        .filter_map(|_| {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+            let port = tcp.local_addr().ok()?.port();
+            both_free(port, tcp).then_some(port)
+        })
+        .next()
         .unwrap_or(7799)
+}
+
+/// Whether `port`, held for TCP by `_tcp`, is free for UDP too.
+fn both_free(port: u16, _tcp: std::net::TcpListener) -> bool {
+    std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// The benchmark's server, up, and its port. One that ends at once (its port taken since) is started again on another.
+fn start_server(root: &Path, dir: &Path, password: &str) -> Result<(Server, u16)> {
+    for _ in 0..5 {
+        let port = free_port();
+        let mut server = Server::start(root, dir, port, password)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        if !server.ended() {
+            return Ok((server, port));
+        }
+    }
+    bail!("The benchmark's server did not start: {}", last_line(&dir.join("server.log")))
+}
+
+fn last_line(log: &Path) -> String {
+    let text = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it said nothing").trim().to_owned()
 }
 
 fn password() -> String {
@@ -971,9 +1001,8 @@ fn run(
     let began = Instant::now();
     let dir = root.join("benchmark").join("run");
     ensure!(dir.is_dir(), "The run's folder was not made");
-    let (port, password) = (free_port(), password());
-    let mut server = Server::start(root, &dir, port, &password)?;
-    std::thread::sleep(Duration::from_millis(1500));
+    let password = password();
+    let (mut server, port) = start_server(root, &dir, &password)?;
     let mut tail = Tail::new(root.join("mods").join(format!("vimp-{NAME}.log")));
     let req = crate::multiplayer::Request {
         server: format!("127.0.0.1:{port}"),
@@ -998,6 +1027,10 @@ fn run(
         }
         if gone(&mut game) {
             bail!("The game closed before the benchmark could start. See logs\\play.log.err.");
+        }
+        if server.ended() {
+            close_game(&mut game, last.hwnd);
+            bail!("The benchmark's server closed: {}", last_line(&dir.join("server.log")));
         }
         if began.elapsed() > Duration::from_secs(60 * 60) {
             close_game(&mut game, last.hwnd);
@@ -1240,6 +1273,19 @@ mod tests {
         assert_eq!(at_least_720("1024x576"), Some((1024, 576)));
         assert_eq!(at_least_720("1920x1080"), None);
         assert_eq!(at_least_720("match_monitor"), None);
+    }
+
+    #[test]
+    fn a_port_another_program_has_for_udp_is_not_taken() {
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        // (Unless a third program has it for TCP.)
+        if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            assert!(!both_free(port, tcp));
+        }
+        let port = free_port();
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 
     #[test]
