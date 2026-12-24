@@ -31,13 +31,106 @@ pub struct TrackInfo {
 /// The music shuffle's tracks, in order. Add a line to add a track.
 pub const TRACKS: &[TrackInfo] = &[
     TrackInfo { name: "Christmas by the fire", make: |_| Ok(Box::new(Fireside::new(0x5eed))) },
-    TrackInfo { name: "The game's pause menu", make: pause_menu },
+    TrackInfo { name: "The game's pause menu music", make: pause_menu },
 ];
 
-/// The game's own pause-menu music, read from the player's installed game files only; never a copy shipped with the
-/// launcher or fetched from anywhere else (owner, 2026-12-23).
+/// Where the engine keeps the game's pause menu music once this PC's game has played it (larp-hle `music_tap.rs`).
+pub fn pause_menu_file() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LarpLauncher").join("music").join("pause-menu.wav"))
+}
+
+/// The game's own pause-menu music, as this PC's game played it (owner, 2026-12-23): when the player sits in the
+/// game's pause menu, the engine keeps what it decoded for it on this PC, and the launcher plays it from there. Never
+/// a copy shipped with the launcher or fetched from anywhere else, and the game's archives are never opened.
 fn pause_menu(_game: Option<&Path>) -> Result<Box<dyn Track>, String> {
-    Err("The pause menu music can't be read from the game files yet".into())
+    let missing = || "The pause menu music comes once you've sat in the game's pause menu for a minute".to_string();
+    let path = pause_menu_file().ok_or_else(missing)?;
+    WavLoop::open(&path).map(|w| Box::new(w) as Box<dyn Track>).map_err(|_| missing())
+}
+
+/// A 48 kHz 16-bit stereo WAV played round and round from the disk (never all in memory), its end blended into its
+/// beginning over a few seconds so the loop can't be heard.
+pub struct WavLoop {
+    file: std::io::BufReader<std::fs::File>,
+    head: Vec<[f32; 2]>,
+    frames: u64,
+    at: u64,
+    fade: u64,
+}
+
+impl WavLoop {
+    pub fn open(path: &Path) -> std::io::Result<WavLoop> {
+        use std::io::{Read, Seek};
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not 48 kHz 16-bit stereo");
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut h = [0u8; 44];
+        file.read_exact(&mut h)?;
+        let u16_at = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]);
+        let rate = u32::from_le_bytes([h[24], h[25], h[26], h[27]]);
+        if &h[..4] != b"RIFF" || u16_at(22) != 2 || u16_at(34) != 16 || rate != RATE {
+            return Err(bad());
+        }
+        let frames = (file.get_ref().metadata()?.len().saturating_sub(44)) / 4;
+        if frames < RATE as u64 * 20 {
+            return Err(bad());
+        }
+        let fade = RATE as u64 * 3;
+        let mut w = WavLoop { file, head: Vec::new(), frames, at: 0, fade };
+        let mut head = vec![[0f32; 2]; fade as usize];
+        w.read(&mut head);
+        w.head = head;
+        // Back to the start, to begin at the beginning.
+        w.file.seek(std::io::SeekFrom::Start(44))?;
+        w.at = 0;
+        Ok(w)
+    }
+    fn read(&mut self, out: &mut [[f32; 2]]) {
+        use std::io::Read;
+        let mut raw = vec![0u8; out.len() * 4];
+        let mut got = 0;
+        while got < raw.len() {
+            match self.file.read(&mut raw[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => got += k,
+            }
+        }
+        for (o, c) in out.iter_mut().zip(raw.chunks_exact(4)) {
+            *o = [i16::from_le_bytes([c[0], c[1]]) as f32 / 32768., i16::from_le_bytes([c[2], c[3]]) as f32 / 32768.];
+        }
+        for o in out.iter_mut().skip(got / 4) {
+            *o = [0.; 2];
+        }
+    }
+}
+
+impl Track for WavLoop {
+    fn fill(&mut self, out: &mut [[f32; 2]]) {
+        use std::io::Seek;
+        let mut i = 0;
+        while i < out.len() {
+            let end = self.frames;
+            let n = ((end - self.at) as usize).min(out.len() - i);
+            self.read(&mut out[i..i + n]);
+            // The last seconds fade into the first ones.
+            let fade_from = end - self.fade;
+            for k in 0..n {
+                let f = self.at + k as u64;
+                if f >= fade_from {
+                    let x = (f - fade_from) as f32 / self.fade as f32;
+                    let h = self.head[(f - fade_from) as usize];
+                    let o = &mut out[i + k];
+                    *o = [o[0] * (1. - x) + h[0] * x, o[1] * (1. - x) + h[1] * x];
+                }
+            }
+            self.at += n as u64;
+            i += n;
+            if self.at >= end {
+                // On from just after the blended beginning.
+                let _ = self.file.seek(std::io::SeekFrom::Start(44 + self.fade * 4));
+                self.at = self.fade;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1138,6 +1231,33 @@ mod tests {
         let rms = (buf.iter().map(|s| s[0] * s[0]).sum::<f32>() / buf.len() as f32).sqrt();
         assert!(peak.is_finite() && peak < 1.5, "{peak}");
         assert!(rms > 0.01, "it sounds: {rms}");
+    }
+
+    #[test]
+    fn a_kept_recording_loops_without_a_jump() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.wav");
+        // 25 s of a slow sine, and play 70 s of it: round the loop twice.
+        struct Sine(f32);
+        impl Track for Sine {
+            fn fill(&mut self, out: &mut [[f32; 2]]) {
+                for o in out {
+                    self.0 += DT;
+                    let v = (self.0 * TAU * 220.).sin() * 0.5;
+                    *o = [v, v];
+                }
+            }
+        }
+        write_wav(&p, &mut Sine(0.), 25.).unwrap();
+        let mut w = WavLoop::open(&p).unwrap();
+        let mut buf = vec![[0f32; 2]; RATE as usize * 70];
+        w.fill(&mut buf);
+        let jump = buf.windows(2).map(|x| (x[1][0] - x[0][0]).abs()).fold(0f32, f32::max);
+        assert!(jump < 0.1, "no click at the loop: {jump}");
+        assert!(buf[RATE as usize * 60][0].abs() + buf[RATE as usize * 60 + 50][0].abs() > 0.01, "still sounding after the loop");
+        // Too short or not a WAV: not a track.
+        write_wav(&p, &mut Sine(0.), 5.).unwrap();
+        assert!(WavLoop::open(&p).is_err());
     }
 
     #[test]

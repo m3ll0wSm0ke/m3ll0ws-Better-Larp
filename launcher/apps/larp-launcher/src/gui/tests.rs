@@ -3350,11 +3350,16 @@ fn the_music_button_turns_it_on_and_off_and_shuffle_says_why_not() -> Result<()>
     assert!(!saved.on, "kept for next time");
     click(&mut a, HOME_MUSIC)?;
     assert!(a.music.choice.on);
-    // The pause-menu track can't be read here, so Shuffle stays and says why.
+    // The pause menu music: once this PC's game has played it, Shuffle goes to it; until then it says how it comes.
     let before = a.music.track;
     click(&mut a, HOME_SHUFFLE)?;
-    assert_eq!(a.music.track, before);
-    assert!(a.message.contains("pause menu"), "says why: {}", a.message);
+    let kept = larp_launcher::sound::pause_menu_file().is_some_and(|p| p.is_file());
+    if kept {
+        assert_ne!(a.music.track, before);
+    } else {
+        assert_eq!(a.music.track, before);
+        assert!(a.message.contains("pause menu"), "says why: {}", a.message);
+    }
     frame(&mut a)?;
     shot(&a, "home_music.png")?;
     Ok(())

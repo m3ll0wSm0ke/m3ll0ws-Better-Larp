@@ -43,15 +43,7 @@ impl Music {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let mut m = Music { choice, file, game, ..Default::default() };
-        // Which tracks can play here: those that cannot say why, on the shuffle button.
-        for (i, t) in TRACKS.iter().enumerate() {
-            if cfg!(test) && i == 0 {
-                continue;
-            }
-            if let Err(why) = (t.make)(m.game.as_deref()) {
-                m.missing.push((i, why));
-            }
-        }
+        m.look();
         m.track = TRACKS.iter().position(|t| t.name == m.choice.track).filter(|i| m.playable(*i)).unwrap_or_else(|| {
             // Nothing chosen yet: one of the tracks that play here, at random.
             let ok: Vec<usize> = (0..TRACKS.len()).filter(|i| m.playable(*i)).collect();
@@ -59,6 +51,19 @@ impl Music {
             ok.get(pick).copied().unwrap_or(0)
         });
         m
+    }
+    /// Which tracks can play here now; those that cannot say why (on the Shuffle button). A track can come later:
+    /// the pause menu music once the game has played it.
+    fn look(&mut self) {
+        self.missing.clear();
+        for (i, t) in TRACKS.iter().enumerate() {
+            if cfg!(test) && i == 0 {
+                continue;
+            }
+            if let Err(why) = (t.make)(self.game.as_deref()) {
+                self.missing.push((i, why));
+            }
+        }
     }
     pub fn playable(&self, i: usize) -> bool {
         i < TRACKS.len() && !self.missing.iter().any(|(j, _)| *j == i)
@@ -80,6 +85,7 @@ impl Music {
     }
     /// On to another track that plays here; false when there is no other.
     pub fn shuffle(&mut self) -> bool {
+        self.look();
         let n = TRACKS.len();
         let next = (1..n).map(|k| (self.track + k) % n).find(|i| self.playable(*i));
         if let Some(i) = next {
