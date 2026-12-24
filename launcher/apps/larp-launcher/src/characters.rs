@@ -32,6 +32,8 @@ pub struct Character {
     pub name: String,
     pub pieces: usize,
     pub bytes: u64,
+    /// The player who sent it; empty for this player's own.
+    pub from: String,
     /// All of its files are there.
     pub whole: bool,
 }
@@ -62,6 +64,15 @@ struct Said {
     dyes: Vec<String>,
 }
 
+/// What other players may get of a character (charfile.rs). Not beside the menu's list: a host's mod folders go to friends.
+pub fn travel_file(root: &Path, id: &str) -> PathBuf {
+    root.join("characters").join(format!("{id}.vchar"))
+}
+/// A character's name on every PC, from what its file holds.
+pub fn id_of(file: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(file))[..8].to_owned()
+}
 fn list_dir(root: &Path) -> PathBuf {
     root.join("bin/mods/MangoMenu/uploaded")
 }
@@ -104,6 +115,7 @@ pub fn list(root: &Path) -> Vec<Character> {
             let sizes: Vec<_> = files(root, &id, pieces).iter().map(|f| fs::metadata(f).ok().map(|m| m.len())).collect();
             Some(Character {
                 name: get("name").filter(|n| !n.is_empty()).unwrap_or_else(|| "My character".into()),
+                from: get("from").unwrap_or_default(),
                 pieces,
                 bytes: sizes.iter().flatten().sum(),
                 whole: sizes.iter().all(Option::is_some),
@@ -119,7 +131,7 @@ pub fn delete(root: &Path, id: &str) -> Result<()> {
     ensure!(is_id(id), "No such character");
     let c = list(root).into_iter().find(|c| c.id == id).context("No such character")?;
     fs::remove_file(list_dir(root).join(format!("{id}.ini"))).context("The character could not be deleted")?;
-    for f in files(root, id, c.pieces) {
+    for f in files(root, id, c.pieces).into_iter().chain([travel_file(root, id)]) {
         if let Err(e) = fs::remove_file(&f)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -198,29 +210,58 @@ pub fn upload(root: &Path, game_dir: &Path, file: &Path, step: &dyn Fn(usize)) -
     ensure!(is_id(&said.id) && (1..=7).contains(&said.pieces.len()), "The model could not be converted");
     step(3);
     ensure!(said.dyes.len() == said.pieces.len() && said.dyes.iter().all(|d| is_dye(d)), "The model could not be converted");
-    add(root, &made, &said.id, &said.name, &said.dyes)?;
+    let travels = fs::read(made.join(format!("up_{}.vchar", said.id)))?;
+    ensure!(id_of(&travels) == said.id, "The model could not be converted");
+    if let Some(c) = list(root).into_iter().find(|c| c.id == said.id) {
+        report.problems.push(format!("This model is on this PC already, as {}", c.name));
+        return Ok(report);
+    }
+    add(root, &made, &said.id, &said.name, &said.dyes, "", &travels)?;
     report.made = Some(said.name);
     Ok(report)
 }
 /// Moves the finished files in. The line in the list comes last: without it there is no character.
-fn add(root: &Path, made: &Path, id: &str, name: &str, dyes: &[String]) -> Result<()> {
+/// Another player's character: checked whole, built from this PC's own game and put into the menu's list. Nothing of it
+/// is kept when any of that fails. The player was asked before it was downloaded.
+pub fn receive(root: &Path, game_dir: &Path, file: &[u8], player: &str) -> Result<String> {
+    let c = crate::charfile::parse(file)?;
+    let id = id_of(file);
+    if list(root).iter().any(|c| c.id == id && c.whole) {
+        return Ok(id);
+    }
+    ensure!(list(root).len() < MOST, "There is room for {MOST} characters. Delete one first");
+    let work = tempfile::Builder::new().prefix("character-receive-").tempdir()?;
+    for (name, bytes) in c.build(game_dir, &id)? {
+        fs::write(work.path().join(name), bytes)?;
+    }
+    let player: String = player.chars().filter(|c| c.is_alphanumeric() || " _-.'".contains(*c)).take(32).collect();
+    let player = if player.trim().is_empty() { "A player" } else { player.trim() };
+    add(root, work.path(), &id, &c.name, &c.dyes(), player, file)?;
+    Ok(id)
+}
+
+fn add(root: &Path, made: &Path, id: &str, name: &str, dyes: &[String], from: &str, travels: &[u8]) -> Result<()> {
     let pieces = dyes.len();
     let (to, line) = (stream_dir(root), list_dir(root).join(format!("{id}.ini")));
     fs::create_dir_all(&to)?;
     fs::create_dir_all(list_dir(root))?;
     let targets = files(root, id, pieces);
-    ensure!(!line.exists() && targets.iter().all(|t| !t.exists()), "Try again");
+    let travel = travel_file(root, id);
+    fs::create_dir_all(travel.parent().unwrap())?;
+    ensure!(!line.exists() && !travel.exists() && targets.iter().all(|t| !t.exists()), "Some files of this character are there already. Delete it first");
     let copy = || -> Result<()> {
         for t in &targets {
             fs::copy(made.join(t.file_name().unwrap_or_default()), t)?;
         }
         let name: String = name.chars().filter(|c| !c.is_control()).collect();
         let dyes: String = dyes.iter().enumerate().map(|(i, d)| format!("dye{i}={d}\n")).collect();
-        fs::write(&line, format!("name={name}\npieces={pieces}\n{dyes}"))?;
+        let from = if from.is_empty() { String::new() } else { format!("from={from}\n") };
+        fs::write(&travel, travels)?;
+        fs::write(&line, format!("name={name}\npieces={pieces}\n{from}{dyes}"))?;
         Ok(())
     };
     copy().inspect_err(|_| {
-        for t in targets.iter().chain([&line]) {
+        for t in targets.iter().chain([&travel, &line]) {
             let _ = fs::remove_file(t);
         }
     })
@@ -248,7 +289,7 @@ mod tests {
     fn colours_reach_the_menus_list() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("root");
-        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Two", &dyes(2)).unwrap();
+        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Two", &dyes(2), "", b"v").unwrap();
         let text = fs::read_to_string(list_dir(&root).join("0a0b0c0d.ini")).unwrap();
         assert_eq!(text, "name=Two\npieces=2\ndye0=385E3F0D 03574218\ndye1=385E3F0D 03574218\n");
         assert!(is_dye("385E3F0D 03574218"));
@@ -260,11 +301,11 @@ mod tests {
     fn an_upload_is_always_new_and_delete_takes_only_its_own() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("root");
-        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Same", &dyes(2)).unwrap();
-        add(&root, &made(t.path(), "11112222", 1), "11112222", "Same", &dyes(1)).unwrap();
+        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Same", &dyes(2), "", b"v").unwrap();
+        add(&root, &made(t.path(), "11112222", 1), "11112222", "Same", &dyes(1), "", b"v").unwrap();
         assert_eq!(list(&root).iter().map(|c| (c.name.as_str(), c.pieces, c.whole)).collect::<Vec<_>>(), [("Same", 2, true), ("Same", 1, true)]);
         // the same id again: refused, and the one that is there stays whole
-        assert!(add(&root, &t.path().join("made"), "0a0b0c0d", "Other", &dyes(2)).is_err());
+        assert!(add(&root, &t.path().join("made"), "0a0b0c0d", "Other", &dyes(2), "", b"v").is_err());
         assert!(list(&root).iter().any(|c| c.id == "0a0b0c0d" && c.name == "Same" && c.whole));
         fs::write(stream_dir(&root).join("clouded_body.zdd"), b"y").unwrap();
         delete(&root, "0a0b0c0d").unwrap();
@@ -281,7 +322,7 @@ mod tests {
         let root = t.path().join("root");
         let dir = made(t.path(), "0a0b0c0d", 2);
         fs::remove_file(dir.join("up_0a0b0c0d_1+lo.zdd")).unwrap();
-        assert!(add(&root, &dir, "0a0b0c0d", "Half", &dyes(2)).is_err());
+        assert!(add(&root, &dir, "0a0b0c0d", "Half", &dyes(2), "", b"v").is_err());
         assert!(list(&root).is_empty());
         assert_eq!(fs::read_dir(stream_dir(&root)).unwrap().count(), 0);
         assert!(play_env(&root).is_empty());
@@ -304,11 +345,27 @@ fn real_files_become_characters_or_are_refused() {
     }
     assert!(list(t.path()).is_empty());
     let (one, two) = (up("good_mixamo.blend"), up("good_mixamo.blend"));
-    assert!(one.made.as_deref() == Some("good_mixamo") && two.made.is_some(), "{one:?} {two:?}");
+    assert!(one.made.as_deref() == Some("good_mixamo") && two.made.is_none() && !two.problems.is_empty(), "{one:?} {two:?}");
     let all = list(t.path());
-    assert!(all.len() == 2 && all.iter().all(|c| c.whole) && all[0].id != all[1].id, "{all:?}");
+    assert!(all.len() == 1 && all[0].whole && all[0].from.is_empty(), "{all:?}");
+    // the same character on another player's PC, from what travels only: the same files there
+    let there = tempfile::tempdir().unwrap();
+    let sent = fs::read(travel_file(t.path(), &all[0].id)).unwrap();
+    assert_eq!(receive(there.path(), &game, &sent, "Ann=<x>\n").unwrap(), all[0].id);
+    let got = list(there.path());
+    assert!(got.len() == 1 && got[0].whole && got[0].from == "Annx" && got[0].bytes == all[0].bytes, "{got:?}");
+    for (a, b) in files(t.path(), &all[0].id, all[0].pieces).iter().zip(files(there.path(), &all[0].id, all[0].pieces)) {
+        assert!(fs::read(a).unwrap() == fs::read(b).unwrap());
+    }
+    assert_eq!(receive(there.path(), &game, &sent, "Bo").unwrap(), all[0].id, "once is enough");
+    assert_eq!(list(there.path()).len(), 1);
+    let mut wrong = sent.clone();
+    *wrong.last_mut().unwrap() = 255;
+    assert!(receive(there.path(), &game, &wrong, "Bo").is_err() && list(there.path()).len() == 1);
+    delete(there.path(), &got[0].id).unwrap();
+    assert!(!travel_file(there.path(), &got[0].id).exists() && list(there.path()).is_empty());
     assert_eq!(play_env(t.path()).len(), 2);
     let wrong = upload(t.path(), t.path(), &blends.join("good_mixamo.blend"), &|_| {});
     assert!(wrong.is_err() || wrong.unwrap().made.is_none());
-    assert_eq!(list(t.path()).len(), 2);
+    assert_eq!(list(t.path()).len(), 1);
 }

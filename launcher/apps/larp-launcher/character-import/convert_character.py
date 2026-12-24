@@ -1,7 +1,7 @@
 """convert_character.py PLAIN_FOLDER OUT_FOLDER --game GAME_FOLDER --name NAME : makes the game's files from a plain version (check_character.py).
 Always a new character: its pieces get names nobody else has, and nothing that is there is replaced. Prints one line of JSON.
 The .zdd files it writes hold pieces of the player's own game files: they stay on this PC."""
-import json, mmap, os, re, struct, sys, uuid, zlib
+import json, mmap, os, re, struct, sys, hashlib, zlib
 import numpy as np
 import part_format as F
 
@@ -315,35 +315,35 @@ def attempt(plain, out, game, name, seen, most):
         dyes.append(three)
     if len(pieces) > MOST_PIECES:
         return None
-    ident = uuid.uuid4().hex[:8]
     os.makedirs(out, exist_ok=True)
-    if any(f.startswith(f"up_{ident}") for f in os.listdir(out)):
-        raise Bad("Try again.")  # one in four billion
     W, B = z["W"], z["B"]
     name = re.sub(r"[^\w '\-]", "", name, flags=re.UNICODE).strip()[:32].strip() or "My character"
     bones = sorted(set(names))
     text = lambda t: bytes([len(t.encode())]) + t.encode()
     share = bytearray(b"VCHR\x01\0" + text(name) + bytes([len(bones)]) + b"".join(map(text, bones)) + bytes([len(pieces)]))
+    bots = []
+    for i, (V, tris) in enumerate(pieces):
+        verts = []
+        share += struct.pack("<4I", F.joaat(table), 3 << 24 | dyes[i][2] << 16 | dyes[i][1] << 8 | dyes[i][0], len(V), len(tris))
+        for x, c in V:
+            spot, q = AREAS[where[c][1]], n[x]
+            t = np.array([-q[1], q[0], 0.])
+            t = t / np.linalg.norm(t) if np.hypot(t[0], t[1]) > .05 else np.array([1., 0., 0.])
+            w = {}
+            for a, b in zip(W[x].tolist(), B[x].tolist()):
+                if a > 0:
+                    w[names[b]] = w.get(names[b], 0) + a
+            w = in_255ths(w)
+            share += struct.pack("<6fB4B4B", *p[x], *q, where[c][1], *[k for _, k in w], *[0] * (4 - len(w)), *[bones.index(b) for b, _ in w], *[0] * (4 - len(w)))
+            verts.append(dict(p=p[x].tolist(), n=q.tolist(), uv=list(spot), t=t.tolist(), uvs={3: spot, 4: (.45, .55), 14: spot, 15: (.5, .5)}, w=w))
+        share += np.array(tris, "<u2").tobytes()
+        bots.append(dict(verts=verts, tris=tris))
+    ident = hashlib.sha256(share).hexdigest()[:8]  # the same on every PC, and nobody can pass another file off under it
     made, written = [], []
     try:
         with open(os.path.join(game, "packs.rpf"), "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             frames = [template(mm, CLOTH, at) for at in TEMPLATES[CLOTH]]
-        for i, (V, tris) in enumerate(pieces):
-            verts = []
-            share += struct.pack("<4I", F.joaat(table), 3 << 24 | dyes[i][2] << 16 | dyes[i][1] << 8 | dyes[i][0], len(V), len(tris))
-            for x, c in V:
-                spot, q = AREAS[where[c][1]], n[x]
-                t = np.array([-q[1], q[0], 0.])
-                t = t / np.linalg.norm(t) if np.hypot(t[0], t[1]) > .05 else np.array([1., 0., 0.])
-                w = {}
-                for a, b in zip(W[x].tolist(), B[x].tolist()):
-                    if a > 0:
-                        w[names[b]] = w.get(names[b], 0) + a
-                w = in_255ths(w)
-                share += struct.pack("<6fB4B4B", *p[x], *q, where[c][1], *[k for _, k in w], *[0] * (4 - len(w)), *[bones.index(b) for b, _ in w], *[0] * (4 - len(w)))
-                verts.append(dict(p=p[x].tolist(), n=q.tolist(), uv=list(spot), t=t.tolist(), uvs={3: spot, 4: (.45, .55), 14: spot, 15: (.5, .5)}, w=w))
-            share += np.array(tris, "<u2").tobytes()
-            bot = dict(verts=verts, tris=tris)
+        for i, ((V, tris), bot) in enumerate(zip(pieces, bots)):
             mesh = f"up_{ident}_{i}"
             for frame, level in zip(frames, ("", "+hi", "+lo")):
                 s, g = F.build(frame, bot, False)
