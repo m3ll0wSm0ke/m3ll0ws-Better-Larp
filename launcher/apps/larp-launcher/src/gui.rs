@@ -4047,7 +4047,7 @@ impl AppState {
             || self.update_job.is_some()
             || self.releases_job.is_some()
             || self.launch.is_some()
-            || self.bench.running()
+            || self.bench.run.is_some()
             || self.cleanup.pending()
             || self.cleanup.armed()
             || self.mod_delete_arm.is_some()

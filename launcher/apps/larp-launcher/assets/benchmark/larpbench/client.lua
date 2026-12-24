@@ -181,7 +181,9 @@ scenes.ride = function(ped, _, crashing)
     log(('ride: path %.0f m, %d s, %.0f m reached, top %.0f km/h'):format(len, #T // 50, T[#T][1], top * 3.6))
     CreateThread(function()
         local t0, i, turn, said, shot = GetGameTimer(), 1, nil, nil, 1
-        while true do
+        -- The launcher's drive is the first part of the ride (its seconds, 83): the car stops there.
+        local stopAt = (LASTS.ride or SECONDS) * 1000
+        while GetGameTimer() - t0 < stopAt do
             local f = (GetGameTimer() - t0) / 20.0 + 1.0
             local j = math.floor(f)
             if j >= #T then break end
@@ -207,7 +209,7 @@ scenes.ride = function(ped, _, crashing)
             if p[5] ~= said then said = p[5] log(('ride %s at %.0f m, %.0f km/h'):format(said == '' and 'on' or said, d, p[4] * 3.6)) end
             Wait(0)
         end
-        log('ride: path done')
+        log(('ride: done at %.0f s'):format((GetGameTimer() - t0) / 1000))
         rideDone = true
     end)
 end
