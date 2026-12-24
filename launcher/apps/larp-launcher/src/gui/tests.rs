@@ -271,7 +271,7 @@ fn same_cache_epoch_or_shader_hash_keeps_the_cache_and_says_so_once() -> Result<
     assert!(notices(&a).is_empty());
 
     ship(&mut a, "v0.7.1", Some("v070-a"), Some(HASH_B));
-    let kept = "Updated to v0.7.1 — saves, settings, and shader cache kept (no recompile needed).";
+    let kept = "Updated to 0.7.1 — saves, settings, and shader cache kept (no recompile needed).";
     assert_eq!(notices(&a), [kept]);
     assert!(a.writable() && a.cache_dir() == cache);
     assert_eq!(saved(&a)?.meta.last_version, "v0.7.0");
@@ -296,7 +296,7 @@ fn same_cache_epoch_or_shader_hash_keeps_the_cache_and_says_so_once() -> Result<
     ship(&mut a, "v0.7.2", Some("v070-b"), Some(HASH_B));
     assert_eq!(
         notices(&a),
-        ["Updated to v0.7.2 — saves, settings, and shader cache kept (no recompile needed)."]
+        ["Updated to 0.7.2 — saves, settings, and shader cache kept (no recompile needed)."]
     );
     assert_eq!(a.cache_dir(), cache);
     frame(&mut a)?;
