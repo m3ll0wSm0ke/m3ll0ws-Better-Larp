@@ -37,6 +37,8 @@ mod achievements_view;
 mod beer_rr;
 mod chrome;
 mod front;
+pub(crate) mod holiday;
+pub(crate) mod music;
 #[cfg(windows)]
 mod desktop;
 mod launching;
@@ -216,6 +218,8 @@ const TOP_CHARACTERS: u32 = 5330;
 const CHAR_UPLOAD: u32 = 5331;
 const CHAR_DELETE: u32 = 5340; // one per character
 const CHAR_BRING: u32 = 5040; // one per character
+const HOME_MUSIC: u32 = 5325;
+const HOME_SHUFFLE: u32 = 5326;
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -326,6 +330,8 @@ pub enum Input {
     Wheel(f32),
     Key(u32),
     Char(char),
+    /// Ctrl+A: the whole text of the open field.
+    SelectAll,
     Search,
     Pad(u16),
     DropFiles(Vec<PathBuf>),
@@ -571,6 +577,11 @@ pub struct AppState {
     springs: std::collections::HashMap<u32, Spring>,
     pub animate: bool,
     pub os_reduce: bool,
+    /// Snow, lights and New Year's fireworks by the date (holiday.rs); whether they move, for the next frame.
+    pub(crate) holiday: holiday::Holiday,
+    pub holiday_live: bool,
+    /// The music on Home (music.rs).
+    pub(crate) music: music::Music,
 }
 
 #[cfg(not(windows))]
@@ -811,7 +822,7 @@ impl AppState {
             seq: 0,
             backdrop: Image::new(0, 0),
             home_bg: false,
-            slides: scenery::Slides::new(slides, last_slide.as_deref(), unix_now() as u64 ^ std::process::id() as u64, || paint::drawn_dusk(320, 200)),
+            slides: scenery::Slides::new(slides, last_slide.as_deref(), unix_now() as u64 ^ std::process::id() as u64, scenery::before_first),
             scene: Default::default(),
             on_card: false,
             weak_card: false,
@@ -838,8 +849,16 @@ impl AppState {
             resampled: true,
             springs: Default::default(),
             animate: false,
+            holiday: Default::default(),
+            holiday_live: false,
+            music: Default::default(),
             os_reduce: false,
         };
+        // The New Year whose show was seen: per Windows user, so an update or a second copy never plays it again.
+        s.holiday.seen_file = if cfg!(test) { Some(s.root.join("new-year.txt")) } else { larp_launcher::state_dir().ok().map(|d| d.join("new-year.txt")) };
+        let state = if cfg!(test) { Some(s.root.clone()) } else { larp_launcher::state_dir().ok() };
+        let christmas = s.holiday.clock.unwrap_or_else(holiday::Local::now).christmas();
+        s.music = music::Music::new(state.map(|d| d.join("music.json")), s.game.clone(), christmas);
         s.check_game_owner();
         s.load_config();
         if s.writable() {
@@ -2041,7 +2060,7 @@ impl AppState {
         self.springs.remove(&901);
     }
     pub fn tick(&self) -> bool {
-        self.animate || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
+        self.animate || self.holiday_live || self.picture_wait().is_some() || self.tip_due || self.multi.hosting() || self.polling() || self.until > 0. || !self.resampled
     }
     fn start(
         &mut self,
@@ -3125,7 +3144,7 @@ impl AppState {
                 self.goto(PAGES[(id - NAV) as usize])
             }
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS | TOP_ACHIEVEMENTS => self.goto(Achievements),
-            VERSION_LIST..=BANNER_NEXT | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
+            VERSION_LIST..=HOME_SHUFFLE | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {
@@ -4326,6 +4345,12 @@ impl AppState {
                 }
                 return Ok(Action::None);
             }
+            Input::SelectAll => {
+                if self.multi.typing.is_some() {
+                    self.multi.all = true;
+                }
+                return Ok(Action::None);
+            }
             Input::Char(c) => {
                 if self.mod_link_char(c) {
                     return Ok(Action::None);
@@ -4498,6 +4523,24 @@ impl AppState {
             return Ok(Action::None);
         }
         let i = ids.iter().position(|v| *v == self.focus);
+        // Buttons side by side in one item of a list (the MFG Unlocker's, a warning's fixes): up and down go from item
+        // to item, left and right from button to button (owner, 2026-12-23: everything with a controller).
+        if matches!(key, 37 | 39) {
+            let side: Vec<u32> = match self.focus {
+                MFG_DOWNLOAD | MFG_INSTALL | MFG_REMOVE => vec![MFG_DOWNLOAD, MFG_INSTALL, MFG_REMOVE],
+                f if (GUARD..CRASH).contains(&f) => (0..4).map(|k| GUARD + (f - GUARD) / 4 * 4 + k).collect(),
+                _ => vec![],
+            };
+            let side: Vec<u32> = side.into_iter().filter(|id| ids.contains(id)).collect();
+            if let Some(at) = side.iter().position(|id| *id == self.focus) {
+                let to = if key == 37 { at.checked_sub(1) } else { Some(at + 1).filter(|n| *n < side.len()) };
+                if let Some(to) = to {
+                    self.focus = side[to];
+                    self.reveal = true;
+                }
+                return Ok(Action::None);
+            }
+        }
         if i.is_some()
             && (key == 13
                 || key == 32

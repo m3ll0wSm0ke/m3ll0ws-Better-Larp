@@ -188,6 +188,18 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// How many more clips this frame can take (the packet holds `MAX_CLIPS`): decoration that cuts its drawing into
+    /// many clips (the holiday lettering) takes only what the page left.
+    pub fn clips_left(&self) -> usize {
+        crate::primitives::MAX_CLIPS.saturating_sub(self.packet.clips().len())
+    }
+
+    /// How many more quads this frame can take (the packet holds `MAX_QUADS`): decoration such as fireworks draws less
+    /// when the page has left little room.
+    pub fn quads_left(&self) -> usize {
+        crate::primitives::MAX_QUADS.saturating_sub(self.packet.quads().len())
+    }
+
     pub fn push_clip(&mut self, r: Rect) {
         if self.depth >= MAX_CLIP_DEPTH {
             self.fail(PacketError::ClipDepth);

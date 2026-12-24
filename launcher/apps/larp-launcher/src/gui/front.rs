@@ -70,6 +70,10 @@ impl AppState {
         say(p, &line, x + 50., y + 473., 17., WHITE);
         self.main_button(p, PLAY, Rect::new(x + 48., y + 496., 196., 60.), "Play", true);
         self.soft_button(p, HOME_CHANGE, Rect::new(x + 260., y + 496., 178., 60.), "Change preset", true);
+        // The music: on or off, and another track.
+        let on = self.music.choice.on;
+        self.soft_button(p, HOME_MUSIC, Rect::new(x + 454., y + 496., 150., 60.), if on { "Music: On" } else { "Music: Off" }, true);
+        self.soft_button(p, HOME_SHUFFLE, Rect::new(x + 620., y + 496., 120., 60.), "Shuffle", true);
         self.tray(p, Rect::new(x + 48., y + 584., 1184., 132.));
     }
     /// The five tiles at the bottom of Home. Each opens its page.

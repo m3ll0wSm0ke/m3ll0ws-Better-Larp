@@ -19,6 +19,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 pub(super) mod workers;
+pub mod music_tap;
 
 use workers::{Pool, Workers};
 
@@ -114,8 +115,8 @@ fn run_opus_job(job: OpusJob) {
     {
         let mut s = job.stream.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *s {
-            Stream { decoder: Some(d), converter: None, pcm } => {
-                process(d, pcm, job.options, &job.command, &mut result);
+            Stream { decoder: Some(d), converter: None, pcm, tap } => {
+                process(d, pcm, job.options, &job.command, &mut result, tap);
             }
             s => s.convert(job.options, job.chunk, &job.command, &mut result),
         }
@@ -635,8 +636,8 @@ pub extern "system" fn XApuEnqueueCommand(
                 Some(s) => {
                     let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
                     match &mut *s {
-                        Stream { decoder: Some(d), converter: None, pcm } => {
-                            process(d, pcm, connection.options, &command, &mut result);
+                        Stream { decoder: Some(d), converter: None, pcm, tap } => {
+                            process(d, pcm, connection.options, &command, &mut result, tap);
                         }
                         s => s.convert(connection.options, connection.chunk, &command, &mut result),
                     }
@@ -705,6 +706,8 @@ struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
     pcm: Vec<f32>,
+    /// Recording the game's pause menu music for the launcher (music_tap.rs).
+    tap: Option<music_tap::Tap>,
 }
 
 impl Stream {
@@ -719,12 +722,18 @@ impl Stream {
         };
         let pcm = if decoder.is_some() { vec![0f32; MAX_FRAMES * channels] } else { Vec::new() };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter, pcm })
+        let tap = decoder.is_some().then(|| music_tap::Tap::start(channels as u32)).flatten();
+        Some(Stream { decoder, converter, pcm, tap })
     }
 
     /// Back to as activated: the decoder and the converter, or with
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
+        // Starting over: a recording ends here (a song that loops is whole now).
+        if let Some(mut t) = self.tap.take() {
+            t.end("the stream started over");
+            std::mem::forget(t);
+        }
         if let Some(d) = &mut self.decoder {
             let _ = d.reset_state();
         }
@@ -767,6 +776,11 @@ impl Stream {
                         result.error = BAD_PACKET;
                         return;
                     };
+                    if let Some(t) = &mut self.tap
+                        && !t.feed(kept)
+                    {
+                        std::mem::forget(self.tap.take());
+                    }
                     converter.input.extend_from_slice(kept);
                 }
                 None => {
@@ -986,6 +1000,7 @@ fn process(
     options: u32,
     command: &Process,
     result: &mut ApuResult,
+    tap: &mut Option<music_tap::Tap>,
 ) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
@@ -1004,6 +1019,11 @@ fn process(
         result.error = BAD_PACKET;
         return;
     };
+    if let Some(t) = tap
+        && !t.feed(kept)
+    {
+        std::mem::forget(tap.take());
+    }
     let frames = kept.len() / channels;
     let bytes = kept.len() * 4;
     if bytes > 0 {
