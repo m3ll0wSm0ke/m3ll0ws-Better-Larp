@@ -59,6 +59,7 @@ struct Said {
     id: String,
     name: String,
     pieces: Vec<String>,
+    dyes: Vec<String>,
 }
 
 fn list_dir(root: &Path) -> PathBuf {
@@ -80,6 +81,10 @@ pub fn play_env(root: &Path) -> Vec<(&'static str, String)> {
 }
 fn is_id(s: &str) -> bool {
     s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// A piece's colours: the colour table and three rows of it, as the menu reads them.
+fn is_dye(s: &str) -> bool {
+    s.len() == 17 && s.bytes().enumerate().all(|(i, b)| if i == 8 { b == b' ' } else { b.is_ascii_hexdigit() })
 }
 fn files(root: &Path, id: &str, pieces: usize) -> Vec<PathBuf> {
     let dir = stream_dir(root);
@@ -192,12 +197,14 @@ pub fn upload(root: &Path, game_dir: &Path, file: &Path, step: &dyn Fn(usize)) -
     }
     ensure!(is_id(&said.id) && (1..=7).contains(&said.pieces.len()), "The model could not be converted");
     step(3);
-    add(root, &made, &said.id, &said.name, said.pieces.len())?;
+    ensure!(said.dyes.len() == said.pieces.len() && said.dyes.iter().all(|d| is_dye(d)), "The model could not be converted");
+    add(root, &made, &said.id, &said.name, &said.dyes)?;
     report.made = Some(said.name);
     Ok(report)
 }
 /// Moves the finished files in. The line in the list comes last: without it there is no character.
-fn add(root: &Path, made: &Path, id: &str, name: &str, pieces: usize) -> Result<()> {
+fn add(root: &Path, made: &Path, id: &str, name: &str, dyes: &[String]) -> Result<()> {
+    let pieces = dyes.len();
     let (to, line) = (stream_dir(root), list_dir(root).join(format!("{id}.ini")));
     fs::create_dir_all(&to)?;
     fs::create_dir_all(list_dir(root))?;
@@ -208,7 +215,8 @@ fn add(root: &Path, made: &Path, id: &str, name: &str, pieces: usize) -> Result<
             fs::copy(made.join(t.file_name().unwrap_or_default()), t)?;
         }
         let name: String = name.chars().filter(|c| !c.is_control()).collect();
-        fs::write(&line, format!("name={name}\npieces={pieces}\n"))?;
+        let dyes: String = dyes.iter().enumerate().map(|(i, d)| format!("dye{i}={d}\n")).collect();
+        fs::write(&line, format!("name={name}\npieces={pieces}\n{dyes}"))?;
         Ok(())
     };
     copy().inspect_err(|_| {
@@ -233,15 +241,30 @@ mod tests {
         }
         d
     }
+    fn dyes(n: usize) -> Vec<String> {
+        vec!["385E3F0D 03574218".into(); n]
+    }
+    #[test]
+    fn colours_reach_the_menus_list() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Two", &dyes(2)).unwrap();
+        let text = fs::read_to_string(list_dir(&root).join("0a0b0c0d.ini")).unwrap();
+        assert_eq!(text, "name=Two\npieces=2\ndye0=385E3F0D 03574218\ndye1=385E3F0D 03574218\n");
+        assert!(is_dye("385E3F0D 03574218"));
+        for bad in ["", "385E3F0D", "385E3F0D  3574218", "385E3F0D 0357421G", "385E3F0D 03574218\n"] {
+            assert!(!is_dye(bad), "{bad}");
+        }
+    }
     #[test]
     fn an_upload_is_always_new_and_delete_takes_only_its_own() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("root");
-        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Same", 2).unwrap();
-        add(&root, &made(t.path(), "11112222", 1), "11112222", "Same", 1).unwrap();
+        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Same", &dyes(2)).unwrap();
+        add(&root, &made(t.path(), "11112222", 1), "11112222", "Same", &dyes(1)).unwrap();
         assert_eq!(list(&root).iter().map(|c| (c.name.as_str(), c.pieces, c.whole)).collect::<Vec<_>>(), [("Same", 2, true), ("Same", 1, true)]);
         // the same id again: refused, and the one that is there stays whole
-        assert!(add(&root, &t.path().join("made"), "0a0b0c0d", "Other", 2).is_err());
+        assert!(add(&root, &t.path().join("made"), "0a0b0c0d", "Other", &dyes(2)).is_err());
         assert!(list(&root).iter().any(|c| c.id == "0a0b0c0d" && c.name == "Same" && c.whole));
         fs::write(stream_dir(&root).join("clouded_body.zdd"), b"y").unwrap();
         delete(&root, "0a0b0c0d").unwrap();
@@ -258,7 +281,7 @@ mod tests {
         let root = t.path().join("root");
         let dir = made(t.path(), "0a0b0c0d", 2);
         fs::remove_file(dir.join("up_0a0b0c0d_1+lo.zdd")).unwrap();
-        assert!(add(&root, &dir, "0a0b0c0d", "Half", 2).is_err());
+        assert!(add(&root, &dir, "0a0b0c0d", "Half", &dyes(2)).is_err());
         assert!(list(&root).is_empty());
         assert_eq!(fs::read_dir(stream_dir(&root)).unwrap().count(), 0);
         assert!(play_env(&root).is_empty());
