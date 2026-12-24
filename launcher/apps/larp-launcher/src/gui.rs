@@ -894,6 +894,7 @@ impl AppState {
             }
             let _ = mods::ensure_mods_dirs(&s.root);
         }
+        s.renew_menu();
         s.refresh_mods();
         s.refresh_achievements();
         if real_root
@@ -2936,6 +2937,20 @@ impl AppState {
         let tid = self.title_id();
         self.save_sources = saves::discover_save_sources(&self.root, &tid, &[]).unwrap_or_default();
         self.backups = saves::list_backups(&self.root, &tid).unwrap_or_default();
+    }
+    /// An older MangoMenu than the release's has no character creator: it is renewed when the launcher opens.
+    fn renew_menu(&mut self) {
+        if !self.writable() || launch::ensure_idle(&self.root).is_err() {
+            return;
+        }
+        let said = match mods::updates::renew_menu(&self.root, &self.version) {
+            Ok(None) => return,
+            Ok(Some(mods::updates::Menu::Replaced)) => "MangoMenu updated: the character creator is in the F2 menu now. Mods, Roll back undoes it".into(),
+            Ok(Some(mods::updates::Menu::Theirs(repo))) => format!("Your MangoMenu is from {repo}, so it was not updated and has no character creator"),
+            Err(e) => format!("MangoMenu could not be updated, so it has no character creator: {e:#}"),
+        };
+        self.toast(said, None);
+        self.until = self.now() + 20.;
     }
     pub(crate) fn refresh_mods(&mut self) {
         self.mod_inv = mods::inventory::scan(&self.root, &self.cfg, self.local_app_data.as_deref());
