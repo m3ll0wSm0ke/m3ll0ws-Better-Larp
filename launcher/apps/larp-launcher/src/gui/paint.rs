@@ -519,13 +519,6 @@ impl AppState {
             self.until = 0.;
         }
         if self.until > 0. || self.task.is_some() {
-            let off = self.spring(901, 45., 0., SPRING_TOAST);
-            let r = Rect::new(x + 350., y + 728. + off, 580., 54.);
-            for (grow, a) in [(6., 0.12), (2.5, 0.2)] {
-                p.rect(Rect::new(r.x - grow, r.y - grow + 3., r.w + 2. * grow, r.h + 2. * grow), Rgba::hex(0x000000).alpha(a), 27. + grow);
-            }
-            p.rect(r, Rgba::hex(0x1d3347), 27.);
-            p.border(r, CYAN.alpha(0.45), 1., 27., None);
             let mut bar_frac: Option<Option<f32>> = None;
             let msg = if let Some(t) = &self.task {
                 if let Some(up) = &t.update_progress {
@@ -549,13 +542,39 @@ impl AppState {
                 self.message.clone()
             };
             let undo = self.undo.is_some() && self.task.is_none();
+            // A long message takes a second line: the toast grows upward (a bar's progress stays one line).
+            let width = if undo { 435. } else { 540. };
+            let lines = if bar_frac.is_none() && p.measure(&msg, ty(16.), false) > width {
+                let mut first = String::new();
+                let mut rest = msg.as_str();
+                for (i, _) in msg.match_indices(' ') {
+                    if p.measure(&msg[..i], ty(16.), false) > width {
+                        break;
+                    }
+                    first = msg[..i].to_string();
+                    rest = msg[i + 1..].trim_start();
+                }
+                if first.is_empty() { vec![fit(&mut p, &msg, width, 16.)] } else { vec![first, fit(&mut p, rest, width, 16.)] }
+            } else {
+                vec![fit(&mut p, &msg, width, 16.)]
+            };
+            let tall = 22. * (lines.len() as f32 - 1.);
+            let off = self.spring(901, 45., 0., SPRING_TOAST);
+            let r = Rect::new(x + 350., y + 728. + off - tall, 580., 54. + tall);
+            for (grow, a) in [(6., 0.12), (2.5, 0.2)] {
+                p.rect(Rect::new(r.x - grow, r.y - grow + 3., r.w + 2. * grow, r.h + 2. * grow), Rgba::hex(0x000000).alpha(a), 27. + grow);
+            }
+            p.rect(r, Rgba::hex(0x1d3347), 27.);
+            p.border(r, CYAN.alpha(0.45), 1., 27., None);
+
             let text_y = if bar_frac.is_some() {
                 r.y + 27.
             } else {
                 r.y + 33.
             };
-            let t = fit(&mut p, &msg, if undo { 435. } else { 540. }, 16.);
-            label(&mut p, &t, r.x + 17., text_y, 16., WHITE);
+            for (i, t) in lines.iter().enumerate() {
+                label(&mut p, t, r.x + 17., text_y + 22. * i as f32, 16., WHITE);
+            }
             if let Some(frac) = bar_frac {
                 let bar = Rect::new(r.x + 17., r.bottom() - 12., r.w - 34., 5.);
                 p.rect(bar, LINE, 3.);
