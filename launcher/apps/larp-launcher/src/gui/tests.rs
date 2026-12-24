@@ -1680,6 +1680,64 @@ fn shot(a: &AppState, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The glass slider goes where the pointer is, both ways, shows it at once, and saves once after it is let go.
+#[test]
+fn the_glass_slider_follows_the_pointer_and_saves_once() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.goto(Page::Look);
+    frame(&mut a)?;
+    let track = a.hits.iter().find(|h| h.node == LOOK_TINT && h.part == Part::SliderTrack).context("track")?.rect;
+    let at = |v: f32| (track.x + track.w * (9. + 300. * v) / 318., track.y + 4.); // high above the thin line
+    let disk = |a: &AppState| store::load_lmb(&a.root).unwrap().ui.glass_tint;
+    let file = |a: &AppState| fs::read(a.root.join("lmb.toml")).unwrap();
+    let (old, before) = (disk(&a), file(&a));
+    let tint = |a: &AppState| a.cfg.ui.glass_tint;
+    let (x, y) = at(0.8);
+    a.input(Input::Down(x, y))?;
+    assert_eq!(tint(&a), 80, "where it was pressed, at once");
+    let began = Instant::now();
+    for v in (0..=80).rev() {
+        a.input(Input::Move(at(v as f32 / 100.).0, y))?;
+        assert_eq!(tint(&a), v);
+    }
+    println!("81 drag steps: {:?}", began.elapsed());
+    a.input(Input::Move(track.x - 500., y + 300.))?;
+    assert_eq!(tint(&a), 0, "past the end and off the row: still in hand");
+    frame(&mut a)?;
+    shot(&a, "glass_0.png")?;
+    a.input(Input::Move(at(0.25).0, y))?;
+    assert!(file(&a) == before && disk(&a) == old, "nothing saved while it moves");
+    a.input(Input::Up(at(0.25).0, y))?;
+    a.input(Input::Move(at(0.9).0, y))?;
+    assert_eq!(tint(&a), 25, "let go");
+    assert!(a.pending.is_some());
+    let began = Instant::now();
+    a.flush()?;
+    println!("one save: {:?}", began.elapsed());
+    assert_eq!(disk(&a), 25);
+    assert!(a.message.is_empty() || a.message != "Launcher look");
+    // The row's name does not move it; the arrows do, both ways.
+    let name = (track.x - 200., track.y + track.h * 0.5);
+    a.input(Input::Down(name.0, name.1))?;
+    a.input(Input::Up(name.0, name.1))?;
+    assert_eq!(tint(&a), 25);
+    a.input(Input::Key(39))?;
+    assert_eq!(tint(&a), 35);
+    a.input(Input::Key(37))?;
+    a.input(Input::Key(37))?;
+    assert_eq!(tint(&a), 15);
+    a.flush()?;
+    assert_eq!(disk(&a), 15);
+    // Another window taking over keeps the value too.
+    a.input(Input::Down(at(0.6).0, y))?;
+    a.clear_pointer(false);
+    assert!(a.tint_drag.is_none() && tint(&a) == 60);
+    a.flush()?;
+    assert_eq!(disk(&a), 60);
+    Ok(())
+}
+
 /// The load bar beside the update's text: grows with the download, in pictures with LMB_SHOT.
 #[test]
 fn an_update_shows_a_load_bar_beside_its_text() -> Result<()> {
