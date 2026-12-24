@@ -141,7 +141,10 @@ impl Pads {
         }
         let (wanted, state, sdl) = (pads.wanted.clone(), pads.state.clone(), pads.sdl.clone());
         let _ = std::thread::Builder::new().name("pads".into()).spawn(move || {
-            let Some(api) = Api::load(&dll) else { return };
+            // A copy of it, never the game's own file: a loaded DLL cannot be replaced, so loading bin\SDL3.dll kept
+            // every update from going through (2.0.1 and 2.0.2: "File in use: bin\SDL3.dll").
+            let Some(copy) = larp_launcher::state_dir().ok().and_then(|d| private_copy(&dll, &d.join("sdl"))) else { return };
+            let Some(api) = Api::load(&copy) else { return };
             run(&api, &wanted, &state, &sdl);
         });
         pads
@@ -157,6 +160,32 @@ impl Pads {
         }
         Some(unpack(self.state.load(Ordering::Acquire)).unwrap_or_default())
     }
+}
+
+/// `dll` copied to `dir` under a name from its contents (`SDL3-<sha256 prefix>.dll`): the same file is reused, a new
+/// SDL3.dll after an update gets its own copy, and older copies are cleared when not in use.
+pub(crate) fn private_copy(dll: &Path, dir: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(dll).ok()?;
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let dst = dir.join(format!("SDL3-{}.dll", &hash[..16]));
+    std::fs::create_dir_all(dir).ok()?;
+    if std::fs::read(&dst).ok().is_none_or(|have| have != bytes) {
+        let tmp = dir.join(format!("SDL3-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &bytes).ok()?;
+        if std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            // another launcher wrote and loaded it meanwhile: use it when it is the same
+            (std::fs::read(&dst).ok()? == bytes).then_some(())?;
+        }
+    }
+    for old in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = old.path();
+        if path != dst && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("SDL3-")) {
+            let _ = std::fs::remove_file(path); // fails while another launcher has it loaded: kept then
+        }
+    }
+    Some(dst)
 }
 
 fn run(api: &Api, wanted: &AtomicBool, state: &AtomicU64, sdl: &AtomicBool) {
@@ -295,5 +324,27 @@ mod tests {
         let p = Pads::start(d.path());
         p.want(true);
         assert_eq!(p.read(), None, "no bin/SDL3.dll: XInput");
+    }
+
+    #[test]
+    fn sdl_is_loaded_from_a_copy_so_updates_can_replace_the_games_file() {
+        let t = std::env::temp_dir().join(format!("pads-copy-{}", std::process::id()));
+        let (bin, dir) = (t.join("bin"), t.join("sdl"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let dll = bin.join("SDL3.dll");
+        std::fs::write(&dll, b"sdl one").unwrap();
+        let a = private_copy(&dll, &dir).unwrap();
+        assert!(a.starts_with(&dir) && a != dll);
+        assert_eq!(std::fs::read(&a).unwrap(), b"sdl one");
+        // held open the way a loaded DLL is: the game's file can still be replaced
+        let held = std::fs::File::open(&a).unwrap();
+        std::fs::write(&dll, b"sdl two").unwrap();
+        let b = private_copy(&dll, &dir).unwrap();
+        assert_ne!(a, b, "a new SDL3.dll gets its own copy");
+        assert_eq!(std::fs::read(&b).unwrap(), b"sdl two");
+        drop(held);
+        assert_eq!(private_copy(&dll, &dir).unwrap(), b, "the same file is reused");
+        assert!(!a.exists(), "the old copy is cleared once nothing holds it");
+        let _ = std::fs::remove_dir_all(&t);
     }
 }
