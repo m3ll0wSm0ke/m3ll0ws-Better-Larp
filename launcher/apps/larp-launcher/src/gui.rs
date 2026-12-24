@@ -485,8 +485,8 @@ pub struct AppState {
     page: Page,
     focus: u32,
     down: Option<(u32, Part)>,
-    /// The glass slider in hand: where its grip can be, in pixels, and the value before.
-    tint_drag: Option<(Rect, u32)>,
+    /// The slider in hand (a setting's or the glass).
+    drag: Option<options::Drag>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
     mode: InputMode,
@@ -777,7 +777,7 @@ impl AppState {
             page: Page::Home,
             focus: PLAY,
             down: None,
-            tint_drag: None,
+            drag: None,
             hover: None,
             pointer: None,
             mode: InputMode::Pointer,
@@ -1912,19 +1912,10 @@ impl AppState {
             Kind::Slider { min, max, step, .. } => {
                 let current = current.parse::<i64>().unwrap_or(min).clamp(min, max);
                 let value = match fraction {
-                    Some(f) => {
-                        min + ((max - min) as f64 * f64::from(f) / step as f64).round() as i64
-                            * step
-                    }
-                    None => current + i64::from(dir) * step,
-                }
-                .clamp(min, max);
-                let value = if row.key == "first_person_fov" && value == min {
-                    0
-                } else {
-                    value
+                    Some(f) => options::on_step(min, max, step, f),
+                    None => (current + i64::from(dir) * step).clamp(min, max),
                 };
-                self.set_row(i, &value.to_string())
+                self.set_row(i, &options::slider_text(row.key, value, min))
             }
             Kind::Text => {
                 self.typing = Some((i, current));
@@ -4102,11 +4093,15 @@ impl AppState {
             self.hover = None
         } else {
             self.down = None;
-            self.drop_tint();
+            if let Err(e) = self.drop_slider() {
+                self.toast(format!("{e:#}"), None);
+            }
         }
     }
     pub fn prepare_close(&mut self) {
-        self.drop_tint();
+        if let Err(e) = self.drop_slider() {
+            self.log(&format!("Close: the slider's value was not kept: {e:#}"));
+        }
         if let Err(e) = self.commit_edits(false).and_then(|_| self.flush()) {
             self.log(&format!("Close: unsaved changes dropped: {e:#}"));
         }
@@ -4315,8 +4310,8 @@ impl AppState {
         let typing_id = self.typing.as_ref().map(|(i, _)| ROW + *i as u32);
         let key = match input {
             Input::Wheel(_) | Input::DropFiles(_) => return Ok(Action::None),
-            Input::Move(x, _) if self.tint_drag.is_some() => {
-                self.drag_tint(x);
+            Input::Move(x, _) if self.drag.is_some() => {
+                self.drag_slider(x);
                 return Ok(Action::None);
             }
             Input::Move(x, y) => {
@@ -4330,18 +4325,16 @@ impl AppState {
                 self.tip_closed = true;
                 let h = hit(x, y);
                 self.down = h.map(|h| (h.node, h.part));
-                if let Some(h) = h.filter(|h| h.node == LOOK_TINT && h.part == Part::SliderTrack) {
-                    self.sync_external_if_clean();
-                    self.focus = LOOK_TINT;
-                    self.tint_drag = Some((h.rect, self.cfg.ui.glass_tint));
-                    self.drag_tint(x);
+                if let Some(h) = h.filter(|h| h.part == Part::SliderTrack) {
+                    let (node, rect) = (h.node, h.rect);
+                    self.take_slider(node, rect, x)?;
                 }
                 return Ok(Action::None);
             }
-            Input::Up(x, _) if self.tint_drag.is_some() => {
+            Input::Up(x, _) if self.drag.is_some() => {
                 self.down = None;
-                self.drag_tint(x);
-                self.drop_tint();
+                self.drag_slider(x);
+                self.drop_slider()?;
                 return Ok(Action::None);
             }
             Input::Up(x, y) => {
@@ -4364,8 +4357,8 @@ impl AppState {
                     return Ok(Action::None);
                 };
                 self.focus = h.node;
-                // The glass row's name only chooses it: its slider is dragged, or moved with the arrows.
-                if h.part == Part::Label || (h.node == LOOK_TINT && h.part == Part::Row) {
+                // A slider row's name only chooses it: the slider is dragged, or moved with the arrows.
+                if h.part == Part::Label || (h.part == Part::Row && self.is_slider(h.node)) {
                     return Ok(Action::None);
                 }
                 if h.node == SETTINGS_SEARCH {

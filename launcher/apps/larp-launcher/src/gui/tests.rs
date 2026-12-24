@@ -1732,9 +1732,58 @@ fn the_glass_slider_follows_the_pointer_and_saves_once() -> Result<()> {
     // Another window taking over keeps the value too.
     a.input(Input::Down(at(0.6).0, y))?;
     a.clear_pointer(false);
-    assert!(a.tint_drag.is_none() && tint(&a) == 60);
+    assert!(a.drag.is_none() && tint(&a) == 60);
     a.flush()?;
     assert_eq!(disk(&a), 60);
+    Ok(())
+}
+
+/// Every setting's slider can be dragged from end to end; the setting changes once, when it is let go.
+#[test]
+fn every_settings_slider_can_be_dragged() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let mut done = 0;
+    for page in [Page::Graphics, Page::Display, Page::Controls, Page::Overlay, Page::PreLaunch, Page::Experimental] {
+        a.goto(page);
+        for (i, row) in ROWS.iter().enumerate() {
+            let Kind::Slider { min, max, .. } = row.kind else { continue };
+            if !a.items().contains(&Item::Row(i)) || !a.enabled(i) {
+                continue;
+            }
+            // Scrolled until it is on screen.
+            (a.scroll, a.focus) = (0., ROW + i as u32);
+            let track = loop {
+                a.springs.remove(&902);
+                frame(&mut a)?;
+                let h = a.hits.iter().find(|h| h.node == ROW + i as u32 && h.part == Part::SliderTrack);
+                if let Some(h) = h.filter(|h| h.rect.y >= h.clip.y && h.rect.bottom() <= h.clip.bottom()) {
+                    break h.rect;
+                }
+                ensure!(a.scroll < a.scroll_max, "{} is never on screen", row.key);
+                a.scroll = (a.scroll + 200.).min(a.scroll_max);
+            };
+            let at = |f: f32| track.x + track.w * (9. + 210. * f) / 228.;
+            let y = track.y + 5.;
+            let before = row.value(&a.settings);
+            a.input(Input::Down(at(0.5), y))?;
+            a.input(Input::Move(at(1.) + 900., y + 200.))?;
+            assert_eq!(row.value(&a.settings), before, "{}: not before it is let go", row.key);
+            frame(&mut a)?;
+            a.input(Input::Up(at(1.) + 900., y))?;
+            assert_eq!(row.value(&a.settings), max.to_string(), "{}", row.key);
+            frame(&mut a)?;
+            a.input(Input::Down(at(1.), y))?;
+            a.input(Input::Move(at(0.), y))?;
+            a.input(Input::Up(at(0.), y))?;
+            let low = if row.key == "first_person_fov" { 0 } else { min };
+            assert_eq!(row.value(&a.settings), low.to_string(), "{}", row.key);
+            a.flush()?;
+            done += 1;
+        }
+    }
+    println!("{done} sliders dragged");
+    assert!(done >= 3, "{done}");
     Ok(())
 }
 

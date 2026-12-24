@@ -30,6 +30,25 @@ const MFG_H: f32 = 58.;
 /// The glass slider: its length, and half its grip.
 const TINT_W: f32 = 300.;
 const GRIP: f32 = 9.;
+/// A setting's slider: its length.
+const TRACK_W: f32 = 210.;
+
+/// A slider in hand: where it can be caught (pixels), its value before and now.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Drag {
+    node: u32,
+    rect: Rect,
+    before: i64,
+    now: i64,
+}
+/// The value at `f` of a slider's length, on its steps.
+pub(super) fn on_step(min: i64, max: i64, step: i64, f: f32) -> i64 {
+    (min + ((max - min) as f64 * f64::from(f) / step as f64).round() as i64 * step).clamp(min, max)
+}
+/// A slider's value as its setting holds it: the first person view's lowest place is the game's own.
+pub(super) fn slider_text(key: &str, value: i64, min: i64) -> String {
+    if key == "first_person_fov" && value == min { "0".into() } else { value.to_string() }
+}
 /// The note of a saved glass change: no message is shown for it.
 pub(super) const GLASS_NOTE: &str = "Launcher look";
 
@@ -434,14 +453,17 @@ impl AppState {
                 right - 54.
             }
             Kind::Slider { min, max, .. } => {
-                let raw = row.value(&self.settings);
+                let raw = match self.drag {
+                    Some(d) if d.node == id => slider_text(row.key, d.now, min),
+                    _ => row.value(&self.settings),
+                };
                 let v = raw.parse::<i64>().unwrap_or(min);
-                let track = Rect::new(right - 330., mid - 3., 210., 6.);
+                let track = Rect::new(right - 330., mid - 3., TRACK_W, 6.);
                 let f = ((v - min) as f32 / (max - min).max(1) as f32).clamp(0., 1.);
                 p.rect(track, veil(0.22), 3.);
                 p.rect(Rect::new(track.x, track.y, track.w * f, 6.), CYAN, 3.);
                 p.rect(Rect::new(track.x + track.w * f - 9., mid - 9., 18., 18.), WHITE, 9.);
-                p.hit(id, Part::SliderTrack, track);
+                p.hit(id, Part::SliderTrack, Rect::new(track.x - GRIP, mid - ROW_H * 0.5, TRACK_W + 2. * GRIP, ROW_H));
                 let text = match &typing {
                     Some(s) => format!("{s}|"),
                     None => row.label(&raw),
@@ -728,19 +750,56 @@ impl AppState {
         }
         Ok(Action::None)
     }
-    /// The grip follows the pointer, and the glass with it. Nothing is saved until it is let go.
-    pub(super) fn drag_tint(&mut self, x: f32) {
-        if let Some((r, _)) = self.tint_drag {
-            let end = r.w * GRIP / (TINT_W + 2. * GRIP);
-            self.cfg.ui.glass_tint = ((x - r.x - end) / (r.w - 2. * end) * 100.).round().clamp(0., 100.) as u32;
+    pub(super) fn is_slider(&self, node: u32) -> bool {
+        node == LOOK_TINT
+            || node.checked_sub(ROW).and_then(|i| ROWS.get(i as usize)).is_some_and(|r| matches!(r.kind, Kind::Slider { .. }))
+    }
+    /// A slider is taken in hand where it was pressed. `rect` is where it can be caught, in pixels.
+    pub(super) fn take_slider(&mut self, node: u32, rect: Rect, x: f32) -> Result<()> {
+        // What was being typed elsewhere is finished first, as when a button is pressed.
+        self.commit_edits(false)?;
+        self.commit_session_field();
+        self.commit_mod_link();
+        self.search_focused = false;
+        self.focus = node;
+        self.sync_external_if_clean();
+        let now = if node == LOOK_TINT {
+            i64::from(self.cfg.ui.glass_tint)
+        } else {
+            let row = ROWS[(node - ROW) as usize];
+            let Kind::Slider { min, max, .. } = row.kind else { return Ok(()) };
+            row.value(&self.settings).parse::<i64>().unwrap_or(min).clamp(min, max)
+        };
+        self.drag = Some(Drag { node, rect, before: now, now });
+        self.drag_slider(x);
+        Ok(())
+    }
+    /// The grip follows the pointer (and the glass with it). Nothing is saved until it is let go.
+    pub(super) fn drag_slider(&mut self, x: f32) {
+        let Some(d) = &mut self.drag else { return };
+        let (len, range) = match d.node {
+            LOOK_TINT => (TINT_W, Some((0, 100, 1))),
+            n => (TRACK_W, match ROWS[(n - ROW) as usize].kind {
+                Kind::Slider { min, max, step, .. } => Some((min, max, step)),
+                _ => None,
+            }),
+        };
+        let Some((min, max, step)) = range else { return };
+        let end = d.rect.w * GRIP / (len + 2. * GRIP);
+        d.now = on_step(min, max, step, ((x - d.rect.x - end) / (d.rect.w - 2. * end)).clamp(0., 1.));
+        if d.node == LOOK_TINT {
+            self.cfg.ui.glass_tint = d.now as u32;
         }
     }
-    pub(super) fn drop_tint(&mut self) {
-        if let Some((_, before)) = self.tint_drag.take()
-            && self.cfg.ui.glass_tint != before
-        {
+    pub(super) fn drop_slider(&mut self) -> Result<()> {
+        let Some(d) = self.drag.take().filter(|d| d.now != d.before) else { return Ok(()) };
+        if d.node == LOOK_TINT {
             self.save_tint_soon();
+            return Ok(());
         }
+        let i = (d.node - ROW) as usize;
+        let Kind::Slider { min, .. } = ROWS[i].kind else { return Ok(()) };
+        self.set_row(i, &slider_text(ROWS[i].key, d.now, min))
     }
     /// One save a moment after the last step: a save checks the game and writes a backup, too slow for every step.
     fn save_tint_soon(&mut self) {
