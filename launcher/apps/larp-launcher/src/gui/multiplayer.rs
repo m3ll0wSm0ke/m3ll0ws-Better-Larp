@@ -349,7 +349,7 @@ impl AppState {
                 if id == SEE {
                     p.others_off = !p.others_off;
                 } else if id == FRESH {
-                    p.new_parts = !p.new_parts;
+                    p.new_off = !p.new_off;
                 } else {
                     p.allow_characters = !p.allow_characters;
                 }
@@ -426,7 +426,7 @@ impl AppState {
                 let off = self.multi.prefs.mods_off.clone();
                 // The server's password comes from this PC's join code, so the code is all a friend needs.
                 let password = session::code_password(&session::own_code(&self.root)?);
-                let mut host = Host::start(&self.root, on, session::PORT, &password, &off, self.multi.prefs.allow_characters, self.multi.prefs.new_parts)?;
+                let mut host = Host::start(&self.root, on, session::PORT, &password, &off, self.multi.prefs.allow_characters, !self.multi.prefs.new_off)?;
                 if let Err(why) = &host.mods {
                     self.log(&format!("Friends will not get this PC's mods: {why}"));
                 }

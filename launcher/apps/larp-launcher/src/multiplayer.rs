@@ -388,8 +388,9 @@ pub struct Prefs {
     pub others_off: bool,
     /// Hosting: players may bring their own characters.
     pub allow_characters: bool,
-    /// Hosting: the multiplayer parts made after 2.0 (off as shipped) are on.
-    pub new_parts: bool,
+    /// Hosting: the host turned the new multiplayer off (the parts made after 2.0; on as shipped since 2.0.8). 2.0.7 had
+    /// it off and wrote `new_parts: false` for everybody, asked or not: that name is not read any more.
+    pub new_off: bool,
 }
 
 /// Mods a host gives to friends, as the session program tells it.

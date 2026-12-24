@@ -282,8 +282,8 @@ impl AppState {
         let under = Rect::new(right.x, under.y, right.w, under.h);
         match self.multi.host.as_ref().map(|h| h.fresh) {
             None => {
-                let on = self.multi.prefs.new_parts;
-                self.switch_row(p, FRESH, under, "New multiplayer for this game (still being tested)", on);
+                let on = !self.multi.prefs.new_off;
+                self.switch_row(p, FRESH, under, "New multiplayer for this game", on);
             }
             Some(on) => {
                 let said = if on { "New multiplayer is on in this game" } else { "New multiplayer is off in this game" };

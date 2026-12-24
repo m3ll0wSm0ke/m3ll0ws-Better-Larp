@@ -2077,9 +2077,11 @@ fn others_characters_are_asked_about_and_a_no_still_plays() -> Result<()> {
     assert!(!a.multi.prefs.allow_characters);
     click(&mut a, multiplayer::ALLOW)?;
     assert!(core::multiplayer::Prefs::load(&a.root).allow_characters);
-    assert!(!a.multi.prefs.new_parts, "off as shipped");
+    assert!(!a.multi.prefs.new_off, "on as shipped");
+    let old: core::multiplayer::Prefs = serde_json::from_slice(br#"{"name":"Jay","new_parts":false}"#)?;
+    assert!(!old.new_off && old.name == "Jay", "2.0.7 wrote off for everybody: on");
     click(&mut a, multiplayer::FRESH)?;
-    assert!(core::multiplayer::Prefs::load(&a.root).new_parts);
+    assert!(core::multiplayer::Prefs::load(&a.root).new_off, "turned off: kept");
     frame(&mut a)?;
     shot(&a, "multiplayer_switches.png")
 }
