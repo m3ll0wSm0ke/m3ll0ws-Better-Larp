@@ -3418,7 +3418,7 @@ impl AppState {
             TOP_CHARACTERS => self.goto(Page::Characters),
             CHAR_UPLOAD => {
                 ensure!(self.writable(), "Close the game first");
-                ensure!(self.blender.is_some(), "Blender 4.2 or newer is needed to upload a model (blender.org)");
+                // The file picker always opens; Blender is looked for again once a file is chosen.
                 return Ok(Action::PickCharacter);
             }
             CHAR_BRING..=5071 => self.bring_character((id - CHAR_BRING) as usize)?,
