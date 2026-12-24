@@ -283,7 +283,7 @@ impl AppState {
         match self.multi.host.as_ref().map(|h| h.fresh) {
             None => {
                 let on = self.multi.prefs.new_parts;
-                self.switch_row(p, FRESH, under, "New multiplayer, for everyone who joins you (still being tested)", on);
+                self.switch_row(p, FRESH, under, "New multiplayer for this game (still being tested)", on);
             }
             Some(on) => {
                 let said = if on { "New multiplayer is on in this game" } else { "New multiplayer is off in this game" };
