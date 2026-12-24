@@ -441,6 +441,7 @@ impl AppState {
         self.animate = false;
         self.tip_due = false;
         (self.scene.pieces, self.scene.titles) = (vec![], vec![]);
+        self.figure_shown = None;
         self.step_slides();
         if !self.on_card {
             self.background(w, h, s, x, y);
