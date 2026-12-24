@@ -1,5 +1,6 @@
 //! HWND and swap chain ownership ends before crossing the Play boundary.
 use crate::gui::{Action, AppState, CloseGate, Input, scenery::Level};
+use crate::figure::FigureRenderer;
 use crate::scene::{SceneRenderer, barrier as transition};
 use anyhow::{Context, Result, ensure};
 use larp_launcher::{self as core, discover, updater::relaunch_launcher};
@@ -54,6 +55,8 @@ struct Chain {
     heap: ID3D12DescriptorHeap,
     cmd: OneShot,
     scene: SceneRenderer,
+    /// Only while a character is shown.
+    figure: Option<FigureRenderer>,
     atlas: u64,
     occluded: bool,
     kind: AdapterKind,
@@ -138,6 +141,7 @@ impl Chain {
                 heap,
                 cmd,
                 scene,
+                figure: None,
                 atlas: 0,
                 occluded: false,
                 kind,
@@ -223,6 +227,18 @@ impl Chain {
             list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             let places = a.places();
             self.scene.record(&self.gpu.device, list, rtv, (spec.width, spec.height), &a.slides, &a.scene, places, capture)?;
+            match &a.figure_shown {
+                Some(f) => {
+                    if self.figure.is_none() {
+                        self.figure = Some(FigureRenderer::new(&self.gpu.device)?);
+                    }
+                    if !f.over && let Some(r) = &mut self.figure {
+                        r.record(&self.gpu.device, list, rtv, (spec.width, spec.height), f)?;
+                    }
+                }
+                // (The last frame is finished on the card.)
+                None => self.figure = None,
+            }
             let rec = self.ui.record_into_target(
                 &self.gpu,
                 list,
@@ -235,6 +251,15 @@ impl Chain {
                     self.ui.abandon()?;
                 }
                 anyhow::bail!("Rejected UI packet")
+            }
+            if let (Some(f), Some(r)) = (a.figure_shown.as_ref().filter(|f| f.over), &mut self.figure) {
+                list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                let drawn = r.record(&self.gpu.device, list, rtv, (spec.width, spec.height), f);
+                list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                if let Err(e) = drawn {
+                    self.ui.abandon()?;
+                    return Err(e.into());
+                }
             }
             if let Err(e) = list.Close() {
                 self.ui.abandon()?;
@@ -1220,6 +1245,7 @@ impl View {
                         if let Some(c) = &mut self.surface.chain {
                             c.gpu.idle()?;
                             c.scene.empty();
+                            c.figure = None;
                         }
                     }
                     return Ok(false);
@@ -1415,6 +1441,9 @@ fn interact(root: &Path) -> Result<()> {
             if visible && let Some(ms) = v.app.picture_wait() {
                 wait = wait.min(ms);
             }
+            if visible && let Some(ms) = v.app.figure_wait() {
+                wait = wait.min(ms);
+            }
             if v.app.tip_due {
                 wait = wait.min(60);
             }
@@ -1576,6 +1605,48 @@ mod tests {
         let area = work_area(Some(hwnd));
         assert!(area.right > area.left && area.bottom > area.top);
         assert_eq!(v.dispatch(Event::Close), Some(Action::Quit));
+        Ok(())
+    }
+    /// `LARP_TEST_ROOT=<a launcher folder> LARP_TEST_GAME=<game folder> LARP_TEST_SHOTS=<folder>`, `--ignored`: the first
+    /// character there on the real card, from four sides, and with plain windows.
+    #[test]
+    #[ignore]
+    fn a_real_character_on_the_card() -> Result<()> {
+        let env = |k: &str| PathBuf::from(std::env::var_os(k).expect("three folders"));
+        let mut a = AppState::open(&env("LARP_TEST_ROOT"), env("LARP_TEST_ROOT").join("artwork"), true)?;
+        a.test_game(&env("LARP_TEST_GAME"));
+        let mut s = Surface::new(true)?;
+        let mut spec = OutputSpec::new(1280, 800, 1);
+        for (w, h) in [(1280, 800), (1920, 1200)] {
+            if spec.width != w {
+                spec = spec.resized(w, h);
+            }
+            a.test_plain(false);
+            a.test_characters();
+            a.paint(spec)?;
+            s.draw(&mut a, false)?;
+            a.show_character(0);
+            let began = Instant::now();
+            while a.figure_shown.is_none() {
+                ensure!(began.elapsed() < Duration::from_secs(20), "it never came");
+                a.paint(spec)?;
+                s.draw(&mut a, false)?;
+            }
+            println!("read in {:?}", began.elapsed());
+            for k in 0..5 {
+                a.test_plain(k == 4);
+                a.paint(spec)?;
+                let f = a.figure_shown.as_mut().unwrap();
+                f.turn = k as f32 * std::f32::consts::FRAC_PI_2;
+                ensure!(f.over == (k == 4));
+                let img = s.draw(&mut a, true)?.context("a picture")?;
+                larp_ui::soft::write_png(&img, &env("LARP_TEST_SHOTS").join(format!("figure-{w}-{k}.png")))?;
+            }
+            a.show_character(0);
+            a.paint(spec)?;
+            s.draw(&mut a, false)?;
+            ensure!(s.chain.as_ref().unwrap().figure.is_none(), "nothing stays on the card");
+        }
         Ok(())
     }
     #[test]

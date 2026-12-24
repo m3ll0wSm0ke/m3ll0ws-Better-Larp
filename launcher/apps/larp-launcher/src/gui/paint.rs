@@ -187,15 +187,6 @@ impl AppState {
         self.animate |= !sp.is_settled(now);
         sp.sample(now, None) as f32
     }
-    pub(super) fn mark(&mut self, p: &mut Painter, id: u32, r: Rect) {
-        if self.mode != InputMode::Pointer {
-            self.ring(p, id, r, 14.);
-            return;
-        }
-        if self.highlighted(id) {
-            p.border(r, veil(0.4), 1.2, 14., None);
-        }
-    }
     /// The glass behind the two columns of Mods and Achievements.
     pub(super) fn two_panes(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.pane(p, 0, Rect::new(x + 48., y + 82., 772., 634.), 24., 0.55, None);
@@ -207,9 +198,8 @@ impl AppState {
             return self.main_button(p, id, r, s, false);
         }
         let radius = (r.h * 0.5).min(24.);
-        let hot = self.highlighted(id);
-        let color = if active { CYAN.alpha(if hot { 0.42 } else { 0.3 }) } else { veil(if hot { 0.2 } else { 0.11 }) };
-        p.rect(r, color, radius);
+        p.rect(r, if active { CYAN.alpha(0.3) } else { veil(0.11) }, radius);
+        self.light(p, id, r, radius);
         p.border(r, if active { CYAN.alpha(0.75) } else { veil(0.2) }, 1., radius, None);
         let size = if r.h >= 48. { 16.5 } else { 15.5 };
         let t = cut(p, s, r.w - 14., tx(size, true));
@@ -301,6 +291,7 @@ impl AppState {
             let field = Rect::new(left.x + 24., top + 28., 532., 46.);
             let typing = self.multi.typing == Some(i);
             p.rect(field, BASE, 8.);
+            self.light(p, id, field, 8.);
             p.border(field, if typing { CYAN } else { LINE }, 1., 8., None);
             let value = self.multi.shown(i);
             let chosen = typing && self.multi.all && !value.is_empty();
@@ -319,7 +310,7 @@ impl AppState {
             }
             label(p, &shown, field.x + 14., field.y + 30., 17., color);
             p.hit(id, Part::Button, field);
-            self.mark(p, id, field);
+            self.ring(p, id, field, 14.);
         }
         let see = !self.multi.prefs.others_off;
         self.switch_row(p, SEE, left, "See other players' own characters (you are asked first)", see);
@@ -332,10 +323,11 @@ impl AppState {
     /// A switch with its words, above a pane's bottom buttons.
     fn switch_row(&mut self, p: &mut Painter, id: u32, pane: Rect, words: &str, on: bool) {
         let row = Rect::new(pane.x + 24., pane.bottom() - 122., 532., 32.);
+        self.light(p, id, row.inset(-8., -4.), 14.);
         self.toggle(p, id, row.x, row.y, on);
         label(p, words, row.x + 66., row.y + 21., 15., if on { WHITE } else { SUB });
         p.hit(id, Part::Button, row);
-        self.mark(p, id, row);
+        self.ring(p, id, row, 14.);
     }
     fn host_panel(&mut self, p: &mut Painter, right: Rect) {
         use super::multiplayer::*;
@@ -357,12 +349,13 @@ impl AppState {
                 let id = MOD + i as u32;
                 let (x, y) = (right.x + 24. + (i % 2) as f32 * 270., right.y + 204. + (i / 2) as f32 * 42.);
                 let on = self.multi.mod_on(name);
+                let row = Rect::new(x, y, 262., 32.);
+                self.light(p, id, row.inset(-4., -4.), 14.);
                 self.toggle(p, id, x, y, on);
                 let shown = fit(p, mod_name(name), 188., 15.);
                 label(p, &shown, x + 66., y + 21., 15., if on { WHITE } else { SUB });
-                let row = Rect::new(x, y, 262., 32.);
                 p.hit(id, Part::Button, row);
-                self.mark(p, id, row);
+                self.ring(p, id, row, 14.);
             }
             let allow = self.multi.prefs.allow_characters;
             self.switch_row(p, ALLOW, right, "Let players bring their own characters (3D models)", allow);
@@ -448,6 +441,7 @@ impl AppState {
         self.animate = false;
         self.tip_due = false;
         (self.scene.pieces, self.scene.titles) = (vec![], vec![]);
+        self.figure_shown = None;
         self.step_slides();
         if !self.on_card {
             self.background(w, h, s, x, y);
@@ -654,11 +648,12 @@ impl AppState {
 
     fn consent(&mut self, p: &mut Painter, r: Rect) {
         boxy(p, r, PANEL);
+        self.light(p, CONSENT, r, 14.);
         label(p, "Close Steam for me", r.x + 16., r.y + 29., 17., WHITE);
         let on = self.close_steam;
         self.toggle(p, CONSENT, r.right() - 72., r.y + 8., on);
         p.hit(CONSENT, Part::Toggle, r);
-        self.mark(p, CONSENT, r);
+        self.ring(p, CONSENT, r, 14.);
     }
     fn hardware(&self) -> [(&'static str, String); 3] {
         let hw = &self.hw;
@@ -718,7 +713,9 @@ impl AppState {
                 for (i, dir) in titles.iter().take(3).enumerate() {
                     let r = Rect::new(left, y + 300. + i as f32 * 78., 1088., 66.);
                     let on = current.as_deref() == Some(dir.as_path());
+                    let id = TITLE + i as u32;
                     p.rect(r, if on { Rgba::hex(0x14353e) } else { PANEL }, 14.);
+                    self.light(p, id, r, 14.);
                     p.border(
                         r,
                         if on { CYAN } else { LINE },
@@ -733,9 +730,8 @@ impl AppState {
                     label(p, &name, r.x + 20., r.y + 28., 19., WHITE);
                     let path = fit_path(p, &dir.display().to_string(), 1040., 13.);
                     p.text(&path, r.x + 20., r.y + 52., ty(13.), SUB, false);
-                    let id = TITLE + i as u32;
                     p.hit(id, Part::Button, r);
-                    self.mark(p, id, r);
+                    self.ring(p, id, r, 14.);
                 }
                 let below = y + 300. + titles.len().min(3) as f32 * 78.;
                 if titles.is_empty() {
@@ -813,11 +809,12 @@ impl AppState {
                 if !self.steam.is_empty() && !self.installed {
                     let r = Rect::new(left, y + 300., 560., 46.);
                     boxy(p, r, PANEL);
+                    self.light(p, STEAM, r, 14.);
                     label(p, "Add to Steam", r.x + 16., r.y + 29., 17., WHITE);
                     let on = self.first_steam;
                     self.toggle(p, STEAM, r.right() - 72., r.y + 8., on);
                     p.hit(STEAM, Part::Toggle, r);
-                    self.mark(p, STEAM, r);
+                    self.ring(p, STEAM, r, 14.);
                     if self.first_steam {
                         self.consent(p, Rect::new(left, y + 358., 560., 46.));
                     }
@@ -1464,9 +1461,10 @@ impl AppState {
             if r.bottom() < left.y || r.y > left.bottom() {
                 continue;
             }
-            if shown == i || self.highlighted(id) {
-                p.rect(r, veil(if shown == i { 0.2 } else { 0.1 }), 16.);
+            if shown == i {
+                p.rect(r, veil(0.2), 16.);
             }
+            self.light(p, id, r, 16.);
             let mid = r.y + r.h * 0.5;
             let dot = if entry.current { CYAN } else { WHITE };
             p.rect(Rect::new(line - 7., mid - 7., 14., 14.), Rgba::hex(0x2a2347), 7.);
