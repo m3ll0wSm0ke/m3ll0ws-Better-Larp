@@ -66,8 +66,10 @@ impl Part {
     }
 }
 
-const DRIVE: Part = Part { scene: "ride", seconds: None, measured: true };
-const WARM: Part = Part { scene: "ride", seconds: None, measured: false };
+/// The drive: the first 83 s of the recorded fast ride (the same 83 s every earlier comparison measured).
+pub const RIDE_SECONDS: u32 = 83;
+const DRIVE: Part = Part { scene: "ride", seconds: Some(RIDE_SECONDS), measured: true };
+const WARM: Part = Part { scene: "ride", seconds: Some(RIDE_SECONDS), measured: false };
 const FIGHT: Part = Part { scene: "story", seconds: Some(60), measured: true };
 const SHORT: Part = Part { scene: "story", seconds: Some(25), measured: false };
 
@@ -425,8 +427,12 @@ impl Results {
 /// only the player's profile.
 pub fn make_run(root: &Path, player_data: Option<&Path>) -> Result<PathBuf> {
     let dir = root.join("benchmark").join("run");
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).with_context(|| format!("Cannot clear {}", dir.display()))?;
+    // VI:MP's copy of the data folder for the run's own name is made once and kept: cleared too, so each run starts
+    // from this run's data (and never an older one's). Only ever the benchmark's own name.
+    for d in [dir.clone(), root.join("vimp").join(NAME)] {
+        if d.exists() {
+            std::fs::remove_dir_all(&d).with_context(|| format!("Cannot clear {}", d.display()))?;
+        }
     }
     let res = dir.join("server").join("resources");
     std::fs::create_dir_all(&res)?;
@@ -463,8 +469,10 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// From the player's data folder, only the profiles (`<title>\saves\<user>\<id>\Player~*`): the game skips its
-/// first screens with them. No saves (SARC*), no in-game settings (SettingsProfileSettings*), nothing else.
+/// From the player's data folder, only the profile and the game's own settings (`<title>\saves\<user>\<id>\Player~*`
+/// and `SettingsProfileSettings~*`): with them the game goes straight in, past its legal and first-start screens
+/// that the player already went through (owner, 2026-12-23: "skip the whole thing and just go straight into the
+/// game"). No saves (SARC*), nothing else; copies, so the player's own stay as they are.
 pub fn profile_only(from: &Path, to: &Path) -> Result<usize> {
     let mut n = 0;
     let Ok(titles) = std::fs::read_dir(from) else { return Ok(0) };
@@ -475,7 +483,8 @@ pub fn profile_only(from: &Path, to: &Path) -> Result<usize> {
             for id in ids.flatten() {
                 let Ok(items) = std::fs::read_dir(id.path()) else { continue };
                 for item in items.flatten() {
-                    if item.file_name().to_string_lossy().starts_with("Player~") {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("Player~") || name.starts_with("SettingsProfileSettings~") {
                         let rel = item.path().strip_prefix(from)?.to_path_buf();
                         let t = to.join(rel);
                         if item.file_type()?.is_dir() {
@@ -1189,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_profile_leaves_the_players_data() {
+    fn only_the_profile_and_game_settings_leave_the_players_data() {
         let d = tempfile::tempdir().unwrap();
         let (from, to) = (d.path().join("data"), d.path().join("run"));
         let user = from.join("7952987A").join("saves").join("0009").join("id");
@@ -1198,11 +1207,32 @@ mod tests {
             std::fs::write(user.join(n).join("v1"), n).unwrap();
         }
         std::fs::write(from.join("7952987A").join("achievements.json"), "{}").unwrap();
-        assert_eq!(profile_only(&from, &to).unwrap(), 1);
+        assert_eq!(profile_only(&from, &to).unwrap(), 2);
         let got = to.join("7952987A").join("saves").join("0009").join("id");
         assert!(got.join("Player~1").join("v1").is_file());
-        assert!(!got.join("SARC0000~2").exists() && !got.join("SettingsProfileSettings~3").exists());
+        assert!(got.join("SettingsProfileSettings~3").join("v1").is_file(), "past the game's first screens");
+        assert!(!got.join("SARC0000~2").exists(), "no saves");
         assert!(!to.join("7952987A").join("achievements.json").exists());
+    }
+
+    #[test]
+    fn a_run_starts_from_its_own_data_and_leaves_other_players_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for r in RESOURCES {
+            std::fs::create_dir_all(root.join("multiplayer").join("resources").join(r)).unwrap();
+            std::fs::write(root.join("multiplayer").join("resources").join(r).join("fxmanifest.lua"), "x").unwrap();
+        }
+        // VI:MP's copies: the benchmark's from an earlier run, and a player's.
+        std::fs::create_dir_all(root.join("vimp").join(NAME).join("data")).unwrap();
+        std::fs::write(root.join("vimp").join(NAME).join("data.made"), "old").unwrap();
+        std::fs::create_dir_all(root.join("vimp").join("DaddyClaude").join("data")).unwrap();
+        std::fs::write(root.join("vimp").join("DaddyClaude").join("data.made"), "theirs").unwrap();
+        let dir = make_run(root, None).unwrap();
+        assert!(!root.join("vimp").join(NAME).exists(), "made again from this run's data");
+        assert!(root.join("vimp").join("DaddyClaude").join("data.made").is_file(), "a player's copy stays");
+        assert!(dir.join("server").join("resources").join("larpbench").join("client.lua").is_file());
+        assert!(dir.join("server").join("server.cfg").is_file() && dir.join("data").is_dir());
     }
 
     #[test]
