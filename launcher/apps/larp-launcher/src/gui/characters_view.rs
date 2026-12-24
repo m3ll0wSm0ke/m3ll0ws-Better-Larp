@@ -72,11 +72,18 @@ impl AppState {
 
     pub(super) fn characters_view(&mut self, p: &mut Painter, x: f32, y: f32) {
         page_title(p, x, y, "Characters", "Bring in a model you made in Blender and play as it, alone or with friends.");
-        let left = Rect::new(x + 48., y + 176., 700., 536.);
-        self.pane(p, 0, left, 28., 0.5, None);
+        // The launcher's two glass panes (as Benchmark and Mods): the list on the left, what works on the right.
+        let left = Rect::new(x + 48., y + 180., 700., 532.);
+        self.pane(p, 0, left, 26., 0.55, None);
         let step = self.task.as_ref().filter(|t| t.label == UPLOADING).map(|t| t.progress.load(Ordering::Relaxed));
         let can = step.is_none() && self.blender.is_some();
-        self.button(p, CHAR_UPLOAD, Rect::new(left.x + 24., left.y + 22., 240., 44.), if step.is_some() { "Working…" } else { "+ Upload a Blender file" }, can);
+        let count = if self.characters.is_empty() { String::new() } else { format!("  {} of {}", self.characters.len(), characters::MOST) };
+        strong(p, "Your characters", left.x + 24., left.y + 40., 21., WHITE);
+        if !count.is_empty() {
+            let w = p.measure("Your characters", tx(21., true), false);
+            say(p, &count, left.x + 24. + w, left.y + 40., 15.5, SUB);
+        }
+        self.button(p, CHAR_UPLOAD, Rect::new(left.right() - 264., left.y + 16., 240., 44.), if step.is_some() { "Working…" } else { "+ Upload a Blender file" }, can);
         let hint = match step {
             Some(0 | 1) => "Reading the model, up to two minutes",
             Some(2) => "Making the game's files",
@@ -84,10 +91,10 @@ impl AppState {
             None if self.blender.is_none() => "Needs Blender 4.2 or newer, free from blender.org",
             None => "Or drop a .blend file here. Always a new character",
         };
-        let hint = cut(p, hint, left.w - 308., tx(15.5, false));
-        say(p, &hint, left.x + 284., left.y + 50., 15.5, if self.blender.is_none() { AMBER } else { SUB });
+        let hint = cut(p, hint, left.w - 48., tx(15.5, false));
+        say(p, &hint, left.x + 24., left.y + 84., 15.5, if self.blender.is_none() { AMBER } else { SUB });
 
-        let list = Rect::new(left.x + 12., left.y + 84., left.w - 24., left.h - 96.);
+        let list = Rect::new(left.x + 12., left.y + 104., left.w - 34., left.h - 116.);
         if self.characters.is_empty() {
             strong(p, "No characters yet", list.x + 12., list.y + 34., 19., WHITE);
             say(p, "The Blender file stays on this PC. Friends get the model only if you choose it.", list.x + 12., list.y + 62., 15.5, SUB);
@@ -121,9 +128,15 @@ impl AppState {
             self.button(p, CHAR_DELETE + i as u32, Rect::new(r.right() - 132., r.y + 14., 116., 36.), if armed { "Press again" } else { "Delete" }, armed);
         }
         p.pop_clip();
+        if self.scroll_max > 0. {
+            // There is more below (or above): the same thin bar as the Mods list.
+            let bar = (list.h * list.h / (list.h + self.scroll_max)).max(24.);
+            let at = (list.h - bar) * (self.scroll / self.scroll_max).clamp(0., 1.);
+            p.rect(Rect::new(list.right() + 8., list.y + at, 4., bar), LINE, 2.);
+        }
 
-        let right = Rect::new(x + 768., y + 176., 464., 536.);
-        self.pane(p, 0, right, 28., 0.5, None);
+        let right = Rect::new(x + 768., y + 180., 464., 532.);
+        self.pane(p, 0, right, 26., 0.55, None);
         let (l, w) = (right.x + 28., right.w - 56.);
         let mut at = right.y + 44.;
         let mut para = |p: &mut Painter, s: &str, c: Rgba| {

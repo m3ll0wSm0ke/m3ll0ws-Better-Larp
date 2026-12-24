@@ -4459,6 +4459,17 @@ impl AppState {
                 32768 if self.page == Page::Mods && self.launch.is_none() => {
                     return self.activate(MOD_ADD, 1, None);
                 }
+                // Characters: Y uploads a Blender file, X shows the chosen row's character to friends (or stops).
+                32768 if self.page == Page::Characters && self.launch.is_none() => {
+                    return self.activate(CHAR_UPLOAD, 1, None);
+                }
+                16384 if self.page == Page::Characters && self.launch.is_none() => {
+                    let row = [CHAR_DELETE, CHAR_BRING].iter().find_map(|&b| (b..b + core::characters::MOST as u32).contains(&self.focus).then(|| self.focus - b));
+                    if let Some(i) = row {
+                        return self.activate(CHAR_BRING + i, 1, None);
+                    }
+                    return Ok(Action::None);
+                }
                 32768 if self.page == Page::Achievements && self.launch.is_none() => {
                     return self.activate(ACH_IMPORT, 1, None);
                 }
