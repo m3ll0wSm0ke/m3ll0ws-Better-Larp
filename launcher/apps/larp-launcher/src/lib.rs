@@ -17,6 +17,7 @@ pub fn nonce() -> String {
     )
 }
 pub mod characters;
+pub mod charfile;
 pub mod frontier;
 pub fn state_dir() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
