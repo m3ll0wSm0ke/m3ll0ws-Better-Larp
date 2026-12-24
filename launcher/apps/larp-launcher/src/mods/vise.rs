@@ -28,6 +28,12 @@ pub const MAX_VISE_ZIP_BYTES: usize = 100 << 20;
 pub const MAX_VISE_EXTRACTED_BYTES: u64 = 256 << 20;
 pub const MAX_VISE_ENTRIES: usize = 500;
 
+/// The bundle's list of its own files. In `bin` that name is the release's list (`updater::SUMS`): never written there.
+const LIST: &str = "SHA256SUMS.txt";
+fn is_list(rel: &str) -> bool {
+    rel.eq_ignore_ascii_case(LIST)
+}
+
 const DEFAULT_PRESERVED: &[&str] = &[
     "vise.ini",
     "plugins/vise-menu-settings.json",
@@ -427,7 +433,6 @@ fn snapshot_previous_vise(root: &Path) -> Result<Option<String>> {
             "vise_core.dll",
             "ViceHook.dll",
             "vise-bundle.json",
-            "SHA256SUMS.txt",
             "plugins/vise-luau.asi",
             "plugins/vise-menu.asi",
             "plugins/vise_menu.asi",
@@ -457,7 +462,7 @@ fn snapshot_previous_vise(root: &Path) -> Result<Option<String>> {
         .tempdir_in(&versions_parent)?;
     let mut saved_files = Vec::new();
 
-    for rel in &tracked_files {
+    for rel in tracked_files.iter().filter(|rel| !is_list(rel)) {
         let Ok(clean_rel) = safe_rel_path(Path::new(rel)) else {
             continue;
         };
@@ -524,7 +529,7 @@ pub fn rollback_vise(root: &Path, cfg: &LmbConfig) -> Result<String> {
     let preserved: Vec<String> = DEFAULT_PRESERVED.iter().map(|s| (*s).to_string()).collect();
     let mut restored_hashes = BTreeMap::new();
 
-    for rel in &meta.files {
+    for rel in meta.files.iter().filter(|rel| !is_list(rel)) {
         let rel_path = safe_rel_path(Path::new(rel))?;
         let rel_slash = rel_path.to_string_lossy().replace('\\', "/");
         let src = prev_dir.join(&rel_path);
@@ -671,7 +676,7 @@ pub fn install_vise_from_zip_bytes(
         .context("Staged xinput1_4.dll failed 64-bit PE verification")?;
 
     // Verify EVERY entry in bundle SHA256SUMS.txt BEFORE touching `<root>/bin/`!
-    if let Some(sums_path) = staged_files.get("SHA256SUMS.txt") {
+    if let Some(sums_path) = staged_files.get(LIST) {
         let sums_text = fs::read_to_string(sums_path)?;
         let expected_map = parse_sha256sums(&sums_text)?;
         for (rel, expected_hash) in &expected_map {
@@ -741,7 +746,7 @@ pub fn install_vise_from_zip_bytes(
     let mut installed_hashes = BTreeMap::new();
     let mut files_installed = 0usize;
 
-    for (rel_slash, staged_path) in &staged_files {
+    for (rel_slash, staged_path) in staged_files.iter().filter(|(rel, _)| !is_list(rel)) {
         let rel_path = Path::new(rel_slash);
         let dst = inside(&bin, rel_path)?;
         if is_preserved_rel(rel_slash, &preserved) && dst.try_exists()? {
@@ -1085,6 +1090,46 @@ mod tests {
         assert_eq!(installed_vise_version(root).as_deref(), Some("0.7.1"));
         assert!(fs::read_to_string(root.join("bin/vise.ini"))?.contains("user_key = keep"));
         Ok(())
+    }
+
+    /// `bin/SHA256SUMS.txt` is the release's list (`updater::SUMS`). VISE's bundle has one of the same name: written over
+    /// it, updates took the release's own mods for the player's and no version could be kept to switch back to.
+    #[test]
+    fn vise_never_replaces_the_releases_file_list() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("bin"))?;
+        let list = root.join(crate::updater::SUMS);
+        let ours = format!("{:x}  bin/larp.exe\n", Sha256::digest(b"engine"));
+        fs::write(&list, &ours)?;
+        fs::write(root.join("bin/larp.exe"), b"engine")?;
+        fs::write(root.join("bin/version.json"), br#"{"version":"v1.20.4"}"#)?;
+        let cfg = LmbConfig::default();
+        let same = |when: &str| -> Result<()> {
+            ensure!(fs::read_to_string(&list)? == ours, "the list was replaced: {when}");
+            Ok(())
+        };
+        install_vise_from_zip_bytes(root, &build_synthetic_vise_zip("0.7.1", false), None, &cfg)?;
+        same("first install")?;
+        assert!(crate::versions::keep_current(root)?.is_some(), "this version can be kept");
+
+        // As an older launcher left it: VISE's record names the list as one of its files.
+        let state = root.join("bin/vise-install-state.json");
+        let mut old: ViseInstallState = serde_json::from_slice(&fs::read(&state)?)?;
+        old.files.insert(LIST.into(), "0".repeat(64));
+        fs::write(&state, serde_json::to_vec(&old)?)?;
+        install_vise_from_zip_bytes(root, &build_synthetic_vise_zip("0.8.0", false), None, &cfg)?;
+        same("upgrade")?;
+        // And its saved copy for going back holds VISE's list.
+        let back = vise_rollback_dir(root);
+        assert!(!back.join(LIST).exists(), "the release's list is not saved as VISE's");
+        fs::write(back.join(LIST), "vise's own")?;
+        let meta = back.join("rollback-meta.json");
+        let mut saved: RollbackMeta = serde_json::from_slice(&fs::read(&meta)?)?;
+        saved.files.push(LIST.into());
+        fs::write(&meta, serde_json::to_vec(&saved)?)?;
+        assert_eq!(rollback_vise(root, &cfg)?, "0.7.1");
+        same("going back")
     }
 
     #[test]
