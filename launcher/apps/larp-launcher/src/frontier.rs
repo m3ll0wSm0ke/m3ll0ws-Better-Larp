@@ -1334,7 +1334,7 @@ fn rotate_cache_slot(
             return CacheReconcile {
                 notice: Some(format!(
                     "Updated to {} — saves, settings, and shader cache kept (no recompile needed).",
-                    release.version
+                    crate::brand::shown(&release.version)
                 )),
                 ..Default::default()
             };
@@ -2765,7 +2765,7 @@ mod tests {
         assert_eq!(
             same_hash.notice.as_deref(),
             Some(
-                "Updated to v0.7.1 — saves, settings, and shader cache kept (no recompile needed)."
+                "Updated to 0.7.1 — saves, settings, and shader cache kept (no recompile needed)."
             )
         );
         assert_eq!(resolved_cache_dir(root, &cfg, Some(&local)), v07);
