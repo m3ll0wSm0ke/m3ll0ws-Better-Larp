@@ -388,6 +388,8 @@ pub struct Prefs {
     pub others_off: bool,
     /// Hosting: players may bring their own characters.
     pub allow_characters: bool,
+    /// Hosting: the multiplayer parts made after 2.0 (off as shipped) are on.
+    pub new_parts: bool,
 }
 
 /// Mods a host gives to friends, as the session program tells it.
@@ -762,13 +764,16 @@ pub struct Host {
     pub mods: Result<Shared, String>,
     /// Players may bring characters of their own.
     pub characters: bool,
+    /// The multiplayer parts made after 2.0 are on.
+    pub fresh: bool,
 }
 
 impl Host {
     /// `on`: which of this PC's addresses it listens on (all of them for friends; only itself in tests, where Windows
     /// would ask about the firewall for each test folder).
     /// Friends get this player's mods, but not `off`. `characters`: players may bring characters of their own.
-    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str, off: &[String], characters: bool) -> Result<Self> {
+    /// `fresh`: with the multiplayer parts made after 2.0.
+    pub fn start(root: &Path, on: std::net::Ipv4Addr, port: u16, password: &str, off: &[String], characters: bool, fresh: bool) -> Result<Self> {
         // A code a launcher that crashed left behind is no one's now.
         show_code(&root.join(SHOWN_CODE), None);
         let exe = server_program(root);
@@ -778,8 +783,8 @@ impl Host {
         );
         ensure!(!password.is_empty(), "A hosted game needs a password");
         match share_mods(root, off) {
-            Ok((dir, mods)) => Self::launch(root, on, port, password, Some(&dir), Ok(mods), characters),
-            Err(e) => Self::launch(root, on, port, password, None, Err(format!("{e:#}")), characters),
+            Ok((dir, mods)) => Self::launch(root, on, port, password, Some(&dir), Ok(mods), characters, fresh),
+            Err(e) => Self::launch(root, on, port, password, None, Err(format!("{e:#}")), characters, fresh),
         }
     }
 
@@ -791,6 +796,7 @@ impl Host {
         shared_mods: Option<&Path>,
         mods: Result<Shared, String>,
         characters: bool,
+        fresh: bool,
     ) -> Result<Self> {
         let exe = server_program(root);
         let cfg = root.join("multiplayer").join("server").join("server.cfg");
@@ -815,6 +821,9 @@ impl Host {
         }
         if characters {
             cmd.arg("--characters");
+        }
+        if fresh {
+            cmd.arg("--new-multiplayer");
         }
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = own_process(root, &mut cmd)
@@ -870,6 +879,7 @@ impl Host {
             code: Arc::default(),
             mods,
             characters,
+            fresh,
         })
     }
 
@@ -1172,7 +1182,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         copy_kit(&vimp, &root.join("multiplayer"))?;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[], false)?;
+        let mut host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[], false, false)?;
         host.share();
         let start = Instant::now();
         while host.invite().is_none() || !host.status().online {
@@ -1251,7 +1261,7 @@ mod tests {
         copy_kit(&vimp, &root.join("multiplayer"))?;
         let here = std::net::Ipv4Addr::LOCALHOST;
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut host = Host::start(&root, here, port, "SECRETWORD", &[], false)?;
+        let mut host = Host::start(&root, here, port, "SECRETWORD", &[], false, false)?;
         let until = |what: &str, f: &mut dyn FnMut() -> bool| -> Result<()> {
             let t = Instant::now();
             while !f() {
@@ -1300,7 +1310,7 @@ mod tests {
         until("the open server to be stopped", &mut || unlocked.ended().is_some_and(|w| w.contains("did not ask")))?;
         drop(unlocked);
         // A second one on the same port says why it cannot run.
-        let mut second = Host::start(&root, here, port, "OTHER", &[], false)?;
+        let mut second = Host::start(&root, here, port, "OTHER", &[], false, false)?;
         until("the second server to give up", &mut || second.ended().is_some())?;
         drop(second);
         drop(host);
@@ -1483,7 +1493,7 @@ mod tests {
 
         // A friend on another installation gets them, plays with them alone, and has their own back after.
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
-        let host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "hunter2", &off, false)?;
+        let host = Host::start(&root, std::net::Ipv4Addr::LOCALHOST, port, "hunter2", &off, false, false)?;
         let offered = host.mods.clone().map_err(anyhow::Error::msg)?;
         assert_eq!(offered.mods, ["Menu.asi"]);
         let t = Instant::now();

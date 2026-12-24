@@ -3611,7 +3611,7 @@ impl AppState {
                 _ => Home,
             }),
             mod_updates::LINK..=mod_updates::CHECK_ALL => return self.mod_update_action(id),
-            multiplayer::FIELD..=multiplayer::OPENS | multiplayer::MOD..=multiplayer::MOD_LAST => {
+            multiplayer::FIELD..=multiplayer::FRESH | multiplayer::MOD..=multiplayer::MOD_LAST => {
                 return self.session_action(id);
             }
             PLAY | DONE => {

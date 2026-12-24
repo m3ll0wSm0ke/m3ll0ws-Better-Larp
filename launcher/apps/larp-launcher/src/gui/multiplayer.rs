@@ -22,6 +22,7 @@ pub(super) const TAKE: u32 = 953;
 pub(super) const SKIP: u32 = 954;
 pub(super) const LINK: u32 = 955; // the join code as a link
 pub(super) const OPENS: u32 = 956; // links open this launcher, on or off
+pub(super) const FRESH: u32 = 957; // hosting: the multiplayer parts made after 2.0, on or off
 pub(super) const MOD: u32 = 960; // the player's mods, on or off
 pub(super) const MOD_LAST: u32 = MOD + 5;
 
@@ -343,10 +344,12 @@ impl AppState {
                 let want = if id == TAKE { self.strangers(&found) } else { vec![] };
                 self.exchange(found, want)
             }
-            SEE | ALLOW => {
+            SEE | ALLOW | FRESH => {
                 let p = &mut self.multi.prefs;
                 if id == SEE {
                     p.others_off = !p.others_off;
+                } else if id == FRESH {
+                    p.new_parts = !p.new_parts;
                 } else {
                     p.allow_characters = !p.allow_characters;
                 }
@@ -423,7 +426,7 @@ impl AppState {
                 let off = self.multi.prefs.mods_off.clone();
                 // The server's password comes from this PC's join code, so the code is all a friend needs.
                 let password = session::code_password(&session::own_code(&self.root)?);
-                let mut host = Host::start(&self.root, on, session::PORT, &password, &off, self.multi.prefs.allow_characters)?;
+                let mut host = Host::start(&self.root, on, session::PORT, &password, &off, self.multi.prefs.allow_characters, self.multi.prefs.new_parts)?;
                 if let Err(why) = &host.mods {
                     self.log(&format!("Friends will not get this PC's mods: {why}"));
                 }
