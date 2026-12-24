@@ -325,9 +325,37 @@ impl AppState {
         self.switch_row(p, SEE, left, "See other players' own characters (you are asked first)", see);
         let join = Rect::new(left.x + 24., left.bottom() - 76., 532., 52.);
         match self.multi.joining() {
-            Some(doing) => self.button(p, JOIN, join, &doing, false),
+            Some(doing) => {
+                self.button(p, JOIN, join, &doing, false);
+                self.join_bar(p, join);
+            }
             None => self.button(p, JOIN, join, "Join game", !self.multi.hosting()),
         }
+    }
+    /// The load bar inside the button that is getting a game ready.
+    fn join_bar(&mut self, p: &mut Painter, button: Rect) {
+        let Some(share) = self.multi.join_share() else { return };
+        let bar = Rect::new(button.x + 26., button.bottom() - 10., button.w - 52., 4.);
+        self.load_bar(p, bar, share, CYAN);
+    }
+    /// A load bar: filled so far, or a piece that moves when that is not known.
+    pub(super) fn load_bar(&mut self, p: &mut Painter, bar: Rect, share: Option<f32>, ink: Rgba) {
+        let round = bar.h * 0.5;
+        p.rect(bar, WHITE.alpha(0.16), round);
+        let on = match share {
+            Some(f) => Rect::new(bar.x, bar.y, (bar.w * f).max(bar.h), bar.h),
+            None => {
+                let phase = if self.reduced() {
+                    0.35
+                } else {
+                    self.animate = true;
+                    (self.now() * 0.6).fract() as f32
+                };
+                let w = bar.w * 0.25;
+                Rect::new(bar.x + (bar.w - w) * phase, bar.y, w, bar.h)
+            }
+        };
+        p.rect(on, ink, round);
     }
     /// A switch with its words, above a pane's bottom buttons.
     fn switch_row(&mut self, p: &mut Painter, id: u32, pane: Rect, words: &str, on: bool) {
@@ -413,6 +441,7 @@ impl AppState {
         label(p, own, right.x + 24., right.y + 342., 15., SUB);
         let play = self.multi.joining().map_or("Play on my server", |_| "Getting ready…");
         self.button(p, OWN, bottom(right, 24., 336.), play, true);
+        self.join_bar(p, bottom(right, 24., 336.));
         self.button(p, HOST, bottom(right, 376., 180.), "Stop hosting", false);
     }
     pub(super) fn back(&mut self, p: &mut Painter, x: f32, y: f32, title: &str) {
@@ -531,11 +560,13 @@ impl AppState {
                         s
                     }
                 } else {
-                    let n = t.progress.load(Ordering::Relaxed);
-                    if n == 0 {
-                        format!("{}…", t.label)
-                    } else {
-                        format!("{} · {n}", t.label)
+                    // How long it takes is not known: a moving bar.
+                    bar_frac = Some(None);
+                    match (t.label, t.progress.load(Ordering::Relaxed)) {
+                        (characters_view::UPLOADING, 0 | 1) => "Reading the model, up to two minutes…".into(),
+                        (characters_view::UPLOADING, 2) => "Making the game's files…".into(),
+                        (characters_view::UPLOADING, _) => "Saving the character…".into(),
+                        (label, _) => format!("{label}…"),
                     }
                 }
             } else {
@@ -574,30 +605,7 @@ impl AppState {
             }
             if let Some(frac) = bar_frac {
                 let bar = Rect::new(r.x + 17. + width + 12., r.y + r.h * 0.5 - 5., r.w - width - 51., 10.);
-                p.rect(bar, WHITE.alpha(0.16), 5.);
-                match frac {
-                    Some(f) => {
-                        p.rect(
-                            Rect::new(bar.x, bar.y, (bar.w * f).max(10.), bar.h),
-                            CYAN,
-                            5.,
-                        );
-                    }
-                    None => {
-                        let phase = if self.reduced() {
-                            0.35
-                        } else {
-                            self.animate = true;
-                            (self.now() * 0.6).fract() as f32
-                        };
-                        let w = bar.w * 0.25;
-                        p.rect(
-                            Rect::new(bar.x + (bar.w - w) * phase, bar.y, w, bar.h),
-                            CYAN,
-                            5.,
-                        );
-                    }
-                }
+                self.load_bar(&mut p, bar, frac, CYAN);
             }
             if undo {
                 self.button(

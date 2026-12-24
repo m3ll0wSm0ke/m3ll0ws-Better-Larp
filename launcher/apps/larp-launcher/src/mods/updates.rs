@@ -7,7 +7,7 @@
 //! `mods\.versions\updates.json`, beside the VISE updater's rollback.
 
 use super::{pe, safe_rel_path};
-use crate::{clean, updater::HttpClient};
+use crate::{clean, updater::{HttpClient, UpdateStage}};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -386,17 +386,20 @@ pub struct AllDone {
 }
 
 /// Checks every mod and installs each newer one (checksum, kept settings and one step back as for one mod). A guessed
-/// home is only checked: it waits for the player's OK. `idle` is asked before each install (the game must be shut).
+/// home is only checked: it waits for the player's OK. `idle` is asked before each install (the game must be shut);
+/// `say` hears each step with the mod's number and name.
 pub fn update_all(
     http: &dyn HttpClient,
     root: &Path,
     files: &[PathBuf],
     book: &mut Book,
     idle: &dyn Fn() -> Result<()>,
+    say: &dyn Fn(UpdateStage, usize, &str),
 ) -> AllDone {
     let mut done = AllDone::default();
-    for file in files {
+    for (at, file) in files.iter().enumerate() {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        say(UpdateStage::Checking, at + 1, &name);
         let latest = match check_one(http, file, book, false) {
             Ok(l) => l,
             Err(e) => {
@@ -414,7 +417,11 @@ pub fn update_all(
         } else if book.is_guess(file) {
             done.to_confirm.push((name, latest.repo.clone()));
         } else {
-            let r = idle().and_then(|_| download(http, &latest)).and_then(|b| install(root, file, &latest, &b, book));
+            say(UpdateStage::Downloading, at + 1, &name);
+            let r = idle().and_then(|_| download(http, &latest)).and_then(|b| {
+                say(UpdateStage::Applying, at + 1, &name);
+                install(root, file, &latest, &b, book)
+            });
             match r {
                 Ok(d) => done.updated.push((name, d.version)),
                 Err(e) => done.failed.push((name, format!("{e:#}"))),
@@ -971,7 +978,10 @@ mod tests {
             ("https://github.com/o/m/releases/download/v1.0/Guessed-v1.0-win64.zip".into(), zip(&[("Guessed.asi", &new)])),
         ]));
         let files: Vec<PathBuf> = names.iter().map(|n| mods.join(n)).collect();
-        let done = update_all(&http, root, &files, &mut book, &|| Ok(()));
+        let said = std::cell::RefCell::new(vec![]);
+        let done = update_all(&http, root, &files, &mut book, &|| Ok(()), &|s, n, name| said.borrow_mut().push((s, n, name.to_owned())));
+        assert!(files.iter().enumerate().all(|(i, f)| said.borrow().iter().any(|(s, n, name)| *s == UpdateStage::Checking && *n == i + 1 && f.ends_with(name))));
+        assert_eq!(said.borrow().iter().filter(|s| s.0 == UpdateStage::Applying).count(), done.updated.len());
         assert_eq!(done.updated, [("Linked.asi".to_owned(), "1.1".to_owned()), ("Exact.dll".to_owned(), "0.3".to_owned())], "{done:?}");
         assert_eq!(done.to_confirm, [("Guessed.asi".to_owned(), "someone/Guessed".to_owned())]);
         assert_eq!(done.not_found, ["Nowhere.asi"]);
@@ -982,13 +992,16 @@ mod tests {
         assert_eq!(book.repo(&mods.join("Exact.dll")).as_deref(), Some("frame/work"));
         // Once confirmed, the next run updates it; the mod not found is not searched again.
         book.confirm(&mods.join("Guessed.asi"));
-        let done = update_all(&http, root, &files, &mut book, &|| Ok(()));
+        let said = std::cell::RefCell::new(vec![]);
+        let done = update_all(&http, root, &files, &mut book, &|| Ok(()), &|s, n, name| said.borrow_mut().push((s, n, name.to_owned())));
+        assert!(files.iter().enumerate().all(|(i, f)| said.borrow().iter().any(|(s, n, name)| *s == UpdateStage::Checking && *n == i + 1 && f.ends_with(name))));
+        assert_eq!(said.borrow().iter().filter(|s| s.0 == UpdateStage::Applying).count(), done.updated.len());
         assert_eq!(done.updated, [("Guessed.asi".to_owned(), "1.0".to_owned())]);
         assert_eq!(fs::read(mods.join("Guessed.asi"))?, new);
         // The game running stops every install.
         fs::write(mods.join("Linked.asi"), &old)?;
         book.mods.get_mut("linked.asi").unwrap().version = None;
-        let done = update_all(&http, root, &files[..1], &mut book, &|| bail!("Close the game first"));
+        let done = update_all(&http, root, &files[..1], &mut book, &|| bail!("Close the game first"), &|_, _, _| {});
         assert_eq!(done.failed.len(), 1);
         assert_eq!(fs::read(mods.join("Linked.asi"))?, old);
         Ok(())

@@ -1789,6 +1789,88 @@ fn every_settings_slider_can_be_dragged() -> Result<()> {
 
 /// The load bar beside the update's text: grows with the download, in pictures with LMB_SHOT.
 #[test]
+fn updating_mods_fills_a_load_bar() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Mutex, mpsc};
+    /// Stops in the middle of the mod's file until told to go on.
+    struct Slow(larp_settings::Map<Vec<u8>>, Mutex<mpsc::Receiver<()>>);
+    impl updater::HttpClient for Slow {
+        fn get_bytes(&self, url: &str, _: usize) -> Result<Vec<u8>> {
+            self.0.get(url).cloned().with_context(|| format!("404 {url}"))
+        }
+        fn get_bytes_with_progress(&self, url: &str, max: usize, _: &[(&str, &str)], on: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>> {
+            let bytes = self.get_bytes(url, max)?;
+            let all = bytes.len() as u64;
+            if url.ends_with(".asi") {
+                on(all * 4 / 10 + 1, Some(all));
+                self.1.lock().unwrap().recv()?;
+            }
+            on(all, Some(all));
+            Ok(bytes)
+        }
+    }
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let root = a.root.clone();
+    let sys = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32");
+    let (old, new) = (fs::read(sys.join("version.dll"))?, fs::read(sys.join("winmm.dll"))?);
+    fs::create_dir_all(root.join("bin/mods"))?;
+    let mut files = larp_settings::Map::new();
+    let mut book = mods::updates::Book::default();
+    for name in ["First.asi", "Second.asi"] {
+        let file = root.join("bin/mods").join(name);
+        fs::write(&file, &old)?;
+        let repo = name.trim_end_matches(".asi").to_lowercase();
+        book.set_repo(&file, &format!("someone/{repo}"))?;
+        let url = format!("https://github.com/someone/{repo}/releases/download/v1.2.0/{name}");
+        let json = serde_json::json!([{"tag_name": "v1.2.0", "html_url": "https://github.com/someone/menu/releases", "assets": [
+            {"name": name, "size": new.len(), "digest": format!("sha256:{:x}", Sha256::digest(&new)), "browser_download_url": url}]}]);
+        files.insert(format!("https://api.github.com/repos/someone/{repo}/releases?per_page=10"), serde_json::to_vec(&json)?);
+        files.insert(url, new.clone());
+    }
+    mods::updates::save(&root, &book)?;
+    let (go, wait) = mpsc::channel();
+    a.http = Arc::new(Slow(files, Mutex::new(wait)));
+    click(&mut a, NAV + 7)?;
+    a.refresh_mods();
+    frame(&mut a)?;
+    click(&mut a, mod_updates::CHECK_ALL)?;
+    let shown = |a: &AppState| a.task.as_ref().unwrap().update_progress.as_ref().unwrap().lock().unwrap().clone();
+    let until = |a: &AppState, text: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while shown(a).summary() != text {
+            assert!(Instant::now() < end, "{:?} is not {text}", shown(a).summary());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        shown(a).fraction()
+    };
+    // one bar over all the mods
+    assert_eq!(until(&a, "1 of 2 · First.asi · 40%").map(|f| (f * 10.).round()), Some(2.));
+    for _ in 0..40 {
+        frame(&mut a)?;
+    }
+    shot(&a, "load_bar_mods.png")?;
+    go.send(())?;
+    until(&a, "2 of 2 · Second.asi · 40%");
+    assert_eq!(shown(&a).fraction().map(|f| (f * 10.).round()), Some(7.));
+    go.send(())?;
+    smoke::wait(&mut a)?;
+    assert!(a.message.contains("Second.asi"), "{}", a.message);
+    // a job whose length is not known has a moving bar too
+    let (done, hold) = mpsc::channel::<()>();
+    a.start("Backing up saves", move |_| {
+        let _ = hold.recv();
+        anyhow::bail!("done")
+    })?;
+    for _ in 0..40 {
+        frame(&mut a)?;
+    }
+    shot(&a, "load_bar_any.png")?;
+    done.send(())?;
+    Ok(())
+}
+
+#[test]
 fn an_update_shows_a_load_bar_beside_its_text() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;

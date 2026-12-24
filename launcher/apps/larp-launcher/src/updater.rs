@@ -212,10 +212,71 @@ pub struct UpdateProgress {
     pub bytes_done: u64,
     pub bytes_total: Option<u64>,
     pub detail: String,
+    /// What is worked on when it is not the launcher itself: a mod's file, another download.
+    pub what: String,
+    /// One of several: its number, from 1, and how many. The bar then runs once over all of them.
+    pub step: Option<(usize, usize)>,
+}
+
+/// A client whose downloads fill a load bar. Only between `stage(Downloading, ..)` and the next stage: the small
+/// questions before (which version is there?) are no download to show.
+pub struct Watched {
+    pub http: std::sync::Arc<dyn HttpClient + Send + Sync>,
+    pub progress: std::sync::Arc<std::sync::Mutex<UpdateProgress>>,
+}
+
+impl Watched {
+    pub fn stage(&self, stage: UpdateStage, what: &str) {
+        self.part(stage, what, None);
+    }
+    pub fn part(&self, stage: UpdateStage, what: &str, step: Option<(usize, usize)>) {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = UpdateProgress { stage, what: what.into(), step, ..Default::default() };
+    }
+    pub fn count(&self, done: u64, total: Option<u64>) {
+        let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        if p.stage == UpdateStage::Downloading {
+            (p.bytes_done, p.bytes_total) = (done, total);
+        }
+    }
+}
+
+impl HttpClient for Watched {
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.get_bytes_with_progress(url, max_bytes, &[], &mut |_, _| {})
+    }
+    fn get_bytes_with_headers(&self, url: &str, max_bytes: usize, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+        self.get_bytes_with_progress(url, max_bytes, headers, &mut |_, _| {})
+    }
+    fn get_bytes_with_progress(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        headers: &[(&str, &str)],
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>> {
+        self.http.get_bytes_with_progress(url, max_bytes, headers, &mut |done, total| {
+            self.count(done, total);
+            on_progress(done, total);
+        })
+    }
+    fn get_range(&self, url: &str, start: u64, len: usize) -> Result<Vec<u8>> {
+        self.http.get_range(url, start, len)
+    }
+}
+
+/// A name that leaves room for the numbers beside it.
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= 16 { name.into() } else { name.chars().take(15).chain(['…']).collect() }
 }
 
 impl UpdateProgress {
     pub fn fraction(&self) -> Option<f32> {
+        let Some((n, of)) = self.step else { return self.share() };
+        let here = if self.stage == UpdateStage::Applying { 1. } else { self.share().unwrap_or(0.) };
+        Some(((n.saturating_sub(1) as f32 + here) / of.max(1) as f32).clamp(0., 1.))
+    }
+
+    fn share(&self) -> Option<f32> {
         match self.stage {
             UpdateStage::Downloading => self
                 .bytes_total
@@ -228,6 +289,24 @@ impl UpdateProgress {
     }
 
     pub fn summary(&self) -> String {
+        if !self.what.is_empty() {
+            let name = short_name(&self.what);
+            let start = self.step.map(|(n, of)| format!("{n} of {of} · ")).unwrap_or_default();
+            return match (self.stage, self.bytes_total.filter(|&t| t > 0)) {
+                (UpdateStage::Downloading, Some(total)) => {
+                    let mb = |b: u64| b as f64 / 1048576.;
+                    let pct = (self.bytes_done as f64 * 100. / total as f64).clamp(0., 100.).floor();
+                    match self.step {
+                        Some(_) => format!("{start}{name} · {pct:.0}%"),
+                        None => format!("{name} · {:.1} of {:.1} MB · {pct:.0}%", mb(self.bytes_done), mb(total)),
+                    }
+                }
+                (UpdateStage::Downloading, None) if self.bytes_done > 0 => format!("{start}{name} · {}", format_bytes(self.bytes_done)),
+                (UpdateStage::Downloading, None) => format!("{start}Downloading {name}…"),
+                (UpdateStage::Applying, _) => format!("{start}Installing {name}…"),
+                _ => format!("{start}Checking {name}…"),
+            };
+        }
         match self.stage {
             UpdateStage::Idle => String::new(),
             UpdateStage::Checking => {

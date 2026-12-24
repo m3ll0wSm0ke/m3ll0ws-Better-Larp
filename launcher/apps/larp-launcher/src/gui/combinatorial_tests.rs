@@ -1748,7 +1748,7 @@ fn mfg_download_job_verifies_and_installs_offline_then_refreshes_settings() -> R
     let zip = zip.finish()?.into_inner();
     let archive_sha256 = format!("{:x}", Sha256::digest(&zip));
     let (resume, pause) = mpsc::channel();
-    a.download_mfg_unlocker(move || {
+    a.download_mfg_unlocker(Arc::new(updater::WinHttpClient), move |_| {
         mfg_unlocker::MfgRelease {
             url: mfg_unlocker::RELEASE.url,
             archive_sha256: &archive_sha256,

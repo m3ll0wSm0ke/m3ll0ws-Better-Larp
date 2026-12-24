@@ -1236,8 +1236,9 @@ impl AppState {
 
     fn start_mfg(&mut self) -> Result<()> {
         let (root, http) = (self.root.clone(), self.http.clone());
-        self.start("Downloading the DLSS frame generation mod (MB)", move |progress| {
-            core::extras::get_mfg(&root, &*http, &progress)?;
+        self.start_watched("Downloading the DLSS frame generation mod", http, move |net| {
+            net.stage(updater::UpdateStage::Downloading, "Frame generation mod");
+            core::extras::get_mfg(&root, net)?;
             Ok(Job::MfgUnlocker)
         })
     }
@@ -1287,8 +1288,9 @@ impl AppState {
         self.nr_tries += 1;
         self.nr_next = Some(now + Duration::from_secs(60));
         let (root, http, hw) = (self.root.clone(), self.http.clone(), self.hw.clone());
-        if let Err(e) = self.start("Downloading the DLSS 5 file (MB of 184)", move |progress| {
-            core::extras::get_nr(&root, &hw, &*http, &progress)?;
+        if let Err(e) = self.start_watched("Downloading the DLSS 5 file", http, move |net| {
+            net.stage(updater::UpdateStage::Downloading, "DLSS 5 file");
+            core::extras::get_nr(&root, &hw, net, &|done, all| net.count(done, Some(all)))?;
             Ok(Job::Dlss5)
         }) {
             self.log(&format!("DLSS 5 file: {e:#}"));
@@ -2120,7 +2122,8 @@ impl AppState {
             stage: updater::UpdateStage::Checking,
             bytes_done: 0,
             bytes_total: None,
-            detail: "Preparing update…".into(),
+            detail: format!("{label}…"),
+            ..Default::default()
         }));
         let p = upd_prog.clone();
         self.task = Some(Task {
@@ -2130,6 +2133,15 @@ impl AppState {
             worker: std::thread::Builder::new().spawn(move || work(p))?,
         });
         Ok(())
+    }
+    /// A job with downloads: they fill the load bar.
+    fn start_watched(
+        &mut self,
+        label: &'static str,
+        http: Http,
+        work: impl FnOnce(&updater::Watched) -> Result<Job> + Send + 'static,
+    ) -> Result<()> {
+        self.start_update(label, move |progress| work(&updater::Watched { http, progress }))
     }
     fn background_jobs(&mut self) {
         if self.probe.as_ref().is_some_and(|p| p.is_finished()) {
@@ -2779,15 +2791,17 @@ impl AppState {
 
     fn download_mfg_unlocker(
         &mut self,
-        download: impl FnOnce() -> Result<mfg_unlocker::DownloadedUnlocker> + Send + 'static,
+        http: Http,
+        download: impl FnOnce(&updater::Watched) -> Result<mfg_unlocker::DownloadedUnlocker> + Send + 'static,
     ) -> Result<()> {
         ensure!(
             self.mfg_controls_visible(),
             "MFG Unlocker setup is unavailable"
         );
         self.require_settings_writer()?;
-        self.start("Downloading MFG-Unlocker 1.7.3", move |_| {
-            Ok(Job::MfgDownloaded(download()?))
+        self.start_watched("Downloading MFG-Unlocker 1.7.3", http, move |net| {
+            net.stage(updater::UpdateStage::Downloading, "MFG-Unlocker");
+            Ok(Job::MfgDownloaded(download(net)?))
         })
     }
 
@@ -3369,14 +3383,9 @@ impl AppState {
                     .is_some_and(|rel| cur_ver.as_deref() != Some(rel.version.as_str()));
                 if !self.mod_inv.vise_installed() || has_newer {
                     launch::ensure_idle(&root)?;
-                    self.start("Installing VISE", move |p| {
+                    self.start_watched("Installing VISE", http, move |net| {
                         launch::ensure_idle(&root)?;
-                        Ok(Job::ViseInstalled(mods::vise::install_vise_online(
-                            &root,
-                            &cfg,
-                            &*http,
-                            Some(&p),
-                        )?))
+                        Ok(Job::ViseInstalled(mods::vise::install_vise_online(&root, &cfg, net, &|stage| net.stage(stage, "VISE"))?))
                     })?;
                 } else {
                     self.start("Checking VISE release", move |_| {
@@ -3805,9 +3814,7 @@ impl AppState {
             HOME_DLC_EDITION | HOME_DLC_PACK if self.writable() => {
                 self.toggle_home_dlc(id)?
             }
-            MFG_DOWNLOAD => self.download_mfg_unlocker(|| {
-                mfg_unlocker::RELEASE.download(&updater::WinHttpClient)
-            })?,
+            MFG_DOWNLOAD => self.download_mfg_unlocker(Arc::new(updater::WinHttpClient), |net| mfg_unlocker::RELEASE.download(net))?,
             MFG_INSTALL => {
                 ensure!(!self.busy(), "Wait for the current operation");
                 ensure!(
