@@ -538,6 +538,8 @@ pub struct AppState {
     pub(crate) saving_power: bool,
     pub(crate) slow_glass: bool,
     pub(crate) in_front: bool,
+    /// The window is on screen (not minimized), in front or not.
+    pub(crate) shown: bool,
     /// The preset shown on the right of its page, better ray tracing as chosen for it, and its list of differences.
     preset_shown: Option<usize>,
     preset_rays: Option<bool>,
@@ -814,6 +816,7 @@ impl AppState {
             saving_power: false,
             slow_glass: false,
             in_front: true,
+            shown: true,
             preset_shown: None,
             preset_rays: None,
             preset_compare: false,

@@ -91,7 +91,7 @@ impl Holiday {
     /// Snow and fireworks over the page; whether it is moving (the caller asks for the next frame in 33 ms).
     pub fn paint(&mut self, p: &mut Painter, w: f32, h: f32, now: f64, moving: bool) -> bool {
         let local = self.clock.unwrap_or_else(Local::now);
-        // Once a year: at twelve if the launcher is open and in front, else the first time it is in front after.
+        // Once a year: at twelve if the launcher is open, else the first time it is on screen after.
         if local.new_year() && moving && self.show.is_none() {
             let file = self.seen_file.clone();
             let seen = *self.seen.get_or_insert_with(|| {
@@ -113,15 +113,14 @@ impl Holiday {
             self.last = None;
             return false;
         }
-        // The animation's own clock stands still while the launcher is behind another window.
+        // The animation's own clock stands still while the launcher is minimized (or with reduced motion).
         if moving && let Some(last) = self.last {
             self.t += (now - last).clamp(0., 0.1);
         }
         self.last = Some(now);
         let t = self.t;
-        if moving {
-            snow(p, w, h, t);
-        }
+        // Still while minimized or with reduced motion, but always there.
+        snow(p, w, h, t);
         if let Some((from, year)) = show {
             fireworks(p, w, h, now - from, year, moving);
             return true;

@@ -3300,11 +3300,18 @@ fn the_holiday_look_follows_the_date() -> Result<()> {
     click(&mut a, NAV + 9)?; // Multiplayer
     frame(&mut a)?;
     shot(&a, "holiday_multiplayer.png")?;
-    // Behind another window: drawn, but still.
+    // Behind another window: still moving (owner, 2026-12-24).
     a.in_front = false;
     frame(&mut a)?;
-    assert!(!a.holiday_live);
+    assert!(a.holiday_live, "behind another window: still moving");
     a.in_front = true;
+    // Minimized: the snow and lights are still drawn, standing still.
+    a.shown = false;
+    let before = a.packet.quads().len();
+    frame(&mut a)?;
+    assert!(!a.holiday_live, "minimized: still");
+    assert!(a.packet.quads().len() + 50 >= before, "snow still drawn while still");
+    a.shown = true;
     // New Year's Eve, then twelve: the fireworks.
     a.goto(Page::Home);
     a.holiday.clock = Some(Local { year: 2026, month: 12, day: 31, hour: 23, minute: 59, second: 58 });
