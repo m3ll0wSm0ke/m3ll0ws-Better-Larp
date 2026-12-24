@@ -31,9 +31,15 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("vicehook.dll", "0x000NULL/vicehook", ""),
     ("vicemenu.asi", "0x000NULL/vicehook", "ViceHook"),
     ("unbound.asi", "m3ll0wSm0ke/UNBOUND", ""),
-    ("mangomenu.asi", "Lorkydey/MangoMenu", ""),
+    // Better Larp's MangoMenu (am-not-a-dog's bridge and character creator) comes with each Better Larp release, as a
+    // file of its own: Lorkydey's has neither, so an update from there would take the creator away (2026-12-24).
+    ("mangomenu.asi", BETTER_LARP, ""),
     ("viper_asi.dll", "viper-community/viper", ""),
 ];
+
+const BETTER_LARP: &str = "m3ll0wSm0ke/m3ll0ws-Better-Larp";
+/// Homes known before, taken as the known one now (the player did not choose them: they were the default).
+const MOVED: &[(&str, &str)] = &[("mangomenu.asi", "Lorkydey/MangoMenu")];
 
 fn known(k: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
     KNOWN.iter().find(|(n, _, _)| *n == k)
@@ -94,7 +100,7 @@ impl Book {
         self.mods
             .get(&k)
             .map(|s| s.repo.clone())
-            .filter(|r| !r.is_empty())
+            .filter(|r| !r.is_empty() && !MOVED.iter().any(|(n, old)| *n == k && r.eq_ignore_ascii_case(old)))
             .or_else(|| known(&k).map(|(_, r, _)| (*r).to_owned()))
     }
     pub fn version(&self, mod_file: &Path) -> Option<&str> {
@@ -772,6 +778,24 @@ mod tests {
         assert_eq!(book.repo(Path::new("bin/mods/Other.asi")), None);
         book.set_repo(hook, "github.com/me/hook").unwrap();
         assert_eq!(book.repo(hook).as_deref(), Some("me/hook"));
+    }
+
+    #[test]
+    fn mangomenu_comes_from_better_larp_even_where_lorkydeys_was_kept() {
+        let mango = Path::new("bin/mods/MangoMenu.asi");
+        let mut book = Book::default();
+        assert_eq!(book.repo(mango).as_deref(), Some(BETTER_LARP));
+        // a book from before, holding the old default home
+        book.mods.insert("mangomenu.asi".into(), Source { repo: "Lorkydey/MangoMenu".into(), version: Some("1.1.0-beta.24".into()), ..Default::default() });
+        assert_eq!(book.repo(mango).as_deref(), Some(BETTER_LARP));
+        assert!(is_newer(book.version(mango), "1.20.2"), "the first Better Larp MangoMenu replaces Lorkydey's");
+        // one the player links on purpose stays theirs
+        book.set_repo(mango, "github.com/someone/MangoFork").unwrap();
+        assert_eq!(book.repo(mango).as_deref(), Some("someone/MangoFork"));
+        // the release's own MangoMenu.asi is chosen over the Better Larp zip
+        let json = release("v1.20.2", &[("Better-Larp-2.0.2.zip", b"z"), ("MangoMenu.asi", b"m"), ("mangomenu-character-creator.patch", b"p")]);
+        let latest = parse_latest(BETTER_LARP, "MangoMenu.asi", &json).unwrap();
+        assert_eq!((latest.asset.as_str(), latest.version.as_str()), ("MangoMenu.asi", "1.20.2"));
     }
 
     fn list(releases: &[(&str, bool, &[(&str, &[u8])])]) -> Vec<u8> {
