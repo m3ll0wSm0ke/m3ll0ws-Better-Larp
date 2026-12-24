@@ -487,6 +487,8 @@ pub struct AppState {
     down: Option<(u32, Part)>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
+    /// Where the pointer left the window: the light goes out there.
+    pointer_left: Option<(f32, f32)>,
     mode: InputMode,
     scroll: f32,
     scroll_max: f32,
@@ -777,6 +779,7 @@ impl AppState {
             down: None,
             hover: None,
             pointer: None,
+            pointer_left: None,
             mode: InputMode::Pointer,
             scroll: 0.,
             scroll_max: 0.,
@@ -4084,7 +4087,7 @@ impl AppState {
     }
     pub fn clear_pointer(&mut self, leave: bool) {
         if leave {
-            self.pointer = None;
+            self.pointer_left = self.pointer.take().or(self.pointer_left);
             if self.hover == Some(self.focus) {
                 self.focus = 0;
             }

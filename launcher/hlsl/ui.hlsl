@@ -14,6 +14,7 @@
 #define KIND_GLASS 3
 #define KIND_GLYPH 4
 #define KIND_SEGMENT 5
+#define KIND_LIGHT 6
 
 struct Quad
 {
@@ -267,6 +268,12 @@ float4 ps_ui(VSOut i) : SV_Target
         int2 texel = int2(q.uv.x & 0xffff, q.uv.x >> 16) + int2(floor(p - q.rect.xy));
         float a = pow(glyph_atlas.Load(int3(texel, 0)), text_gamma) * c0.a;
         o = float4(srgb_to_linear(c0.rgb) * a, a);
+    }
+    else if (kind == KIND_LIGHT)
+    {
+        // Light round a point (the pointer), only within the shape.
+        float2 at = (p - float2(q.uv.x & 0xffff, q.uv.x >> 16)) / max(q.param, 1.0);
+        o = premultiplied_linear(c0) * (cov * exp(-3.5 * dot(at, at)));
     }
     o *= opacity;
     return float4(o.rgb * output_scale, o.a);

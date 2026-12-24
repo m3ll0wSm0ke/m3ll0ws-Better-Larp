@@ -374,6 +374,12 @@ pub fn shade(q: &QuadInstance, inputs: &ShadeInputs, p: [f32; 2], d: f32, w: f32
     let o = match q.kind() {
         Kind::Solid | Kind::SparklineSeg => premultiplied_linear(c0).map(|v| v * cov),
         Kind::Gradient => premultiplied_linear(gradient_srgba(q, p)).map(|v| v * cov),
+        Kind::Light => {
+            let reach = q.param.max(1.0);
+            let (x, y) = ((p[0] - q.uv[0] as f32) / reach, (p[1] - q.uv[1] as f32) / reach);
+            let lit = cov * (-3.5 * (x * x + y * y)).exp();
+            premultiplied_linear(c0).map(|v| v * lit)
+        }
         Kind::Border => {
             let ring = saturate(cov - saturate(0.5 - (d + q.stroke) / w));
             let ring_c = premultiplied_linear(c0).map(|v| v * ring);
@@ -455,6 +461,33 @@ mod tests {
         assert_eq!(round_f16(0.1), 0.099_975_586);
         assert_eq!(round_f16(1e-6), 1.013_279e-6);
         assert_eq!(round_f16(70_000.0), f32::INFINITY);
+    }
+
+    #[test]
+    fn light_is_strongest_at_its_point_and_stays_inside_the_shape() {
+        let mut q = QuadInstance::zeroed();
+        q.kind = Kind::Light as u8;
+        q.rect = [10.0, 10.0, 210.0, 50.0];
+        q.radii = [pack_radius(20.0); 4];
+        q.uv = [60, 30, 0, 0];
+        q.param = 90.0;
+        q.opacity = 255;
+        q.color[0] = crate::theme::Rgba::hex(0xffffff).alpha(0.5).pack();
+        let clips = [[0.0, 0.0, 300.0, 300.0]];
+        let inputs = ShadeInputs {
+            params: UiParams::default(),
+            viewport: [300.0; 2],
+            blur_offset: 1.0,
+            clips: &clips,
+            atlas: &[],
+            atlas_size: 0,
+            glass_blur: None,
+        };
+        let at = |p: [f32; 2]| shade(&q, &inputs, p, primary_distance(&q, p), 1.0)[3];
+        assert!((at([60.0, 30.0]) - 128.0 / 255.0).abs() < 0.01);
+        assert!(at([60.0, 30.0]) > at([100.0, 30.0]) && at([100.0, 30.0]) > at([200.0, 30.0]));
+        assert_eq!(at([60.0, 5.0]), 0.0, "above the shape");
+        assert_eq!(at([11.0, 11.0]), 0.0, "in the cut corner");
     }
 
     #[test]
