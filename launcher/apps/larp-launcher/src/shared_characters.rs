@@ -154,7 +154,7 @@ mod tests {
         fs::write(&ini, own).unwrap();
         for allowed in [false, true] {
             let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-            let host = Host::start(&ann, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[], allowed).unwrap();
+            let host = Host::start(&ann, std::net::Ipv4Addr::LOCALHOST, port, "SECRETWORD", &[], allowed, false).unwrap();
             let start = std::time::Instant::now();
             while !host.status().online {
                 assert!(start.elapsed().as_secs() < 20, "the server never answered");

@@ -2077,6 +2077,9 @@ fn others_characters_are_asked_about_and_a_no_still_plays() -> Result<()> {
     assert!(!a.multi.prefs.allow_characters);
     click(&mut a, multiplayer::ALLOW)?;
     assert!(core::multiplayer::Prefs::load(&a.root).allow_characters);
+    assert!(!a.multi.prefs.new_parts, "off as shipped");
+    click(&mut a, multiplayer::FRESH)?;
+    assert!(core::multiplayer::Prefs::load(&a.root).new_parts);
     frame(&mut a)?;
     shot(&a, "multiplayer_switches.png")
 }
@@ -2161,7 +2164,7 @@ fn an_invite_link_fills_the_code_in() -> Result<()> {
 fn home_tabs_do_not_share_a_number_with_the_multiplayer_page() {
     // Owner 2026-12-20: What's new / System health took 88-89 once, and typing on Multiplayer went to the tab.
     for id in [NEWS_TAB, HEALTH_TAB] {
-        assert!(!(multiplayer::FIELD..=multiplayer::OPENS).contains(&id), "{id}");
+        assert!(!(multiplayer::FIELD..=multiplayer::FRESH).contains(&id), "{id}");
         assert!(!(multiplayer::MOD..=multiplayer::MOD_LAST).contains(&id), "{id}");
     }
 }

@@ -279,6 +279,17 @@ impl AppState {
         let under = Rect::new(left.x, left.bottom() + 14. + 122. - left.h, left.w, left.h);
         let on = self.multi.links;
         self.switch_row(p, OPENS, under, "Open invite links (better-larp://) with this launcher", on);
+        let under = Rect::new(right.x, under.y, right.w, under.h);
+        match self.multi.host.as_ref().map(|h| h.fresh) {
+            None => {
+                let on = self.multi.prefs.new_parts;
+                self.switch_row(p, FRESH, under, "New multiplayer, for everyone who joins you (still being tested)", on);
+            }
+            Some(on) => {
+                let said = if on { "New multiplayer is on in this game" } else { "New multiplayer is off in this game" };
+                label(p, said, right.x + 24., under.bottom() - 101., 15., SUB);
+            }
+        }
     }
     fn join_fields(&mut self, p: &mut Painter, left: Rect) {
         use super::multiplayer::*;
