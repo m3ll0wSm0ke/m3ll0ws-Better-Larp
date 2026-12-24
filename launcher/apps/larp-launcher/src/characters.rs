@@ -90,6 +90,27 @@ pub fn play_env(root: &Path) -> Vec<(&'static str, String)> {
     }
     vec![("VIMP_STREAM_DIR", stream_dir(root).to_string_lossy().into_owned()), ("VIMP_STREAM_REV", REVISION.into())]
 }
+/// The settings of a session (menu and client read them): where the characters' files are, and a list made for this game
+/// with this player's own and, when `others`, those taken in from other players. Nothing to say when there are none.
+pub fn session_env(root: &Path, others: bool) -> Result<Vec<(String, String)>> {
+    let playing = root.join("characters").join("playing");
+    if playing.exists() {
+        for e in fs::read_dir(&playing)?.flatten() {
+            fs::remove_file(e.path())?;
+        }
+    }
+    let now: Vec<_> = list(root).into_iter().filter(|c| c.whole && (others || c.from.is_empty())).collect();
+    if now.is_empty() {
+        return Ok(vec![]);
+    }
+    fs::create_dir_all(&playing)?;
+    for c in now {
+        let file = format!("{}.ini", c.id);
+        fs::copy(list_dir(root).join(&file), playing.join(&file))?;
+    }
+    let text = |p: PathBuf| p.to_string_lossy().into_owned();
+    Ok(vec![("VIMP_CHARACTERS_DIR".into(), text(stream_dir(root))), ("VIMP_CHARACTERS_LIST".into(), text(playing))])
+}
 fn is_id(s: &str) -> bool {
     s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -315,6 +336,25 @@ mod tests {
         for bad in ["", "..", "0a0b0c0d", "../../x", "ABCDEF01"] {
             assert!(delete(&root, bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn a_session_gets_others_characters_only_when_they_are_wanted() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        assert!(session_env(&root, true).unwrap().is_empty());
+        add(&root, &made(t.path(), "0a0b0c0d", 1), "0a0b0c0d", "Mine", &dyes(1), "", b"v").unwrap();
+        add(&root, &made(t.path(), "11112222", 1), "11112222", "Theirs", &dyes(1), "Ann", b"v").unwrap();
+        let names = |others: bool| {
+            let env = session_env(&root, others).unwrap();
+            assert_eq!(env[1].0, "VIMP_CHARACTERS_LIST");
+            let mut n: Vec<_> = fs::read_dir(&env[1].1).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(true), ["0a0b0c0d.ini", "11112222.ini"]);
+        assert_eq!(names(false), ["0a0b0c0d.ini"]);
+        delete(&root, "0a0b0c0d").unwrap();
+        assert!(session_env(&root, false).unwrap().is_empty());
     }
     #[test]
     fn half_an_upload_leaves_nothing() {
