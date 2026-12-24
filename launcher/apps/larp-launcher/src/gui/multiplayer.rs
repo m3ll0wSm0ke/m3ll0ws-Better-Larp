@@ -247,7 +247,7 @@ impl AppState {
             let mut notes = vec![];
             if let Err(e) = at.send(&mine) {
                 notes.push(match mine.as_str() {
-                    "" => format!("A character you left with this host before may still be there: {e:#}"),
+                    "" => format!("Could not take your old character off this host, so friends may still see it: {e:#}"),
                     _ => format!("Friends will not see your character: {e:#}"),
                 });
             }
