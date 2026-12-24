@@ -466,6 +466,7 @@ impl AppState {
             Page::Home => &[("A", "Play"), ("X", "What's new"), ("Y", "Change preset")],
             Page::Presets => &[("A", "Pick"), ("X", "Better ray tracing"), ("Y", "Compare"), ("B", "Back")],
             Page::Mods => &[("A", "Pick"), ("X", "Folder"), ("Y", "Add mods"), ("B", "Back")],
+            Page::Characters => &[("A", "Pick"), ("X", "Show friends"), ("Y", "Upload"), ("B", "Back")],
             Page::Achievements => &[("A", "Pick"), ("Y", "Import"), ("B", "Back")],
             page if page.list() => &[("A", "Change"), ("X", "Reset"), ("B", "Back")],
             _ => &[("A", "Pick"), ("B", "Back")],

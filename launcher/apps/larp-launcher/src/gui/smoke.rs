@@ -832,6 +832,20 @@ fn characters_page_lists_reports_and_deletes_with_two_presses() -> Result<()> {
     a.character_report = Some(Report { file: "my model.blend".into(), made: Some("My model".into()), notes: vec!["The file has scripts or texts in it. They were not run and are left out.".into()], ..Default::default() });
     a.scroll = 9999.;
     shot(&mut a, "ready")?;
+    // A controller: Y uploads, X on a row's button shows that one to friends and stops it again.
+    a.mode = InputMode::Gamepad;
+    a.focus = CHAR_DELETE + 1;
+    let one = a.characters[1].id.clone();
+    a.input(Input::Pad(16384))?;
+    ensure!(a.multi.prefs.character == one, "X shows the chosen row's character");
+    a.input(Input::Pad(16384))?;
+    ensure!(a.multi.prefs.character.is_empty(), "X again: none");
+    let had = a.blender.replace(larp_launcher::characters::Blender { exe: "blender.exe".into(), python: "python.exe".into(), version: (4, 2) });
+    ensure!(a.input(Input::Pad(32768))? == Action::PickCharacter, "Y uploads");
+    a.blender = had;
+    a.scroll = 0.;
+    shot(&mut a, "pad")?;
+    a.mode = InputMode::Pointer;
     a.blender = None;
     ensure!(a.activate(CHAR_UPLOAD, 1, None).is_err());
     ensure!(a.upload_character(root.join("x.blend")).is_err());
