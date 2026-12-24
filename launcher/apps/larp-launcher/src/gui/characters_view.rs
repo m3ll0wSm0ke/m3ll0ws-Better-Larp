@@ -111,6 +111,19 @@ impl AppState {
     pub(crate) fn test_plain(&mut self, plain: bool) {
         self.plain_windows = plain;
     }
+    fn figure_turns(&self) -> bool {
+        self.in_front && !self.reduced()
+    }
+    /// How long the window may wait for its next frame because of the character, in ms (none: nothing moves). It turns
+    /// about 60 times a second, also on a faster screen: more is not seen and only keeps the card busy.
+    pub(crate) fn figure_wait(&self) -> Option<u32> {
+        let f = self.figure.as_ref()?;
+        match f.state {
+            Look::Reading(_) => Some(50),
+            Look::Ready(_) if self.figure_turns() => Some((16. - (self.now() - f.last) * 1000.).clamp(0., 16.) as u32),
+            _ => None,
+        }
+    }
     /// The right pane while a character is looked at.
     fn figure_view(&mut self, p: &mut Painter, right: Rect) {
         let Some(mut f) = self.figure.take() else { return };
@@ -131,14 +144,12 @@ impl AppState {
         match &f.state {
             Look::Reading(_) => {
                 say(p, "Loading…", l, right.y + 74., 15.5, SUB);
-                self.animate = true;
             }
             Look::Ready(model) => {
                 let now = self.now();
-                if self.in_front && !self.reduced() {
+                if self.figure_turns() {
                     // (After a pause it goes on from where it was.)
                     f.turn = (f.turn + (now - f.last).clamp(0., 0.1) * TURNS) % std::f64::consts::TAU;
-                    self.animate = true;
                 }
                 f.last = now;
                 let shown = self.spring(FIGURE_IN, 0., 1., SPRING_GENTLE).clamp(0., 1.);
@@ -372,18 +383,19 @@ mod tests {
             frame(&mut a)?;
             let s = a.figure_shown.as_ref().context("shown")?;
             assert!(s.turn == STARTS as f32 && s.rect[0] >= 768. && s.rect[2] <= 1232. && s.rect[1] >= 180. && s.rect[3] <= 712., "{:?}", s.rect);
-            assert!(!a.animate);
+            assert!(!a.animate && a.figure_wait().is_none());
         }
         // It turns only while the launcher is in front.
         (a.smoke, a.os_reduce) = (false, false);
         a.figure.as_mut().unwrap().last -= 0.05;
         frame(&mut a)?;
         let turned = a.figure_shown.as_ref().unwrap().turn;
-        assert!(turned > STARTS as f32 && a.animate);
+        assert!(turned > STARTS as f32 && a.figure_wait().is_some_and(|ms| ms <= 16) && a.tick());
         a.in_front = false;
         a.figure.as_mut().unwrap().last -= 9.;
         frame(&mut a)?;
         assert_eq!(a.figure_shown.as_ref().unwrap().turn, turned);
+        assert!(a.figure_wait().is_none());
         a.goto(Page::Home);
         frame(&mut a)?;
         assert!(a.figure.is_none() && a.figure_shown.is_none());
