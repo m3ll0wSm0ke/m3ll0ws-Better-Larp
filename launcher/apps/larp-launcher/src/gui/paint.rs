@@ -443,6 +443,7 @@ impl AppState {
                 Page::Health => self.health_view(&mut p, x + slide, y),
                 Page::Look => self.look_view(&mut p, x + slide, y),
                 Page::Mods => self.paint_mods(&mut p, x + slide, y),
+                Page::Characters => self.characters_view(&mut p, x + slide, y),
                 Page::Tools => self.tools(&mut p, x + slide, y),
                 Page::Achievements => self.paint_achievements(&mut p, x + slide, y),
                 Page::Shader => self.shader(&mut p, x + slide, y),

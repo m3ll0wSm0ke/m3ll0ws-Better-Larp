@@ -920,7 +920,10 @@ pub fn prepare_solo(root: &Path, title: &Path) -> Result<Map<String, String>> {
     }
     let raw = fs::read(&file).context("The multiplayer mod is too old for the menu in story play")?;
     let _ = fs::remove_file(&file);
-    read_solo(&raw)
+    let mut env = read_solo(&raw)?;
+    // The player's own characters (story play only, from this PC's own list, never from the handoff).
+    env.extend(crate::characters::play_env(root).into_iter().map(|(k, v)| (k.to_owned(), v)));
+    Ok(env)
 }
 
 fn read_solo(raw: &[u8]) -> Result<Map<String, String>> {

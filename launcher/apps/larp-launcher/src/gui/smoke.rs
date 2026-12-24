@@ -773,3 +773,57 @@ fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn characters_page_lists_reports_and_deletes_with_two_presses() -> Result<()> {
+    use larp_launcher::characters::Report;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut a = fixture(root, None, root.join("art"))?;
+    let shots = std::env::var_os("LARP_TEST_SHOTS").map(PathBuf::from);
+    let shot = |a: &mut AppState, name: &str| -> Result<()> {
+        for (w, h) in [(1280, 800), (1024, 680)] {
+            a.paint(OutputSpec::new(w, h, 1))?;
+            a.soft_publish();
+            if let Some(d) = &shots {
+                larp_ui::soft::write_png(&a.software(), &d.join(format!("{name}-{w}.png")))?;
+            }
+            for hit in a.hits.iter().filter(|hit| hit.part != Part::Label && hit.slot & a.mask != 0) {
+                let (cx, cy) = (hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5);
+                let got = a.hits.test(cx, cy, a.displayed, a.mask);
+                ensure!(!hit.clip.contains(cx, cy) || got.is_some_and(|g| g.node == hit.node), "covered hit {} at {w}x{h}", hit.node);
+            }
+        }
+        Ok(())
+    };
+    a.goto(Page::Characters);
+    shot(&mut a, "empty")?;
+    let (list, files) = (root.join("bin/mods/MangoMenu/uploaded"), root.join("cache/stream/characters"));
+    fs::create_dir_all(&list)?;
+    fs::create_dir_all(&files)?;
+    for i in 0..9 {
+        let id = format!("0a0b0c0{i}");
+        for level in ["", "+hi", "+lo"].into_iter().filter(|_| i != 3) {
+            fs::write(files.join(format!("up_{id}_0{level}.zdd")), vec![0; 900_000])?;
+        }
+        fs::write(list.join(format!("{id}.ini")), format!("name=Test character {i}{}\npieces=1\n", if i == 1 { " with a name that is much too long to fit in the row it stands in, by far" } else { "" }))?;
+    }
+    a.refresh_characters();
+    ensure!(a.characters.len() == 9);
+    a.character_report = Some(Report { file: "my model.blend".into(), problems: vec!["These bones were not found: left lower arm, right hand. Names from Mixamo, Rigify, Unreal and the game itself are known.".into(), "The model is 1.00 m tall. Characters are grown-ups between 1.5 and 2.2 m: scale it and apply the scale (Ctrl+A).".into()], ..Default::default() });
+    shot(&mut a, "refused")?;
+    a.activate(CHAR_DELETE + 2, 1, None)?;
+    ensure!(a.characters.len() == 9, "one press must not delete");
+    shot(&mut a, "armed")?;
+    // (Drawing can take longer here than the four seconds the second press has.)
+    a.character_delete_arm = Some(("0a0b0c02".into(), Instant::now() + Duration::from_secs(60)));
+    a.activate(CHAR_DELETE + 2, 1, None)?;
+    ensure!(a.characters.len() == 8 && !list.join("0a0b0c02.ini").exists() && !files.join("up_0a0b0c02_0.zdd").exists());
+    a.character_report = Some(Report { file: "my model.blend".into(), made: Some("My model".into()), notes: vec!["The file has scripts or texts in it. They were not run and are left out.".into()], ..Default::default() });
+    a.scroll = 9999.;
+    shot(&mut a, "ready")?;
+    a.blender = None;
+    ensure!(a.activate(CHAR_UPLOAD, 1, None).is_err());
+    ensure!(a.upload_character(root.join("x.blend")).is_err());
+    Ok(())
+}

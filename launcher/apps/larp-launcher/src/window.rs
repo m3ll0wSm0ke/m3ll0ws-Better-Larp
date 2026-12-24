@@ -1009,6 +1009,17 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     a.install_mfg_unlocker_file(path)?;
                 }
             }
+            Action::PickCharacter => {
+                let filters = [COMDLG_FILTERSPEC {
+                    pszName: w!("Blender files (.blend)"),
+                    pszSpec: w!("*.blend"),
+                }];
+                let files = pick_files(hwnd, w!("Choose your character's Blender file"), false, &filters)
+                    .context("Could not open the file picker")?;
+                if let Some(file) = files.into_iter().next() {
+                    a.upload_character(file)?;
+                }
+            }
             Action::PickPresetImport => {
                 let filters = [
                     COMDLG_FILTERSPEC {
