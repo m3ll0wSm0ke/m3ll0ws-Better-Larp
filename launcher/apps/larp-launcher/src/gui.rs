@@ -485,6 +485,8 @@ pub struct AppState {
     page: Page,
     focus: u32,
     down: Option<(u32, Part)>,
+    /// The slider in hand (a setting's or the glass).
+    drag: Option<options::Drag>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
     /// Where the pointer left the window: the light goes out there.
@@ -777,6 +779,7 @@ impl AppState {
             page: Page::Home,
             focus: PLAY,
             down: None,
+            drag: None,
             hover: None,
             pointer: None,
             pointer_left: None,
@@ -1323,9 +1326,14 @@ impl AppState {
             "Downloading (MB)"
         };
         let version = entry.version.clone();
-        self.start(label, move |progress| {
+        self.start_update(label, move |progress| {
+            let mut watch = |stage, done, total| {
+                if let Ok(mut p) = progress.lock() {
+                    (p.stage, p.bytes_done, p.bytes_total) = (stage, done, total);
+                }
+            };
             Ok(Job::Updated(
-                versions::install(&root, &entry, &*http, &progress)?,
+                versions::install_watched(&root, &entry, &*http, &mut watch)?,
                 version,
             ))
         })
@@ -1442,7 +1450,10 @@ impl AppState {
                 }
                 if id.is_some() {
                     let note = std::mem::take(&mut self.note);
-                    self.toast(note, id);
+                    // The glass can be seen; no message needed.
+                    if note != options::GLASS_NOTE {
+                        self.toast(note, id);
+                    }
                 }
                 Ok(())
             }
@@ -1904,19 +1915,10 @@ impl AppState {
             Kind::Slider { min, max, step, .. } => {
                 let current = current.parse::<i64>().unwrap_or(min).clamp(min, max);
                 let value = match fraction {
-                    Some(f) => {
-                        min + ((max - min) as f64 * f64::from(f) / step as f64).round() as i64
-                            * step
-                    }
-                    None => current + i64::from(dir) * step,
-                }
-                .clamp(min, max);
-                let value = if row.key == "first_person_fov" && value == min {
-                    0
-                } else {
-                    value
+                    Some(f) => options::on_step(min, max, step, f),
+                    None => (current + i64::from(dir) * step).clamp(min, max),
                 };
-                self.set_row(i, &value.to_string())
+                self.set_row(i, &options::slider_text(row.key, value, min))
             }
             Kind::Text => {
                 self.typing = Some((i, current));
@@ -3419,7 +3421,7 @@ impl AppState {
             TOP_CHARACTERS => self.goto(Page::Characters),
             CHAR_UPLOAD => {
                 ensure!(self.writable(), "Close the game first");
-                ensure!(self.blender.is_some(), "Blender 4.2 or newer is needed to upload a model (blender.org)");
+                // The file picker always opens; Blender is looked for again once a file is chosen.
                 return Ok(Action::PickCharacter);
             }
             CHAR_BRING..=5071 => self.bring_character((id - CHAR_BRING) as usize)?,
@@ -4093,10 +4095,16 @@ impl AppState {
             }
             self.hover = None
         } else {
-            self.down = None
+            self.down = None;
+            if let Err(e) = self.drop_slider() {
+                self.toast(format!("{e:#}"), None);
+            }
         }
     }
     pub fn prepare_close(&mut self) {
+        if let Err(e) = self.drop_slider() {
+            self.log(&format!("Close: the slider's value was not kept: {e:#}"));
+        }
         if let Err(e) = self.commit_edits(false).and_then(|_| self.flush()) {
             self.log(&format!("Close: unsaved changes dropped: {e:#}"));
         }
@@ -4305,6 +4313,10 @@ impl AppState {
         let typing_id = self.typing.as_ref().map(|(i, _)| ROW + *i as u32);
         let key = match input {
             Input::Wheel(_) | Input::DropFiles(_) => return Ok(Action::None),
+            Input::Move(x, _) if self.drag.is_some() => {
+                self.drag_slider(x);
+                return Ok(Action::None);
+            }
             Input::Move(x, y) => {
                 self.hover = hit(x, y).map(|h| h.node);
                 if let Some(h) = hit(x, y) {
@@ -4314,7 +4326,18 @@ impl AppState {
             }
             Input::Down(x, y) => {
                 self.tip_closed = true;
-                self.down = hit(x, y).map(|h| (h.node, h.part));
+                let h = hit(x, y);
+                self.down = h.map(|h| (h.node, h.part));
+                if let Some(h) = h.filter(|h| h.part == Part::SliderTrack) {
+                    let (node, rect) = (h.node, h.rect);
+                    self.take_slider(node, rect, x)?;
+                }
+                return Ok(Action::None);
+            }
+            Input::Up(x, _) if self.drag.is_some() => {
+                self.down = None;
+                self.drag_slider(x);
+                self.drop_slider()?;
                 return Ok(Action::None);
             }
             Input::Up(x, y) => {
@@ -4337,7 +4360,8 @@ impl AppState {
                     return Ok(Action::None);
                 };
                 self.focus = h.node;
-                if h.part == Part::Label {
+                // A slider row's name only chooses it: the slider is dragged, or moved with the arrows.
+                if h.part == Part::Label || (h.part == Part::Row && self.is_slider(h.node)) {
                     return Ok(Action::None);
                 }
                 if h.node == SETTINGS_SEARCH {
@@ -4592,7 +4616,7 @@ impl AppState {
                     && ((ROW..TITLE).contains(&self.focus)
                         || matches!(
                             self.focus,
-                            ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION
+                            LOOK_TINT | ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION
                         )))
         {
             // Enter opens a list of choices; left and right step through it.
