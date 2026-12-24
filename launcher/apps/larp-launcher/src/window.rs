@@ -1107,11 +1107,23 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 copy(hwnd, &text)?;
                 a.toast("Copied · Send it only to friends".into(), None);
             }
+            Action::Benchmark(choice) => {
+                ensure!(!a.busy(), "Wait for the current operation");
+                a.preflight()?;
+                let root = a.root().to_path_buf();
+                core::benchmark::make_run(&root, None)?;
+                let hw = a.hw.clone();
+                let specs = core::benchmark::Specs::of(&hw, &core::brand::shown(env!("CARGO_PKG_VERSION")));
+                let start: core::benchmark::StartGame =
+                    Box::new(move |req, dir| handoff(&root, &hw, Some(req), Some(dir)).context(crate::GameStart));
+                a.bench.run = Some(core::benchmark::Run::start(a.root(), choice, specs, start));
+                a.bench.failed = None;
+            }
             Action::Play => {
                 let session = a.take_session();
                 ensure!(!a.busy(), "Wait for the current operation");
                 a.preflight()?;
-                let child = handoff(a.root(), &a.hw, session.as_ref()).context(crate::GameStart)?;
+                let child = handoff(a.root(), &a.hw, session.as_ref(), None).context(crate::GameStart)?;
                 a.begin_launch(Box::new(child));
             }
             Action::Restart(exe) => return Ok(Some(Action::Restart(exe))),
@@ -1422,11 +1434,15 @@ fn handoff(
     root: &Path,
     hw: &discover::Hardware,
     session: Option<&core::multiplayer::Request>,
+    benchmark: Option<&Path>,
 ) -> Result<std::process::Child> {
     use core::multiplayer::{MODS, NAME, PASSWORD, SERVER};
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    for k in [SERVER, NAME, PASSWORD, MODS] {
+    for k in [SERVER, NAME, PASSWORD, MODS, core::benchmark::ENV] {
         cmd.env_remove(k);
+    }
+    if let Some(dir) = benchmark {
+        cmd.env(core::benchmark::ENV, dir);
     }
     if let Some(s) = session {
         cmd.envs(s.env());

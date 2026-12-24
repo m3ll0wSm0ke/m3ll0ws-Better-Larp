@@ -783,6 +783,17 @@ impl Run {
         matches!(self.phase(), Phase::Done(_) | Phase::Failed(..))
     }
 
+    /// A run that only shows `phase` (the tab's tests and pictures): no game, no server.
+    #[doc(hidden)]
+    pub fn showing(choice: Choice, phase: Phase) -> Run {
+        Run {
+            phase: std::sync::Arc::new(std::sync::Mutex::new(phase)),
+            stop: Default::default(),
+            choice,
+            started: Instant::now() - Duration::from_secs(200),
+        }
+    }
+
     /// Starts a run on its own thread.
     pub fn start(root: &Path, choice: Choice, specs: Specs, start_game: StartGame) -> Run {
         let phase = std::sync::Arc::new(std::sync::Mutex::new(Phase::Starting { prewarm: None }));
