@@ -3748,7 +3748,8 @@ fn the_benchmark_tab_fits_and_starts_the_chosen_test() -> Result<()> {
             output: Some((1920, 1080)),
             render: Some((1114, 626)),
         },
-        parts: vec![lap(29.4, "ride"), lap(29.7, "ride"), lap(29.5, "ride"), lap(27.1, "story"), lap(26.0, "story"), lap(27.8, "story")],
+        parts: vec![lap(29.4, "ride"), lap(29.7, "ride"), lap(29.5, "ride"), lap(28.7, "look"), lap(27.1, "story"), lap(26.0, "story"), lap(27.8, "story")],
+        arrested: 0,
         cut: None,
     };
     a.bench.run = Some(Run::showing(Choice::Full, Phase::Done(Box::new(results.clone()))));
