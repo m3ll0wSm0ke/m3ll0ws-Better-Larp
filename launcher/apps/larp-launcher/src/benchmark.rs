@@ -70,13 +70,26 @@ impl Part {
 pub const RIDE_SECONDS: u32 = 83;
 const DRIVE: Part = Part { scene: "ride", seconds: Some(RIDE_SECONDS), measured: true };
 const WARM: Part = Part { scene: "ride", seconds: Some(RIDE_SECONDS), measured: false };
+/// The drive with the camera turned to where the road goes, and all the way round four times.
+const LOOK: Part = Part { scene: "look", seconds: Some(RIDE_SECONDS), measured: true };
 const FIGHT: Part = Part { scene: "story", seconds: Some(60), measured: true };
 const SHORT: Part = Part { scene: "story", seconds: Some(25), measured: false };
 
 pub fn parts(choice: Choice) -> Vec<Part> {
     let mut p = vec![WARM, DRIVE, DRIVE, DRIVE];
+    if let Some(n) = std::env::var("BENCH_LAPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        p = vec![WARM];
+        p.extend(vec![DRIVE; n]);
+    }
+    let looks = std::env::var("BENCH_LOOK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+    p.extend(vec![LOOK; looks]);
     if choice == Choice::Full {
         p.extend([SHORT, FIGHT, FIGHT, FIGHT]);
+        if let Some(n) = std::env::var("BENCH_FIGHTS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            p = vec![LOOK; if std::env::var_os("BENCH_LOOK").is_some() { looks } else { 0 }];
+            p.push(SHORT);
+            p.extend(vec![FIGHT; n]);
+        }
     }
     p
 }
@@ -128,7 +141,8 @@ impl Times {
 
 fn guess(p: &Part) -> f64 {
     // The street loads for about 10 s before each part.
-    12. + p.seconds.map_or(84., f64::from)
+    // (A fight has up to 30 s at three stars first.)
+    12. + p.seconds.map_or(84., f64::from) + if p.fight() { 20. } else { 0. }
 }
 
 /// "3 min 20 s", "45 s".
@@ -353,6 +367,9 @@ pub struct Results {
     pub choice: Choice,
     pub specs: Specs,
     pub parts: Vec<Measured>,
+    /// Fights that ended in an arrest: the rest of their minute was a quiet police station, so they don't count.
+    #[serde(default)]
+    pub arrested: usize,
     /// It did not get to the end: why (a crash keeps what finished).
     pub cut: Option<String>,
 }
@@ -360,6 +377,9 @@ pub struct Results {
 impl Results {
     pub fn drives(&self) -> Vec<&Measured> {
         self.parts.iter().filter(|m| m.scene == "ride").collect()
+    }
+    pub fn looks(&self) -> Vec<&Measured> {
+        self.parts.iter().filter(|m| m.scene == "look").collect()
     }
     pub fn fights(&self) -> Vec<&Measured> {
         self.parts.iter().filter(|m| m.scene == "story").collect()
@@ -398,6 +418,12 @@ impl Results {
                 if apart { " (more than 3% apart)" } else { "" }
             );
         }
+        if let Some((m, _)) = middle(&self.looks()) {
+            t += &format!(
+                "Drive, looking around: {:.1} fps, 1% low {:.1} ms, frames over 50 ms {}, longest {:.0} ms\n",
+                m.stats.fps, m.stats.low1_ms, m.stats.over50, m.stats.worst_ms
+            );
+        }
         let fights = self.fights();
         if !fights.is_empty() {
             let lo = fights.iter().map(|f| f.stats.fps).fold(f64::MAX, f64::min);
@@ -412,6 +438,9 @@ impl Results {
                 worst,
                 median(&draws).map_or("unknown".into(), |d| d.to_string())
             );
+        }
+        if self.arrested > 0 {
+            t += &format!("Police fights left out (the player was arrested): {}\n", self.arrested);
         }
         if let Some(why) = &self.cut {
             t += &format!("Not finished: {why}\n");
@@ -443,7 +472,11 @@ pub fn make_run(root: &Path, player_data: Option<&Path>) -> Result<PathBuf> {
     for (rel, text) in SCENES {
         let p = res.join(rel);
         std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(p, text)?;
+        // BENCH_SCENES: a folder whose files are taken before the built-in ones (trying out a scene).
+        match std::env::var_os("BENCH_SCENES").and_then(|d| std::fs::read(Path::new(&d).join(rel)).ok()) {
+            Some(own) => std::fs::write(p, own)?,
+            None => std::fs::write(p, text)?,
+        }
     }
     std::fs::write(dir.join("server").join("server.cfg"), SERVER_CFG)?;
     let data = dir.join("data");
@@ -729,10 +762,16 @@ impl Tail {
 /// What a line of the client log says for the run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Said {
+    /// The fight's player was arrested and taken away.
+    Arrested,
+    /// The first officers are down and it goes to six stars: measured from here.
+    Fight,
     Ready,
     Start(String),
     End(String),
     Failed(String),
+    /// Steps for the scripted controller ("stick r 0.5 0; trigger l 1"): the fight is played with it.
+    Pad(String),
     Other,
 }
 
@@ -742,6 +781,15 @@ pub fn said(line: &str) -> Said {
     }
     let Some(i) = line.find("bench: ") else { return Said::Other };
     let rest = &line[i + 7..];
+    if let Some(steps) = rest.strip_prefix("pad: ") {
+        return Said::Pad(steps.trim().into());
+    }
+    if line[i..].starts_with("bench: story: ARRESTED") {
+        return Said::Arrested;
+    }
+    if line[i..].trim_end() == "bench: story fight" {
+        return Said::Fight;
+    }
     let mut w = rest.split_whitespace();
     match (w.next(), w.next()) {
         (Some(scene), Some("start")) => Said::Start(scene.into()),
@@ -885,6 +933,9 @@ impl Server {
             _job,
         })
     }
+    fn ended(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
     fn say(&mut self, line: &str) -> Result<()> {
         use std::io::Write;
         let input = self.child.stdin.as_mut().context("the server's console")?;
@@ -901,13 +952,40 @@ impl Drop for Server {
     }
 }
 
+/// A port free for both of the server's sockets: the players' (UDP) and the files' (TCP). Another program's UDP
+/// port is free for TCP.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .ok()
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port())
-        .filter(|p| *p != 0)
+    (0..50)
+        .filter_map(|_| {
+            let tcp = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+            let port = tcp.local_addr().ok()?.port();
+            both_free(port, tcp).then_some(port)
+        })
+        .next()
         .unwrap_or(7799)
+}
+
+/// Whether `port`, held for TCP by `_tcp`, is free for UDP too.
+fn both_free(port: u16, _tcp: std::net::TcpListener) -> bool {
+    std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// The benchmark's server, up, and its port. One that ends at once (its port taken since) is started again on another.
+fn start_server(root: &Path, dir: &Path, password: &str) -> Result<(Server, u16)> {
+    for _ in 0..5 {
+        let port = free_port();
+        let mut server = Server::start(root, dir, port, password)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        if !server.ended() {
+            return Ok((server, port));
+        }
+    }
+    bail!("The benchmark's server did not start: {}", last_line(&dir.join("server.log")))
+}
+
+fn last_line(log: &Path) -> String {
+    let text = std::fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it said nothing").trim().to_owned()
 }
 
 fn password() -> String {
@@ -958,6 +1036,15 @@ impl EqIgnore for Path {
     }
 }
 
+/// Hands steps to the engine's scripted controller (`LARP_INPUT_SCRIPT_LIVE`).
+fn pad(input: &Path, steps: &str) {
+    use std::io::Write;
+    let text: String = steps.split(';').map(|s| format!("0s {}\n", s.trim())).collect();
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(input) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
 fn run(
     root: &Path,
     choice: Choice,
@@ -971,9 +1058,8 @@ fn run(
     let began = Instant::now();
     let dir = root.join("benchmark").join("run");
     ensure!(dir.is_dir(), "The run's folder was not made");
-    let (port, password) = (free_port(), password());
-    let mut server = Server::start(root, &dir, port, &password)?;
-    std::thread::sleep(Duration::from_millis(1500));
+    let password = password();
+    let (mut server, port) = start_server(root, &dir, &password)?;
     let mut tail = Tail::new(root.join("mods").join(format!("vimp-{NAME}.log")));
     let req = crate::multiplayer::Request {
         server: format!("127.0.0.1:{port}"),
@@ -998,6 +1084,10 @@ fn run(
         }
         if gone(&mut game) {
             bail!("The game closed before the benchmark could start. See logs\\play.log.err.");
+        }
+        if server.ended() {
+            close_game(&mut game, last.hwnd);
+            bail!("The benchmark's server closed: {}", last_line(&dir.join("server.log")));
         }
         if began.elapsed() > Duration::from_secs(60 * 60) {
             close_game(&mut game, last.hwnd);
@@ -1039,6 +1129,7 @@ fn run(
             None => format!("go {}", part.scene),
         })?;
         let (mut from, mut to) = (None, None);
+        let mut arrested = false;
         let mut watch = Watch::default();
         let mut busy = None;
         #[cfg(windows)]
@@ -1063,6 +1154,10 @@ fn run(
                 match said(&l) {
                     Said::Start(s) if s == part.scene => from = Some(now_ms()),
                     Said::End(s) if s == part.scene && from.is_some() => to = Some(now_ms()),
+                    Said::Pad(steps) => pad(&input, &steps),
+                    Said::Arrested => arrested = true,
+                    // Measured from here: how long the three stars took is different each time.
+                    Said::Fight => (from, watch) = (Some(now_ms()), Watch::default()),
                     Said::Failed(why) => {
                         close_game(&mut game, last.hwnd);
                         bail!("The scene did not run: {why}");
@@ -1085,8 +1180,10 @@ fn run(
                     watch.card_busy.push(b);
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
+            // (The fight and the look steer by what they see: their steps are passed on at once.)
+            std::thread::sleep(Duration::from_millis(if part.scene == "ride" { 200 } else { 15 }));
         }
+        pad(&input, "stick l 0 0; stick r 0 0; trigger l 0; trigger r 0");
         drop(busy);
         times.parts.insert(part.key(), asked.elapsed().as_secs_f64());
         if part.measured {
@@ -1101,7 +1198,11 @@ fn run(
                 results.specs.output = watch.output;
                 results.specs.render = watch.render;
             }
-            results.parts.push(Measured { scene: part.scene.into(), stats, watch });
+            if arrested {
+                results.arrested += 1;
+            } else {
+                results.parts.push(Measured { scene: part.scene.into(), stats, watch });
+            }
         }
     }
     times.start = Some(ready);
@@ -1172,6 +1273,9 @@ mod tests {
         assert_eq!(said("[20:49:15.300 s378.173] [larpbench] bench: ride end"), Said::End("ride".into()));
         assert_eq!(said("[..] [larpbench] bench: ride: path done"), Said::Other);
         assert_eq!(said("[..] [larpbench] bench: story failed: x"), Said::Failed("story".into()));
+        assert_eq!(said("[..] [larpbench] bench: story: ARRESTED at 31 s"), Said::Arrested);
+        assert_eq!(said("[..] [larpbench] bench: story fight"), Said::Fight);
+        assert_eq!(said("[..] [larpbench] bench: pad: stick r 0.5 0; trigger l 1"), Said::Pad("stick r 0.5 0; trigger l 1".into()));
     }
 
     #[test]
@@ -1192,9 +1296,9 @@ mod tests {
         for part in &p {
             t.parts.insert(part.key(), 95.);
         }
-        assert_eq!(t.length(&p), (90. + 4. * 95. + 15., true));
+        assert_eq!(t.length(&p), (90. + 5. * 95. + 15., true));
         assert!(!t.length(&parts(Choice::Full)).1, "the fight never ran here");
-        assert_eq!(t.left(&p, 2), 2. * 95. + 15.);
+        assert_eq!(t.left(&p, 2), 3. * 95. + 15.);
     }
 
     #[test]
@@ -1243,6 +1347,19 @@ mod tests {
     }
 
     #[test]
+    fn a_port_another_program_has_for_udp_is_not_taken() {
+        let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        // (Unless a third program has it for TCP.)
+        if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            assert!(!both_free(port, tcp));
+        }
+        let port = free_port();
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
+
+    #[test]
     fn the_shared_text_has_specs_settings_and_numbers_only() {
         let r = Results {
             choice: Choice::Full,
@@ -1259,13 +1376,16 @@ mod tests {
                 output: Some((1920, 1080)),
                 render: Some((1114, 626)),
             },
-            parts: vec![lap(29.0), lap(29.5), lap(29.2), Measured { scene: "story".into(), stats: Stats { fps: 26.2, low1_ms: 54., ..Default::default() }, watch: Watch { draws: vec![6200, 6300], ..Default::default() } }],
+            parts: vec![lap(29.0), lap(29.5), lap(29.2), Measured { scene: "look".into(), stats: Stats { fps: 28.4, ..Default::default() }, ..Default::default() }, Measured { scene: "story".into(), stats: Stats { fps: 26.2, low1_ms: 54., ..Default::default() }, watch: Watch { draws: vec![6200, 6300], ..Default::default() } }],
+            arrested: 1,
             cut: None,
         };
         let t = r.text();
         assert!(t.contains("Drive (middle of 3 laps): 29.2 fps"), "{t}");
         assert!(t.contains("Police fight (1 x 60 s): 26.2 to 26.2 fps"), "{t}");
         assert!(t.contains("6300 draws per frame") || t.contains("6200 draws per frame"), "{t}");
+        assert!(t.contains("Drive, looking around: 28.4 fps"), "{t}");
+        assert!(t.contains("left out (the player was arrested): 1"), "{t}");
         assert!(t.contains("output 1920x1080"), "{t}");
         for personal in ["C:\\", "E:\\", "Users", "@"] {
             assert!(!t.contains(personal), "nothing personal: {personal} in {t}");
