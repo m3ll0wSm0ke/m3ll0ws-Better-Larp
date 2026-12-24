@@ -193,31 +193,70 @@ impl AppState {
         let k = self.cfg.ui.glass_tint.min(100) as f32 / 50. - 1.;
         if k < 0. { tint * (1. + k * 0.45) } else { tint + (0.94 - tint).max(0.) * k }
     }
+    /// How strongly `id` is lit: softly up under the pointer, more under a press, softly out again. What was never
+    /// lit, or has gone out, keeps no spring.
+    fn glow(&mut self, id: u32, hot: bool) -> f32 {
+        let held = id != 0 && self.down.is_some_and(|(d, _)| d == id);
+        let to = if held { 0.26 } else if hot { 0.13 } else { 0. };
+        let key = GLASS_GLOW + id;
+        if to == 0. && !self.springs.contains_key(&key) {
+            return 0.;
+        }
+        let moving = self.animate;
+        let glow = self.spring(key, 0., to, SPRING_GENTLE).max(0.);
+        if (glow - to).abs() < 0.002 {
+            // Nobody sees the rest of the way: no more frames for it.
+            self.animate = moving;
+            if to == 0. {
+                self.springs.remove(&key);
+                return 0.;
+            }
+        }
+        glow
+    }
+    /// Where the light on a piece (px) is, and how far it reaches: the pointer (or where it left the window); with keys
+    /// or a controller the piece's own middle.
+    pub(super) fn glow_at(&self, px: Rect, s: f32) -> [f32; 3] {
+        match self.pointer.or(self.pointer_left) {
+            Some((x, y)) if self.mode == InputMode::Pointer => [x, y, 90. * s],
+            _ => [px.x + px.w * 0.5, px.y + px.h * 0.4, px.w * 0.6],
+        }
+    }
+    /// The light that follows the pointer, on whatever can be pressed. Paint it over the piece's fill and under its words.
+    pub(super) fn light(&mut self, p: &mut Painter, id: u32, r: Rect, radius: f32) {
+        self.light_if(p, id, self.highlighted(id), r, radius, false);
+    }
+    /// The same, lit while `hot`; `bright` on a strong fill, where a faint light would not show.
+    pub(super) fn light_if(&mut self, p: &mut Painter, id: u32, hot: bool, r: Rect, radius: f32, bright: bool) {
+        let glow = self.glow(id, hot);
+        if glow < 0.002 {
+            return;
+        }
+        let [x, y, reach] = self.glow_at(p.px(r), p.s);
+        let c = if bright { WHITE.alpha((glow * 3.).min(0.75)) } else { veil(glow * 1.35) };
+        p.light(r, c, radius, [x, y], reach);
+    }
     /// A piece of glass on the picture. Never one on another: what lies on it is a plain fill.
     pub(super) fn pane(&mut self, p: &mut Painter, id: u32, r: Rect, radius: f32, tint: f32, fill: Option<[Rgba; 3]>) {
         let hot = id != 0 && self.highlighted(id);
         let held = id != 0 && self.down.is_some_and(|(d, _)| d == id);
-        let (mut r, mut glow) = (r, 0.);
+        let mut r = r;
         if id != 0 {
-            // Sinks a little under a press, and lights up under the pointer.
+            // Sinks a little under a press.
             let by = self.spring(GLASS_PRESS + id, 0., if held { 0.02 } else { 0. }, SPRING_SNAP);
             r = r.inset(r.w * by * 0.5, r.h * by * 0.5);
-            let to = if held { 0.26 } else if hot { 0.13 } else { 0. };
-            glow = self.spring(GLASS_GLOW + id, 0., to, SPRING_GENTLE);
         }
         if self.level() == Level::Solid || self.scene.pieces.len() >= MAX_PIECES {
             match fill {
                 Some(stops) => p.gradient(r, stops, 90., radius),
-                None => p.rect(r, if hot { Rgba::hex(0x342e4b) } else { PANEL.with_alpha(244) }, radius),
+                None => p.rect(r, PANEL.with_alpha(244), radius),
             }
+            self.light_if(p, id, hot, r, radius, fill.is_some());
             p.border(r, if fill.is_some() { veil(0.35) } else { LINE }, 1., radius, None);
             return;
         }
         let px = p.px(r);
-        let at = match self.pointer {
-            Some((x, y)) if self.mode == InputMode::Pointer => [x, y, 90. * p.s],
-            _ => [px.x + px.w * 0.5, px.y + px.h * 0.4, px.w * 0.6],
-        };
+        let (glow, at) = (self.glow(id, hot), self.glow_at(px, p.s));
         let rgb = |c: Rgba| {
             let v = c.pack();
             [0, 8, 16].map(|shift| (v >> shift & 255) as f32 / 255.)
@@ -234,9 +273,9 @@ impl AppState {
         });
     }
     /// A plain, see-through fill inside a panel.
-    pub(super) fn fill(&self, p: &mut Painter, id: u32, r: Rect, radius: f32) {
-        let hot = id != 0 && self.highlighted(id);
-        p.rect(r, veil(if hot { 0.17 } else { 0.085 }), radius);
+    pub(super) fn fill(&mut self, p: &mut Painter, id: u32, r: Rect, radius: f32) {
+        p.rect(r, veil(0.085), radius);
+        self.light(p, id, r, radius);
     }
     /// The one strong button of a screen, on the picture or in a panel.
     pub(super) fn main_button(&mut self, p: &mut Painter, id: u32, r: Rect, s: &str, on_picture: bool) {
@@ -246,6 +285,7 @@ impl AppState {
         } else {
             p.gradient(r, GRAD, 90., radius);
             let hot = self.highlighted(id);
+            self.light_if(p, id, hot, r, radius, true);
             p.border(r, veil(if hot { 0.8 } else { 0.4 }), 1.2, radius, None);
         }
         let size = if r.h >= 58. { 20. } else { 17.5 };
@@ -409,9 +449,7 @@ impl AppState {
         }
         for (i, ((t, id, _), r)) in TOP.into_iter().zip(spots).enumerate() {
             let on = self.page.top() == Some(i);
-            if !on && self.highlighted(id) {
-                p.rect(r, veil(0.09), 17.);
-            }
+            self.light(p, id, r, 17.);
             let c = if on { WHITE } else { WHITE.alpha(0.9) };
             p.text_center(t, r.x + r.w * 0.5, r.y + 17. + size * 0.36, tx(size, true), c);
             p.hit(id, Part::Button, r);
@@ -421,9 +459,10 @@ impl AppState {
         self.pane(p, 0, right, 23., 0.30, None);
         let (light, words) = self.health_words();
         let area = Rect::new(right.x + 6., right.y + 6., 102., 34.);
-        if self.highlighted(TOP_HEALTH) || self.page == Page::Health {
+        if self.page == Page::Health {
             p.rect(area, veil(0.13), 17.);
         }
+        self.light(p, TOP_HEALTH, area, 17.);
         p.rect(Rect::new(right.x + 15., right.y + 18.5, 9., 9.), light, 4.5);
         say(p, &words, right.x + 30., right.y + 28.5, 15., WHITE);
         p.hit(TOP_HEALTH, Part::Button, area);
@@ -431,9 +470,10 @@ impl AppState {
         p.rect(Rect::new(right.x + 113., right.y + 11., 1., 24.), veil(0.25), 0.);
         for (id, at, sign, on) in [(TOP_SEARCH, 119., Icon::Search, false), (NAV + 8, 161., Icon::Wrench, self.page.is_tools())] {
             let r = Rect::new(right.x + at, right.y + 5., 38., 36.);
-            if on || self.highlighted(id) {
-                p.rect(r, veil(if on { 0.2 } else { 0.11 }), 18.);
+            if on {
+                p.rect(r, veil(0.2), 18.);
             }
+            self.light(p, id, r, 18.);
             icon(p, sign, r.x + 19., r.y + 18., WHITE);
             p.hit(id, Part::Button, r);
             self.ring(p, id, r, 18.);
@@ -511,9 +551,7 @@ impl AppState {
         let pause = Rect::new(r.right() - 70., r.y + 4., 32., 32.);
         let next = Rect::new(r.right() - 38., r.y + 4., 32., 32.);
         for (id, b) in [(SLIDE_PAUSE, pause), (SLIDE_NEXT, next)] {
-            if self.highlighted(id) {
-                p.rect(b, veil(0.16), 16.);
-            }
+            self.light(p, id, b, 16.);
             p.hit(id, Part::Button, b);
             self.ring(p, id, b, 16.);
         }

@@ -150,7 +150,8 @@ impl AppState {
         let bar = Rect::new(r.x + 14., r.y + 14., r.w - 28., 42.);
         let asked = !self.settings_search.is_empty();
         p.rect(bar, BASE.alpha(0.5), 21.);
-        let edge = if self.search_focused { CYAN } else { veil(if self.highlighted(SETTINGS_SEARCH) { 0.35 } else { 0.18 }) };
+        self.light(p, SETTINGS_SEARCH, bar, 21.);
+        let edge = if self.search_focused { CYAN } else { veil(0.18) };
         p.border(bar, edge, if self.search_focused { 1.8 } else { 1. }, 21., None);
         icon(p, Icon::Search, bar.x + 21., bar.y + 21., WHITE.alpha(0.85));
         let (text, c) = if self.search_focused {
@@ -170,9 +171,7 @@ impl AppState {
         self.ring(p, SETTINGS_SEARCH, bar, 21.);
         if asked {
             let clear = Rect::new(bar.right() - 37., bar.y + 5., 32., 32.);
-            if self.highlighted(SETTINGS_SEARCH_CLEAR) {
-                p.rect(clear, veil(0.16), 16.);
-            }
+            self.light(p, SETTINGS_SEARCH_CLEAR, clear, 16.);
             p.text_center("×", clear.x + 16., clear.y + 22., tx(18., true), WHITE);
             p.hit(SETTINGS_SEARCH_CLEAR, Part::Button, clear);
             self.ring(p, SETTINGS_SEARCH_CLEAR, clear, 16.);
@@ -185,9 +184,10 @@ impl AppState {
             let b = Rect::new(r.x + 12., r.y + 70. + n as f32 * 49., r.w - 24., 45.);
             let raw = id == RAW_PAGE;
             let on = self.page == page && raw == self.on_raw() && !asked;
-            if on || self.highlighted(id) {
-                p.rect(b, veil(if on { 0.22 } else { 0.1 }), 14.);
+            if on {
+                p.rect(b, veil(0.22), 14.);
             }
+            self.light(p, id, b, 14.);
             icon(p, sign, b.x + 25., b.y + 22.5, WHITE);
             p.text(name, b.x + 47., b.y + 28., tx(16., on), WHITE, false);
             if self.changed_on(page, raw) > 0 {
@@ -318,9 +318,7 @@ impl AppState {
         let n = self.changed_on(self.page, self.on_raw());
         if n > 0 && self.writable() {
             let b = Rect::new(right - 122., r.y + 18., 122., 38.);
-            if self.highlighted(PAGE_RESET) {
-                p.rect(b, veil(0.13), 19.);
-            }
+            self.light(p, PAGE_RESET, b, 19.);
             icon(p, Icon::Undo, b.x + 20., b.y + 19., WHITE);
             strong(p, "Reset page", b.x + 36., b.y + 24.5, 15.5, WHITE);
             p.hit(PAGE_RESET, Part::Button, b);
@@ -350,7 +348,8 @@ impl AppState {
     }
     fn list_option(&mut self, p: &mut Painter, x: f32, top: f32, id: u32, name: &str, selected: bool) {
         let r = Rect::new(x + ROWS_X + ROWS_W - 340., top + 2., 340., CHOICE_H - 4.);
-        p.rect(r, if selected { CYAN.alpha(0.22) } else { veil(if self.highlighted(id) { 0.2 } else { 0.1 }) }, 12.);
+        p.rect(r, if selected { CYAN.alpha(0.22) } else { veil(0.1) }, 12.);
+        self.light(p, id, r, 12.);
         let name = cut(p, name, r.w - 60., tx(15.5, selected));
         p.text(&name, r.x + 18., r.y + 22.5, tx(15.5, selected), WHITE, false);
         if selected {
@@ -392,9 +391,7 @@ impl AppState {
         let (l, right) = (x + ROWS_X, x + ROWS_X + ROWS_W);
         let enabled = self.enabled(i);
         let lit = self.highlighted(id) || (0..8).any(|j| self.highlighted(SEGMENT + i as u32 * 8 + j)) || self.highlighted(ROW_RESET + i as u32);
-        if lit {
-            p.rect(r.inset(0., 1.5), veil(0.11), 14.);
-        }
+        self.light_if(p, id, lit, r.inset(0., 1.5), 14., false);
         p.rect(Rect::new(l, r.bottom() - 0.5, ROWS_W, 1.), veil(0.13), 0.);
         let a = if enabled { 1. } else { 0.5 };
         let mid = r.y + ROW_H * 0.5;
@@ -424,9 +421,7 @@ impl AppState {
         if self.is_changed(i) {
             p.rect(Rect::new(end + 13., mid - 3.5, 8., 8.), CYAN, 4.);
             let b = Rect::new(end + 28., mid - 15., 30., 30.);
-            if self.highlighted(ROW_RESET + i as u32) {
-                p.rect(b, veil(0.18), 15.);
-            }
+            self.light(p, ROW_RESET + i as u32, b, 15.);
             icon(p, Icon::Undo, b.x + 15., b.y + 15., WHITE.alpha(0.9));
             p.hit(ROW_RESET + i as u32, Part::Button, b);
             end = b.right();
@@ -517,8 +512,8 @@ impl AppState {
             let on = value.eq_ignore_ascii_case(&now);
             if on {
                 p.rect(b, WHITE.alpha(0.95), 14.);
-            } else if self.highlighted(id) {
-                p.rect(b, veil(0.16), 14.);
+            } else {
+                self.light(p, id, b, 14.);
             }
             p.text_center(label, b.x + w * 0.5, mid + 5., tx(15., on), if on { DARK } else { WHITE });
             p.hit(id, Part::Button, b);
@@ -590,6 +585,10 @@ impl AppState {
             self.ring(p, id, row, 14.);
             top += ROW_H;
         }
+        // Lit with any of its choices, as a setting's row is.
+        let first = SEGMENT_LOOK + (LOOK_SECONDS - LOOK_TINT) * 8;
+        let lit = (0..4).any(|j| self.highlighted(first + j));
+        self.light_if(p, LOOK_SECONDS, lit, Rect::new(l - 12., top + 1.5, ROWS_W + 24., ROW_H - 3.), 14., false);
         let row = self.look_row(p, 0, l, top, "Seconds for each picture", "");
         self.look_steps(p, LOOK_SECONDS, &[("8", 8), ("12", 12), ("20", 20), ("30", 30)], ui.slide_seconds, right, row.y + ROW_H * 0.5);
         top += ROW_H;
@@ -614,11 +613,9 @@ impl AppState {
         p.hit(LOOK_TIPS, Part::Toggle, row);
         self.ring(p, LOOK_TIPS, row, 14.);
     }
-    fn look_row(&self, p: &mut Painter, id: u32, l: f32, top: f32, name: &str, note: &str) -> Rect {
+    fn look_row(&mut self, p: &mut Painter, id: u32, l: f32, top: f32, name: &str, note: &str) -> Rect {
         let r = Rect::new(l - 12., top, ROWS_W + 24., ROW_H);
-        if id != 0 && self.highlighted(id) {
-            p.rect(r.inset(0., 1.5), veil(0.11), 14.);
-        }
+        self.light(p, id, r.inset(0., 1.5), 14.);
         p.rect(Rect::new(l, r.bottom() - 0.5, ROWS_W, 1.), veil(0.13), 0.);
         say(p, name, l, top + ROW_H * 0.5 + 6., 16.5, WHITE);
         if !note.is_empty() {
@@ -638,8 +635,8 @@ impl AppState {
             let on = *value == now;
             if on {
                 p.rect(b, WHITE.alpha(0.95), 14.);
-            } else if self.highlighted(id) {
-                p.rect(b, veil(0.16), 14.);
+            } else {
+                self.light(p, id, b, 14.);
             }
             p.text_center(name, b.x + w * 0.5, mid + 5., tx(15., on), if on { DARK } else { WHITE });
             p.hit(id, Part::Button, b);

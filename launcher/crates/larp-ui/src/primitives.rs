@@ -12,6 +12,8 @@ pub enum Kind {
     Glass = 3,
     Glyph = 4,
     SparklineSeg = 5,
+    /// Light round a point (`uv[0]`, `uv[1]` px, reach `param` px), only within the rounded rectangle.
+    Light = 6,
 }
 
 #[repr(u8)]
@@ -58,6 +60,7 @@ impl QuadInstance {
             2 => Kind::Border,
             3 => Kind::Glass,
             4 => Kind::Glyph,
+            6 => Kind::Light,
             _ => Kind::SparklineSeg,
         }
     }
