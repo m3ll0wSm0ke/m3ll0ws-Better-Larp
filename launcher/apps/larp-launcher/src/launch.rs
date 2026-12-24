@@ -1339,7 +1339,9 @@ pub(crate) fn play_session(
             let data = dir.join("data");
             fs::create_dir_all(&data)?;
             if let Some(from) = vars.get("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
-                crate::benchmark::profile_only(Path::new(from), &data)?;
+                if crate::benchmark::profile_only(Path::new(from), &data)? == 0 {
+                    return Err(crate::benchmark::no_story(&dir));
+                }
             }
             vars.insert("LARP_DATA_DIR".into(), data.display().to_string());
         }

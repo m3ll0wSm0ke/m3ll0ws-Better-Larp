@@ -535,6 +535,16 @@ pub fn profile_only(from: &Path, to: &Path) -> Result<usize> {
     Ok(n)
 }
 
+/// Why a run cannot start, written by the game's starter (a program of its own) for the page.
+const WHY: &str = "why.txt";
+
+/// Without a profile the game stops at its legal and privacy screens. Those are the player's to answer, not ours.
+pub fn no_story(run: &Path) -> anyhow::Error {
+    let why = "Start the story once first and answer the game's first questions. The benchmark cannot do that for you.";
+    let _ = std::fs::write(run.join(WHY), why);
+    anyhow::anyhow!(why)
+}
+
 /// The run's settings: the player's, with the Series S preset over them, never under 720p, the frame log and the
 /// status block on. Never saved over the player's own file: the run writes it to its folder.
 pub fn settings(mut cfg: larp_settings::lmb_config::LmbConfig, presets: &[larp_settings_core::presets::Preset], dir: &Path) -> Result<larp_settings::lmb_config::LmbConfig> {
@@ -1083,6 +1093,9 @@ fn run(
             bail!("Stopped");
         }
         if gone(&mut game) {
+            if let Ok(why) = std::fs::read_to_string(dir.join(WHY)) {
+                bail!("{why}");
+            }
             bail!("The game closed before the benchmark could start. See logs\\play.log.err.");
         }
         if server.ended() {
@@ -1317,6 +1330,11 @@ mod tests {
         assert!(got.join("SettingsProfileSettings~3").join("v1").is_file(), "past the game's first screens");
         assert!(!got.join("SARC0000~2").exists(), "no saves");
         assert!(!to.join("7952987A").join("achievements.json").exists());
+        // Never played: nothing to take, and the page is told why it cannot start.
+        let none = d.path().join("none");
+        assert_eq!(profile_only(&none, &to).unwrap(), 0);
+        let said = no_story(d.path()).to_string();
+        assert_eq!(std::fs::read_to_string(d.path().join(WHY)).unwrap(), said);
     }
 
     #[test]
