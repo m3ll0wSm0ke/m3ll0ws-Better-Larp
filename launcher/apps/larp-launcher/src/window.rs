@@ -1318,6 +1318,12 @@ fn interact(root: &Path) -> Result<()> {
                 v.app.in_front = active;
                 dirty = true;
             }
+            // On screen (not minimized): the holiday look keeps moving behind other windows too (owner, 2026-12-24).
+            let shown = !IsIconic(hwnd).as_bool();
+            if v.app.shown != shown {
+                v.app.shown = shown;
+                dirty = true;
+            }
             // The game takes the pads while it starts and runs: the launcher lets go of them then.
             pads.want(active && !v.exit.closing() && !v.app.launch_hides());
             if active && now >= next_pad && !v.exit.closing() {
