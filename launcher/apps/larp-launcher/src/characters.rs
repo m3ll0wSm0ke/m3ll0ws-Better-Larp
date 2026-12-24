@@ -90,6 +90,12 @@ pub fn play_env(root: &Path) -> Vec<(&'static str, String)> {
     }
     vec![("VIMP_STREAM_DIR", stream_dir(root).to_string_lossy().into_owned()), ("VIMP_STREAM_REV", REVISION.into())]
 }
+impl Character {
+    /// Whether it may go to friends: this player's own, whole, and made since characters can travel.
+    pub fn can_travel(&self, root: &Path) -> bool {
+        self.from.is_empty() && self.whole && travel_file(root, &self.id).is_file()
+    }
+}
 /// The settings of a session (menu and client read them): where the characters' files are, and a list made for this game
 /// with this player's own and, when `others`, those taken in from other players. Nothing to say when there are none.
 pub fn session_env(root: &Path, others: bool) -> Result<Vec<(String, String)>> {
@@ -241,7 +247,6 @@ pub fn upload(root: &Path, game_dir: &Path, file: &Path, step: &dyn Fn(usize)) -
     report.made = Some(said.name);
     Ok(report)
 }
-/// Moves the finished files in. The line in the list comes last: without it there is no character.
 /// Another player's character: checked whole, built from this PC's own game and put into the menu's list. Nothing of it
 /// is kept when any of that fails. The player was asked before it was downloaded.
 pub fn receive(root: &Path, game_dir: &Path, file: &[u8], player: &str) -> Result<String> {
@@ -261,6 +266,7 @@ pub fn receive(root: &Path, game_dir: &Path, file: &[u8], player: &str) -> Resul
     Ok(id)
 }
 
+/// Moves the finished files in. The line in the list comes last: without it there is no character.
 fn add(root: &Path, made: &Path, id: &str, name: &str, dyes: &[String], from: &str, travels: &[u8]) -> Result<()> {
     let pieces = dyes.len();
     let (to, line) = (stream_dir(root), list_dir(root).join(format!("{id}.ini")));

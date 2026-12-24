@@ -240,8 +240,8 @@ impl AppState {
             label(p, why, r.x + 24., r.y + 70., 15., SUB);
             return;
         }
-        let left = Rect::new(x + 48., y + 180., 580., 420.);
-        let right = Rect::new(x + 652., y + 180., 580., 420.);
+        let left = Rect::new(x + 48., y + 180., 580., 472.);
+        let right = Rect::new(x + 652., y + 180., 580., 472.);
         self.pane(p, 0, left, 26., 0.55, None);
         self.pane(p, 0, right, 26., 0.55, None);
         let bottom = |r: Rect, x: f32, w: f32| Rect::new(r.x + x, r.bottom() - 76., w, 52.);
@@ -266,6 +266,20 @@ impl AppState {
             p.wrap(care, left.x + 24., left.y + 290., 532., ty(15.), AMBER);
             self.button(p, ACCEPT, bottom(left, 24., 336.), "Get the mods and join", true);
             self.button(p, DECLINE, bottom(left, 376., 180.), "Cancel", false);
+        } else if let Some(people) = self.multi.people.as_ref().map(|f| self.strangers(f)) {
+            label(p, "Players here have their own characters", left.x + 24., left.y + 40., 21., WHITE);
+            for (i, t) in people.iter().take(6).enumerate() {
+                let line = format!("{} from {}, {:.1} MB", t.name, t.player, (t.size as f64 / 1048576.).max(0.1));
+                let line = fit(p, &line, 532., 17.);
+                label(p, &line, left.x + 24., left.y + 80. + i as f32 * 26., 17., WHITE);
+            }
+            let all = people.iter().map(|t| t.size).sum::<u64>() as f64 / 1048576.;
+            let more = if people.len() > 6 { format!("And {} more. ", people.len() - 6) } else { String::new() };
+            label(p, &format!("{more}{:.1} MB to download in all.", all.max(0.1)), left.x + 24., left.y + 246., 16., SUB);
+            let what = "They are 3D models, not programs, and are checked before the game gets them. Models can look like anything: get them only if you trust these players. Without them you play just the same and see these players in ordinary clothes.";
+            p.wrap(what, left.x + 24., left.y + 276., 532., ty(15.), SUB);
+            self.button(p, SKIP, bottom(left, 24., 300.), "No, just play", true);
+            self.button(p, TAKE, bottom(left, 340., 216.), "Get them and play", false);
         } else {
             self.join_fields(p, left);
         }
@@ -301,11 +315,21 @@ impl AppState {
             p.hit(id, Part::Button, field);
             self.mark(p, id, field);
         }
+        let see = !self.multi.prefs.others_off;
+        self.switch_row(p, SEE, left, "See other players' own characters (you are asked first)", see);
         let join = Rect::new(left.x + 24., left.bottom() - 76., 532., 52.);
         match self.multi.joining() {
             Some(doing) => self.button(p, JOIN, join, &doing, false),
             None => self.button(p, JOIN, join, "Join game", !self.multi.hosting()),
         }
+    }
+    /// A switch with its words, above a pane's bottom buttons.
+    fn switch_row(&mut self, p: &mut Painter, id: u32, pane: Rect, words: &str, on: bool) {
+        let row = Rect::new(pane.x + 24., pane.bottom() - 122., 532., 32.);
+        self.toggle(p, id, row.x, row.y, on);
+        label(p, words, row.x + 66., row.y + 21., 15., if on { WHITE } else { SUB });
+        p.hit(id, Part::Button, row);
+        self.mark(p, id, row);
     }
     fn host_panel(&mut self, p: &mut Painter, right: Rect) {
         use super::multiplayer::*;
@@ -334,6 +358,8 @@ impl AppState {
                 p.hit(id, Part::Button, row);
                 self.mark(p, id, row);
             }
+            let allow = self.multi.prefs.allow_characters;
+            self.switch_row(p, ALLOW, right, "Let players bring their own characters (3D models)", allow);
             self.button(p, HOST, bottom(right, 24., 532.), "Start hosting", false);
             return;
         };
@@ -376,7 +402,11 @@ impl AppState {
         label(p, &format!("Password  {password}"), right.x + 24., right.y + 270., 15., SUB);
         label(p, &mods, right.x + 24., right.y + 294., 15., SUB);
         label(p, keep, right.x + 24., right.y + 318., 15., SUB);
-        self.button(p, OWN, bottom(right, 24., 336.), "Play on my server", true);
+        let brings = self.multi.host.as_ref().is_some_and(|h| h.characters);
+        let own = if brings { "Players may bring their own characters." } else { "Players' own characters are off." };
+        label(p, own, right.x + 24., right.y + 342., 15., SUB);
+        let play = self.multi.joining().map_or("Play on my server", |_| "Getting ready…");
+        self.button(p, OWN, bottom(right, 24., 336.), play, true);
         self.button(p, HOST, bottom(right, 376., 180.), "Stop hosting", false);
     }
     pub(super) fn back(&mut self, p: &mut Painter, x: f32, y: f32, title: &str) {

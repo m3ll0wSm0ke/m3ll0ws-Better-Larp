@@ -1,5 +1,6 @@
 //! The Multiplayer page: join a friend, host a game.
 use super::*;
+use larp_launcher::shared_characters;
 use larp_launcher::multiplayer::{self as session, Code, Host, Mods, Prefs, Request, Visit};
 use std::{
     sync::{Arc, Mutex},
@@ -15,6 +16,10 @@ pub(super) const INVITE_LAST: u32 = 947;
 pub(super) const CODE: u32 = 948;
 pub(super) const ACCEPT: u32 = 949;
 pub(super) const DECLINE: u32 = 950;
+pub(super) const SEE: u32 = 951; // other players' characters, on or off
+pub(super) const ALLOW: u32 = 952; // hosting: players may bring theirs, on or off
+pub(super) const TAKE: u32 = 953;
+pub(super) const SKIP: u32 = 954;
 pub(super) const MOD: u32 = 960; // the player's mods, on or off
 pub(super) const MOD_LAST: u32 = MOD + 5;
 
@@ -26,10 +31,21 @@ const PASSWORD: usize = 2;
 pub(super) struct Found {
     pub request: Request,
     pub visit: Visit,
+    /// Nothing is left to do for the players' characters.
+    pub ready: bool,
+    /// What went wrong without being a reason not to play.
+    pub notes: Vec<String>,
+}
+impl Found {
+    pub fn new(request: Request, visit: Visit) -> Self {
+        Self { request, visit, ready: false, notes: vec![] }
+    }
 }
 
 /// Looking for a friend's game, or downloading its mods, in the background.
 struct Job {
+    /// What it is getting.
+    what: &'static str,
     worker: JoinHandle<Result<Found>>,
     /// Bytes done and to fetch, once a download runs.
     progress: Arc<Mutex<Option<(u64, u64)>>>,
@@ -40,6 +56,8 @@ pub(super) struct Multi {
     job: Option<Job>,
     /// The friend's game has mods this player has not said yes to.
     pub offer: Option<Found>,
+    /// Players in the friend's game have characters this PC does not have.
+    pub people: Option<Found>,
     list: Option<JoinHandle<Vec<String>>>,
     pub mods: Vec<String>,
     pub prefs: Prefs,
@@ -71,7 +89,7 @@ impl Multi {
         let mb = |b: u64| b as f64 / 1048576.;
         Some(match *job.progress.lock().unwrap_or_else(|e| e.into_inner()) {
             None => "Looking for the game…  (press to cancel)".into(),
-            Some((done, all)) => format!("Getting the mods… {:.1} of {:.1} MB", mb(done), mb(all)),
+            Some((done, all)) => format!("Getting the {}… {:.1} of {:.1} MB", job.what, mb(done), mb(all)),
         })
     }
     pub fn mod_on(&self, name: &str) -> bool {
@@ -136,7 +154,7 @@ impl AppState {
         self.multi.prefs.address = f[ADDRESS].clone();
         self.save_session_prefs();
     }
-    fn save_session_prefs(&mut self) {
+    pub(super) fn save_session_prefs(&mut self) {
         if session::installed(&self.root)
             && let Err(e) = self.multi.prefs.save(&self.root)
         {
@@ -159,11 +177,21 @@ impl AppState {
         self.found(found?)
     }
     pub(super) fn found(&mut self, found: Found) -> Result<Action> {
-        let shared = &found.visit.shared;
-        if shared.set.is_empty() {
+        if found.ready {
+            for n in &found.notes {
+                self.log(n);
+            }
+            if let Some(n) = found.notes.first() {
+                self.toast(n.clone(), None);
+            }
             let request = found.request;
             drop(found.visit); // its connection goes before the game makes its own
             return self.start_session(request);
+        }
+        let shared = &found.visit.shared;
+        // On the player's own server the mods are this PC's.
+        if shared.set.is_empty() || matches!(found.request.mods, Mods::Own(_)) {
+            return self.meet(found);
         }
         if !self.multi.prefs.trusted.contains(&shared.set) {
             self.multi.offer = Some(found);
@@ -171,24 +199,62 @@ impl AppState {
         }
         if shared.missing > 0 {
             let root = self.root.clone();
-            self.work(move |progress| {
+            self.work("mods", move |progress| {
                 let say = |done, all| *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, all));
                 say(0, found.visit.shared.missing);
                 found.visit.fetch(&root, say)?;
-                let Found { request, mut visit } = found;
-                visit.shared.missing = 0;
-                Ok(Found { request, visit })
+                let mut found = found;
+                found.visit.shared.missing = 0;
+                Ok(found)
             });
             return Ok(Action::None);
         }
         let request = Request { mods: Mods::Host(shared.set.clone()), ..found.request };
-        drop(found.visit);
-        self.start_session(request)
+        self.meet(Found { request, ..found })
     }
-    fn work(&mut self, f: impl FnOnce(&Mutex<Option<(u64, u64)>>) -> Result<Found> + Send + 'static) {
+    /// The other players' characters this PC does not have, unless the player wants none.
+    pub(super) fn strangers(&self, found: &Found) -> Vec<shared_characters::Theirs> {
+        match &found.visit.characters {
+            Some(all) if !self.multi.prefs.others_off => shared_characters::missing(&self.root, all),
+            _ => vec![],
+        }
+    }
+    /// The mods are settled: now the players' own characters. Asked before any comes here; a no still plays.
+    fn meet(&mut self, found: Found) -> Result<Action> {
+        if self.strangers(&found).is_empty() {
+            return self.exchange(found, vec![]);
+        }
+        self.multi.people = Some(found);
+        Ok(Action::None)
+    }
+    /// Sends this player's character and takes in `want`. No failure of either keeps the player out.
+    fn exchange(&mut self, mut found: Found, want: Vec<shared_characters::Theirs>) -> Result<Action> {
+        found.ready = true;
+        if found.visit.characters.is_none() {
+            return self.found(found);
+        }
+        let (root, mine) = (self.root.clone(), self.multi.prefs.character.clone());
+        let game = PathBuf::from(self.cfg.meta.game_dir.trim());
+        self.work("characters", move |progress| {
+            let say = |done, all| *progress.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, all));
+            let at = found.visit.at(&root, &found.request);
+            let mut notes = vec![];
+            if let Err(e) = at.send(&mine) {
+                notes.push(match mine.as_str() {
+                    "" => format!("A character you left with this host before may still be there: {e:#}"),
+                    _ => format!("Friends will not see your character: {e:#}"),
+                });
+            }
+            notes.extend(at.take(&game, &want, say));
+            found.notes = notes;
+            Ok(found)
+        });
+        Ok(Action::None)
+    }
+    fn work(&mut self, what: &'static str, f: impl FnOnce(&Mutex<Option<(u64, u64)>>) -> Result<Found> + Send + 'static) {
         let progress = Arc::new(Mutex::new(None));
         let shared = progress.clone();
-        self.multi.job = Some(Job { worker: std::thread::spawn(move || f(&shared)), progress });
+        self.multi.job = Some(Job { what, worker: std::thread::spawn(move || f(&shared)), progress });
     }
     /// Whether the key was for the open field.
     pub(super) fn session_key(&mut self, key: u32) -> bool {
@@ -237,10 +303,25 @@ impl AppState {
                 let request = Request::new(&address, &name, &password)?;
                 self.can_join()?;
                 let root = self.root.clone();
-                self.work(move |_| {
+                self.work("mods", move |_| {
                     let visit = Visit::start(&root, &request)?;
-                    Ok(Found { request, visit })
+                    Ok(Found::new(request, visit))
                 });
+                Ok(Action::None)
+            }
+            TAKE | SKIP => {
+                let found = self.multi.people.take().context("Nothing to accept")?;
+                let want = if id == TAKE { self.strangers(&found) } else { vec![] };
+                self.exchange(found, want)
+            }
+            SEE | ALLOW => {
+                let p = &mut self.multi.prefs;
+                if id == SEE {
+                    p.others_off = !p.others_off;
+                } else {
+                    p.allow_characters = !p.allow_characters;
+                }
+                self.save_session_prefs();
                 Ok(Action::None)
             }
             ACCEPT => {
@@ -270,7 +351,20 @@ impl AppState {
                 ensure!(h.status().online, "The server is still starting");
                 let r = Request::new(&format!("127.0.0.1:{}", h.port), &name, &h.password)?;
                 let mods = Mods::Own(self.multi.prefs.mods_off.clone());
-                self.start_session(Request { mods, ..r })
+                let (request, meets) = (Request { mods, ..r }, h.characters);
+                if !meets {
+                    return self.start_session(request);
+                }
+                if self.multi.job.take().is_some() {
+                    return Ok(Action::None); // Again while it looks: cancel.
+                }
+                self.can_join()?;
+                let root = self.root.clone();
+                self.work("characters", move |_| {
+                    let visit = Visit::start(&root, &request)?;
+                    Ok(Found::new(request, visit))
+                });
+                Ok(Action::None)
             }
             HOST if self.multi.hosting() => {
                 self.multi.host = None;
@@ -286,7 +380,7 @@ impl AppState {
                 let off = self.multi.prefs.mods_off.clone();
                 // The server's password comes from this PC's join code, so the code is all a friend needs.
                 let password = session::code_password(&session::own_code(&self.root)?);
-                let mut host = Host::start(&self.root, on, session::PORT, &password, &off)?;
+                let mut host = Host::start(&self.root, on, session::PORT, &password, &off, self.multi.prefs.allow_characters)?;
                 if let Err(why) = &host.mods {
                     self.log(&format!("Friends will not get this PC's mods: {why}"));
                 }
