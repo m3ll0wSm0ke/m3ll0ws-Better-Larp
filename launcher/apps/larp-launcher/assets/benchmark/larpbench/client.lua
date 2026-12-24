@@ -122,7 +122,37 @@ local lastCar
 -- The drive's part ends when the drive does (about 83 s), not after a fixed time.
 local rideDone = false
 scenes.crash = function(ped) scenes.ride(ped, nil, true) end
-scenes.ride = function(ped, _, crashing)
+-- The same ride with the camera turned as a player turns it: to where the road goes next, and four times all the way round.
+-- (Its angle is where it stands behind the car; the launcher hands the "bench: pad: ..." lines to the scripted controller.)
+scenes.look = function(ped) LASTS.ride = LASTS.look scenes.ride(ped, nil, false, true) end
+local ROUND = { 12.0, 32.0, 52.0, 70.0 }
+local function looker()
+    local rx, round, turned, last, off, frames = 0.0, 1, nil, nil, 0.0, 0
+    local function stick(v)
+        v = math.floor(v * 10 + 0.5) / 10
+        if v ~= rx then rx = v log(('pad: stick r %.1f 0'):format(v)) end
+    end
+    return function(t, c, ax, ay)
+        local cam = GetGameplayCamCoord()
+        local at = math.deg(math.atan(-(c.x - cam.x), c.y - cam.y))
+        local by = last and (at - last + 180.0) % 360.0 - 180.0 or 0.0
+        last = at
+        if ROUND[round] and t >= ROUND[round] then
+            if not turned then turned = 0.0 log(('ride: looks all the way round at %.0f s'):format(t)) end
+            turned = turned + by
+            stick(1.0)
+            if math.abs(turned) >= 350.0 or t > ROUND[round] + 9.0 then
+                log(('ride: turned %.0f degrees by %.1f s'):format(turned, t))
+                round, turned = round + 1, nil
+            end
+            return
+        end
+        local err = (math.deg(math.atan(-(ax - c.x), ay - c.y)) - at + 180.0) % 360.0 - 180.0
+        off, frames = off + math.abs(err), frames + 1
+        stick(math.abs(err) < 5.0 and 0.0 or (err > 0 and -1.0 or 1.0) * math.max(0.3, math.min(1.0, math.abs(err) / 40.0)))
+    end, function() stick(0.0) log(('ride: camera %.0f degrees from the road ahead on average'):format(off / math.max(1, frames))) end
+end
+scenes.ride = function(ped, _, crashing, looking)
     rideDone = false
     if lastCar then pcall(DeleteEntity, lastCar) lastCar = nil Wait(500) end
     local n = #PATH
@@ -181,6 +211,7 @@ scenes.ride = function(ped, _, crashing)
     log(('ride: path %.0f m, %d s, %.0f m reached, top %.0f km/h'):format(len, #T // 50, T[#T][1], top * 3.6))
     CreateThread(function()
         local t0, i, turn, said, shot = GetGameTimer(), 1, nil, nil, 1
+        local look, looked if looking then look, looked = looker() end
         -- The launcher's drive is the first part of the ride (its seconds, 83): the car stops there.
         local stopAt = (LASTS.ride or SECONDS) * 1000
         while GetGameTimer() - t0 < stopAt do
@@ -205,10 +236,15 @@ scenes.ride = function(ped, _, crashing)
             SetEntityHeading(veh, turn % 360.0)
             Citizen.InvokeNative(0x91692E90E3664484, veh, dx * p[4], dy * p[4], dz * p[4])
             if crashing then crashes(d) end
+            if look then
+                local ax, ay = pointAt(math.max(0.0, math.min(len, d + (p[4] < 0 and -1.0 or 1.0) * math.max(15.0, math.min(55.0, math.abs(p[4]) * 1.0)))))
+                look((GetGameTimer() - t0) / 1000, GetEntityCoords(veh), ax, ay)
+            end
             if SHOTS[shot] and d >= SHOTS[shot] then log('shot ' .. shot) shot = shot + 1 end
             if p[5] ~= said then said = p[5] log(('ride %s at %.0f m, %.0f km/h'):format(said == '' and 'on' or said, d, p[4] * 3.6)) end
             Wait(0)
         end
+        if looked then looked() end
         log(('ride: done at %.0f s'):format((GetGameTimer() - t0) / 1000))
         rideDone = true
     end)
@@ -238,7 +274,7 @@ local function explode()
 end
 scenes.combat = function(ped) wanted() explode() end
 local tick = { combat = function(n) if n % 2 == 0 then wanted() end explode() end }
--- A fight as the story has them: police level 3, then 4; we run between two places of one street; every 12 s a car near us blows up (at 100 s
+-- A fight as the story has them: three stars until the first officers are down, then six to the end; we run between two places of one street, aim and shoot at the police and struggle free when one grabs us (fighter); every 12 s a car near us blows up (at 100 s
 -- three one after another) and burns, two fires in the street from 70 s on. The same script each time, in a street cleared before.
 -- One of ours put there. (Never GET_CLOSEST_VEHICLE: it reads cars whose data is not loaded, faults inside the game with its lock held, and the game
 -- stands until its own watchdog ends it: two sessions lost, 2026-12-22.)
@@ -248,12 +284,190 @@ local function near(x, y, z)
     return c, 'ours'
 end
 local HOME
+-- The player in the fight, played as a person would: with the controller. Each "bench: pad: ..." line is handed to the engine's
+-- scripted controller by the launcher. The camera turns to where we run or to the nearest officer; we aim and shoot; when an
+-- officer holds us, we struggle. An arrest takes the player to a police station, and the rest of the part would measure that.
+local GUN, COP = 'WEAPONSPEC_AUTORIFLE_ASSAULT_DEFAULT', 0xA49E591C
+local function police(ped)
+    local c, seen, out = GetEntityCoords(ped), { [ped] = true }, {}
+    for r = 0, 4 do for k = 0, 9 do
+        local a, d = math.rad(k * 36 + r * 17), 6.0 + r * 11.0
+        local ok, f, who = pcall(GetClosestPed, c.x + math.cos(a) * d, c.y + math.sin(a) * d, c.z, 5.0 + r * 2.5, true, true, Citizen.PointerValueEntity(), true, true, true, true)
+        if ok and f and who and who ~= 0 and not seen[who] then
+            seen[who] = true
+            if GetPedRelationshipGroupHash(who) & 0xffffffff == COP then
+                local w = GetEntityCoords(who)
+                out[#out + 1] = { ped = who, far = math.sqrt((w.x - c.x) ^ 2 + (w.y - c.y) ^ 2), dead = IsEntityDead(who) }
+            end
+        end
+    end end
+    table.sort(out, function(a, b) return a.far < b.far end)
+    return out
+end
+-- An officer's head (bone 21030), or where a standing one has it.
+local function head(who)
+    local b = GetEntityCoords(who)
+    local ok, h = pcall(GetWorldPositionOfEntityBone, who, GetPedBoneIndex(who, 21030))
+    if ok and h and math.abs(h.x - b.x) + math.abs(h.y - b.y) + math.abs(h.z - b.z) < 2.5 then return h.x, h.y, h.z end
+    return b.x, b.y, b.z + 0.55
+end
+-- How far a place is from the crosshair (the middle of the picture), in degrees to the left and up; nothing when it is not in view.
+local function fromCrosshair(x, y, z)
+    local ok, seen, sx, sy = pcall(GetScreenCoordFromWorldCoord, x, y, z, Citizen.PointerValueFloat(), Citizen.PointerValueFloat())
+    if not ok or not seen or seen == 0 or not sx or sx < 0.0 or sx > 1.0 or sy < 0.0 or sy > 1.0 then return end
+    local fov = GetFinalRenderedCamFov()
+    return (0.5 - sx) * fov * 16.0 / 9.0, (0.5 - sy) * fov
+end
+local STEPS = { ly = 'stick l 0 %.1f', lt = 'trigger l %.0f', rt = 'trigger r %.0f' }
+local six, storyDone -- the fight is at six stars; it is over
+local function fighter(going, h)
+    local ped, pid = PlayerPedId(), PlayerId()
+    SetStaminaDepletionMultiplier(ped, 0.0)
+    if not IsPedCarryingWeapon(ped, GetHashKey(GUN)) then -- (a second one would hang on our back)
+        local ok, no = GiveWeaponToPed(ped, GUN, 9000)
+        if not ok then log('story: no rifle: ' .. tostring(no)) end
+    end
+    SetPedInfiniteAmmoClip(ped, true)
+    local held = { rx = 0, ry = 0, ly = 0, lt = 0, rt = 0 }
+    local function hold(want)
+        local out = {}
+        local rx, ry = math.floor((want.rx or 0) * 10 + 0.5) / 10, math.floor((want.ry or 0) * 10 + 0.5) / 10
+        if rx ~= held.rx or ry ~= held.ry then held.rx, held.ry = rx, ry out[1] = ('stick r %.1f %.1f'):format(rx, ry) end
+        for _, k in ipairs({ 'ly', 'lt', 'rt' }) do
+            local v = math.floor((want[k] or 0) * 10 + 0.5) / 10
+            if v ~= held[k] then held[k] = v out[#out + 1] = STEPS[k]:format(v) end
+        end
+        if #out > 0 then log('pad: ' .. table.concat(out, '; ')) end
+    end
+    local t0, look, press, target, dead, was = GetGameTimer(), 0, 0, nil, {}, nil
+    local near, shot, since, seen, first = {}, {}, 0, 0, nil
+    local n = { shots = 0, aim = 0, on = 0, dead = 0, heads = 0, grabs = 0, frames = 0 }
+    local fx, fy = -math.sin(math.rad(h or 0.0)) * 28.0, math.cos(math.rad(h or 0.0)) * 28.0
+    while going() do
+        local now = GetGameTimer()
+        local e, me, cam = (now - t0) / 1000, GetEntityCoords(ped), GetGameplayCamCoord()
+        if math.abs(me.x - HOME.x) + math.abs(me.y - HOME.y) > 200.0 then log(('story: ARRESTED at %.0f s'):format(e)) break end
+        if now >= look then
+            look, near = now + 300, {}
+            -- (Asked for until it is in our hands: just out of a hold, once is not enough.)
+            if GetPedCurrentHeldWeapon(ped) & 0xffffffff ~= GetHashKey(GUN) & 0xffffffff then
+                SetCurrentPedWeapon(ped, GetHashKey(GUN), true, 0, false, false, 0)
+            end
+            RestorePedStamina(ped, 100.0) -- never out of breath: an officer's hold is broken only with some left
+            for _, p in ipairs(police(ped)) do
+                if not p.dead then near[#near + 1] = p p.clear = HasEntityClearLosToEntity(ped, p.ped, true, true) p.foot = not IsPedInAnyVehicle(p.ped, false, false, false) end
+            end
+            -- Whoever shoots at us and can be seen, the nearest first; then whoever can be seen. One until he is down, eight seconds at most.
+            local best, rank
+            for _, p in ipairs(near) do
+                local r = (now - (shot[p.ped] or -9999) < 2500 and 0 or 100) + (p.clear and 0 or 1000) + p.far
+                if p.ped == target and p.clear and now - since < 8000 then r = -1 end
+                if not rank or r < rank then best, rank = p.ped, r end
+            end
+            if best ~= target then target, since = best, now end
+        end
+        for _, p in ipairs(near) do if DoesEntityExist(p.ped) then
+            if IsPedShooting(p.ped) then shot[p.ped] = now end
+            if IsEntityDead(p.ped) and not dead[p.ped] then 
+                dead[p.ped] = true n.dead = n.dead + 1
+                local ok, by = pcall(PedWasKilledByHeadshot, p.ped)
+                local okb, hit, bone = pcall(GetPedLastDamageBone, p.ped, Citizen.PointerValueInt())
+                if ok and by and by ~= 0 or okb and hit and bone == 21030 then n.heads = n.heads + 1 end
+                log(('story: officer down at %.1f s, %.0f m away, hit last in bone %s, by us %s'):format(e, p.far, tostring(okb and bone), tostring(GetPedSourceOfDeath and GetPedSourceOfDeath(p.ped) == ped)))
+            end
+        end end
+        if target and (not DoesEntityExist(target) or IsEntityDead(target)) then target, look = nil, 0 end
+        local grabbed = GetPedIsBeingGrappled(ped)
+        grabbed = grabbed and grabbed ~= 0
+        if grabbed ~= was then
+            was, press = grabbed, 0
+            if grabbed then n.grabs = n.grabs + 1 end
+            log(('story: %s at %.1f s'):format(grabbed and 'GRABBED' or 'free', e))
+        end
+        -- Three stars until the officers who came are down and nobody is left for two seconds (ten seconds from the first one's
+        -- arrival at least, thirty at most; they take about half a minute to come).
+        if near[1] then seen, first = now, first or now end
+        if not six and (first and now - first > 10000 and (n.dead > 0 and now - seen > 2000 or now - first > 30000) or e > 75.0) then
+            six = true
+            log(('story: six stars at %.1f s, %d police down, %d left'):format(e, n.dead, #near))
+            log('story fight')
+        end
+        if grabbed then
+            hold({})
+            if now >= press then
+                -- (X: the button the game asks for, again and again; a keyboard shows it as Space.)
+                press = now + 110
+                log('pad: press X 50')
+            end
+        else
+            -- The head at six stars; before that the chest first, the head of one who still stands after 2.5 s (their vests hold).
+            local high = six or now - since > 2500
+            local run, want = e % 15.0 < 2.0 or not target, {}
+            local there = math.floor(e / 15.0) % 2 == 0
+            local gx, gy = HOME.x + (there and fx or 0.0), HOME.y + (there and fy or 0.0)
+            local gz = me.z + 0.6
+            if not run then 
+                if high then gx, gy, gz = head(target)
+                else local b = GetEntityCoords(target) gx, gy, gz = b.x, b.y, b.z + 0.35 end
+            end
+            -- The camera's own angles are not to be had here, but where it stands is, and it looks past a point 0.6 m above
+            -- and 0.5 m to the right of our middle (measured on pictures: the crosshair is there).
+            local function flat(x, y) return math.sqrt(x * x + y * y) end
+            local back, reach = flat(me.x - cam.x, me.y - cam.y), flat(gx - cam.x, gy - cam.y)
+            local side = math.deg(math.asin(math.min(0.9, 0.52 / math.max(0.6, back))))
+            local err = (math.deg(math.atan(-(gx - cam.x), gy - cam.y)) - math.deg(math.atan(-(me.x - cam.x), me.y - cam.y)) + side + 180.0) % 360.0 - 180.0
+            local up = math.deg(math.atan(gz - cam.z, math.max(1.0, reach))) - math.deg(math.atan(me.z + 0.6 - cam.z, math.max(0.6, back)))
+            -- (That is near enough to turn by; once the target is in view, the picture itself says how far off we are.)
+            if not run then
+                local left, above = fromCrosshair(gx, gy, gz)
+                if left then err, up = left, above end
+            end
+            local far, off = flat(gx - me.x, gy - me.y), math.abs(err)
+            local function push(by, full, least) return (by > 0 and 1.0 or -1.0) * math.max(least, math.min(1.0, math.abs(by) / full)) end
+            local fine = high and 0.3 or 0.8
+            if off > (run and 6.0 or fine) and (far > 3.0 or not run) then want.rx = push(-err, held.lt > 0 and 12.0 or 16.0, 0.3) end
+            if math.abs(up) > (run and 6.0 or fine) then want.ry = push(up, 20.0, 0.3) end
+            if run then want.ly = far > 3.0 and off < 60.0 and 1.0 or 0.0
+            else
+                -- (Turned round first, then aimed: the camera is slow while aiming.)
+                if off < 30.0 or held.lt > 0 and off < 55.0 then want.lt = 1.0 end
+                local ok, hit, who = pcall(GetEntityPlayerIsFreeAimingAt, pid, Citizen.PointerValueEntity())
+                local on = ok and hit and who and who ~= 0
+                if on then n.on = n.on + 1 end
+                -- As far off as still hits: 30 cm round the head, half a metre round the chest, in degrees at this distance.
+                local room = math.max(0.7, math.deg(math.atan(high and 0.3 or 0.5, math.max(2.0, far))))
+                local good = off < room and math.abs(up) < room or on and (not high or math.abs(up) < room)
+                if want.lt and good then want.rt = (high and now % 500 < 320 or not high and now % 850 < 600) and 1.0 or 0.0 end -- (bursts)
+            end
+            hold(want)
+        end
+        n.frames = n.frames + 1
+        if IsPedShooting(ped) then n.shots = n.shots + 1 end
+        if IsPlayerFreeAiming(pid) then n.aim = n.aim + 1 end
+        Wait(0)
+    end
+    hold({})
+    log(('story: we fought: %d shots, aiming %d%% of the time, on someone %d%% of that, %d police down (%d by headshot), grabbed %d times'):format(n.shots, 100 * n.aim // math.max(1, n.frames), 100 * n.on // math.max(1, n.aim), n.dead, n.heads, n.grabs))
+end
 scenes.story = function(ped, h)
     HOME = GetEntityCoords(ped)
     pcall(Citizen.InvokeNative, 0x6D738559B1B46693, PlayerId())                      -- CLEAR_PLAYER_WANTED_LEVEL
     pcall(Citizen.InvokeNative, 0x15882A4EC477D569, HOME.x, HOME.y, HOME.z, 90.0, 0)  -- CLEAR_AREA
-    pcall(Citizen.InvokeNative, 0x11DC91E6D75B42D3, 5)                               -- SET_MAX_WANTED_LEVEL
+    pcall(Citizen.InvokeNative, 0x11DC91E6D75B42D3, 6)                               -- SET_MAX_WANTED_LEVEL
     local function level(n) for _, w in ipairs({ PlayerId(), PlayerPedId() }) do pcall(Citizen.InvokeNative, 0x88C97E5E37D82C5F, w, n) end end
+    -- Never more than n: what we do to the police would raise it by itself.
+    local function stars(n) pcall(Citizen.InvokeNative, 0x11DC91E6D75B42D3, n) level(n) end
+    six, storyDone = false, false
+    -- The officers of the fight before would make its first seconds different each time.
+    stars(0)
+    local gone = 0
+    for _ = 1, 6 do
+        pcall(Citizen.InvokeNative, 0x6D738559B1B46693, PlayerId())
+        for _, p in ipairs(police(PlayerPedId())) do pcall(DeleteEntity, p.ped) gone = gone + 1 end
+        Wait(500)
+    end
+    pcall(ResetPlayerArrestState, PlayerId())
+    log(('story: %d officers of before sent away'):format(gone))
     local function blow(k)
         local a = math.rad((k * 137) % 360); local r = 14.0 + (k % 3) * 6.0; local p = GetEntityCoords(PlayerPedId())
         local v, whose = near(p.x + math.cos(a) * r, p.y + math.sin(a) * r, p.z)
@@ -265,18 +479,20 @@ scenes.story = function(ped, h)
     end
     CreateThread(function()
         local t0 = GetGameTimer(); local s = function() return (GetGameTimer() - t0) / 1000 end
-        level(3)
-        local k, nextCar, nextRun, fires, chain = 0, 10.0, 6.0, false, false
+        stars(3)
+        CreateThread(function() fighter(function() return not storyDone end, h) end)
+        local last = 0.0
+        while not six and s() < 90.0 do
+            if s() - last > 4.0 then last = s() stars(3) end
+            Wait(50)
+        end
+        t0 = GetGameTimer()
+        local k, nextCar, nextStar, fires, chain = 0, 10.0, 0.0, false, false
         while s() < LASTS.story do
             local now = s()
-            if now >= nextCar then k = k + 1 nextCar = nextCar + 12.0 level(now > 40.0 and 4 or 3) blow(k) end
+            if now >= nextStar then nextStar = now + 4.0 stars(6) end
+            if now >= nextCar then k = k + 1 nextCar = nextCar + 12.0 blow(k) end
             if not chain and now >= LASTS.story * 0.5 then chain = true for _ = 1, 3 do k = k + 1 blow(k) Wait(900) end end
-            if now >= nextRun then
-                nextRun = nextRun + 15.0
-                local there = math.floor(now / 15.0) % 2 == 0
-                local a = math.rad(h or 0.0)
-                pcall(Citizen.InvokeNative, 0x8705C177A43BB734, PlayerPedId(), HOME.x + (there and -math.sin(a) * 28.0 or 0.0), HOME.y + (there and math.cos(a) * 28.0 or 0.0), HOME.z, 3.0, 0, false, 0, 0.0) -- TASK_GO_TO_COORD_ANY_MEANS
-            end
             if not fires and now >= LASTS.story * 0.35 then
                 fires = true
                 for i = 1, 2 do
@@ -286,6 +502,8 @@ scenes.story = function(ped, h)
             end
             Wait(200)
         end
+        storyDone = true
+        pcall(Citizen.InvokeNative, 0x11DC91E6D75B42D3, 0) -- no stars until the next
         pcall(Citizen.InvokeNative, 0x6D738559B1B46693, PlayerId())
         pcall(Citizen.InvokeNative, 0x42BDE8F724C70DB8, HOME.x, HOME.y, HOME.z, 120.0) -- STOP_FIRE_IN_RANGE
         pcall(Citizen.InvokeNative, 0x15882A4EC477D569, HOME.x, HOME.y, HOME.z, 120.0, 0)
@@ -310,8 +528,9 @@ AddEventHandler('bench:go', function(scene, spot, seconds)
     local ok, err = pcall(f, PlayerPedId(), h)
     if not ok then log(scene .. ' failed: ' .. tostring(err)) end
     local t0 = GetGameTimer()
-    while GetGameTimer() - t0 < (LASTS[scene] or SECONDS) * 1000 and not (scene == 'ride' and rideDone) do
-        Wait(scene == 'ride' and 250 or 5000)
+    local fight = scene == 'story'
+    while (fight and not storyDone or not fight and GetGameTimer() - t0 < (LASTS[scene] or SECONDS) * 1000) and not ((scene == 'ride' or scene == 'look') and rideDone) do
+        Wait((scene == 'ride' or scene == 'look' or fight) and 250 or 5000)
         local okw, wl = pcall(Citizen.InvokeNative, 0xF6740262543ACD06, PlayerId())
         if scene == 'combat' then
             local _, w2 = pcall(Citizen.InvokeNative, 0xF6740262543ACD06, PlayerPedId())
@@ -321,7 +540,7 @@ AddEventHandler('bench:go', function(scene, spot, seconds)
         end
         local p = GetEntityCoords(PlayerPedId())
         local v = GetVehiclePedIsIn(PlayerPedId(), false)
-        if scene ~= 'ride' then log(('%s at %.0f %.0f %.0f speed %.0f km/h'):format(scene, p.x, p.y, p.z, (GetEntitySpeed((v and v ~= 0) and v or PlayerPedId()) or 0) * 3.6)) end
+        if scene ~= 'ride' and scene ~= 'look' and not fight then log(('%s at %.0f %.0f %.0f speed %.0f km/h'):format(scene, p.x, p.y, p.z, (GetEntitySpeed((v and v ~= 0) and v or PlayerPedId()) or 0) * 3.6)) end
         if scene == 'drive' or scene == 'record' then Citizen.InvokeNative(0x82CE26F7A3647B42, PlayerPedId(), 70.0) end
         if tick[scene] then local ok, err = pcall(tick[scene], math.floor((GetGameTimer() - t0) / 5000)) if not ok then log(scene .. ' tick: ' .. tostring(err)) end end
     end
