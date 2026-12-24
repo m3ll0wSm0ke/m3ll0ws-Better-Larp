@@ -1680,6 +1680,38 @@ fn shot(a: &AppState, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The load bar beside the update's text: grows with the download, in pictures with LMB_SHOT.
+#[test]
+fn an_update_shows_a_load_bar_beside_its_text() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    a.start_update("Downloading (MB)", move |_| {
+        let _ = wait.recv();
+        anyhow::bail!("done")
+    })?;
+    let mib = 1u64 << 20;
+    let mut pictures = vec![];
+    use updater::UpdateStage::*;
+    for (name, stage, done) in [("load_bar_8.png", Downloading, 20), ("load_bar_60.png", Downloading, 146), ("load_bar_100.png", Downloading, 243), ("load_bar_check.png", Verifying, 0), ("load_bar_install.png", Applying, 0)] {
+        {
+            let p = a.task.as_ref().unwrap().update_progress.as_ref().unwrap();
+            let mut p = p.lock().unwrap();
+            (p.stage, p.bytes_done, p.bytes_total) = (stage, done * mib, Some(243 * mib));
+        }
+        for _ in 0..40 {
+            frame(&mut a)?;
+        }
+        shot(&a, name)?;
+        pictures.push(a.task.as_ref().unwrap().update_progress.as_ref().unwrap().lock().unwrap().clone());
+    }
+    assert_eq!(pictures[0].summary(), "Downloading · 20 of 243 MB · 8%");
+    assert_eq!(pictures[2].fraction(), Some(1.));
+    assert_eq!(pictures[4].fraction(), None, "moves; it never goes back from full");
+    go.send(())?;
+    Ok(())
+}
+
 #[test]
 fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     let d = tempfile::tempdir()?;
@@ -2298,8 +2330,9 @@ fn gui_update_apply_downloads_verifies_sha256_and_preserves_user_files() -> Resu
 
     frame(&mut a)?;
     click(&mut a, UPDATE_APPLY)?;
-    // Through the Versions system: its download counter shows while it works.
+    // Through the Versions system: its load bar shows while it works.
     assert!(a.task.as_ref().is_some_and(|t| t.label == "Downloading (MB)"));
+    assert!(a.task.as_ref().is_some_and(|t| t.update_progress.is_some()));
     // Paint once while update progress bar is active to validate UI packet invariants.
     frame(&mut a)?;
     finish_task(&mut a)?;
