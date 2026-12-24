@@ -55,9 +55,11 @@ so a `MangoMenu.asi` built with it is GPL-3.0-or-later as a whole. The release t
   public link that stays up);
 - keep the credit **KLVS and Z-ROX**, Modmee visible (it is in the creator's "My characters" tab: do not remove it).
 
-The launcher and the multiplayer client are separate programs that find MangoMenu's exported functions at run time
-(`larp_creator.h`); they do not build in its code. Whether that keeps them outside the GPL is for m3ll0w to decide
-(not legal advice here).
+The launcher, the engine and the multiplayer client are GPL-3.0-or-later already, on their own (forks of Larp More
+Better / larp-frontier and of VI:MP), so the creator changes nothing for them: their sources are offered as before
+(the public launcher tag, `multiplayer\source`). They reach MangoMenu only through exported functions declared in MIT
+headers (`larp_creator.h`, `larp_look.h`). The release files for the creator: workspace
+`docs/CREATOR_RELEASE_LICENCE_2026-12-24.md`.
 
 Controllers: nothing in the patch reads the pad. The client does (`creator.h`): B back, LB/RB tabs, X undo, Y view,
 d-pad and left stick choose and change, A press, right stick turn; with a PlayStation pad the help line says Cross,
