@@ -460,6 +460,7 @@ impl AppState {
                 Page::Snapshots => self.history(&mut p, x + slide, y),
                 Page::Versions => self.versions_view(&mut p, x + slide, y),
                 Page::Multiplayer => self.multiplayer_view(&mut p, x + slide, y),
+                Page::Benchmark => self.benchmark_view(&mut p, x + slide, y),
                 Page::Launching => self.launching_view(&mut p, x, y),
                 Page::Crash => self.crash_view(&mut p, x + slide, y),
                 Page::Setup(_) => {}
@@ -470,7 +471,7 @@ impl AppState {
         if let Some(from) = self.holiday.show_from(holiday_now) {
             self.music.fireworks(from, holiday::cues);
         }
-        self.music.step(self.game_running || self.launch.is_some(), holiday_now);
+        self.music.step(self.game_running || self.launch.is_some() || self.bench.running(), holiday_now);
         if let Some(error) = self.save_error.clone()
             && !self.external
         {

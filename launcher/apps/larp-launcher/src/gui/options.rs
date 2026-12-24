@@ -626,6 +626,8 @@ impl AppState {
             TOP_PRESETS | HOME_CHANGE | HOME_PRESET => self.goto(Page::Presets),
             TOP_SETTINGS | PRESET_CUSTOM => self.goto(Page::Graphics),
             TOP_VERSIONS => self.open_versions(),
+            TOP_BENCHMARK => self.goto(Page::Benchmark),
+            BENCH_DRIVE..=BENCH_DONT => return self.bench_action(id),
             VERSION_LIST..TOP_PRESETS => {
                 let i = (id - VERSION_LIST) as usize;
                 if i < self.versions.len() {

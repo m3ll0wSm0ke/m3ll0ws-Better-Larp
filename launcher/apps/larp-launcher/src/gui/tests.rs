@@ -3371,3 +3371,88 @@ fn the_music_button_turns_it_on_and_off_and_shuffle_says_why_not() -> Result<()>
     shot(&a, "home_music.png")?;
     Ok(())
 }
+
+#[test]
+fn the_benchmark_tab_fits_and_starts_the_chosen_test() -> Result<()> {
+    use larp_launcher::benchmark::{Choice, Measured, Phase, Results, Run, Specs, Stats, Watch};
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    fs::create_dir_all(a.root.join("multiplayer"))?;
+    fs::write(a.root.join("multiplayer/vimp.exe"), b"fixture")?;
+    click(&mut a, TOP_BENCHMARK)?;
+    assert_eq!(a.page, Page::Benchmark);
+    // Every button there and pressable, at the launcher's size and at the smallest.
+    let covered = |a: &mut AppState, w: u32, h: u32| -> Result<()> {
+        a.paint(OutputSpec::new(w, h, 1))?;
+        a.soft_publish();
+        let hits: Vec<_> = a.hits.iter().filter(|hit| hit.part != Part::Label && hit.slot & a.mask != 0).copied().collect();
+        for hit in hits {
+            let (cx, cy) = (hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5);
+            let got = a.hits.test(cx, cy, a.displayed, a.mask);
+            ensure!(got.is_some_and(|g| g.node == hit.node), "covered: {} at {w}x{h}", hit.node);
+        }
+        Ok(())
+    };
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        covered(&mut a, w, h)?;
+    }
+    frame(&mut a)?;
+    shot(&a, "bench_drive.png")?;
+    a.paint(OutputSpec::new(1024, 680, 1))?;
+    a.soft_publish();
+    shot(&a, "bench_drive_1024.png")?;
+    frame(&mut a)?;
+    click(&mut a, BENCH_FULL)?;
+    assert_eq!(a.bench.choice, Choice::Full);
+    frame(&mut a)?;
+    shot(&a, "bench_full.png")?;
+    assert_eq!(click(&mut a, BENCH_START)?, Action::Benchmark(Choice::Full));
+
+    // While it runs: Stop, and the choices stay as they are.
+    a.bench.run = Some(Run::showing(Choice::Full, Phase::Part { index: 5, of: 8, measured: true, left: 260. }));
+    frame(&mut a)?;
+    shot(&a, "bench_running.png")?;
+    assert!(a.hits.iter().any(|h| h.node == BENCH_STOP));
+    assert!(!a.hits.iter().any(|h| h.node == BENCH_DRIVE), "no other choice while it runs");
+    a.bench_action(BENCH_DRIVE)?;
+    assert_eq!(a.bench.choice, Choice::Full, "the choice stays while it runs");
+
+    // Done: what held it back, the lines that would be shared, and the question.
+    let lap = |fps: f64, scene: &str| Measured {
+        scene: scene.into(),
+        stats: Stats { frames: 2500, seconds: 83., fps, median_ms: 33.4, low1_ms: 41.9, over50: 2, worst_ms: 61. },
+        watch: Watch { draws: vec![6100, 6300], vram_used: vec![6400.], vram_budget: 7200., card_busy: vec![72.], render: Some((1114, 626)), output: Some((1920, 1080)) },
+    };
+    let results = Results {
+        choice: Choice::Full,
+        specs: Specs {
+            card: "NVIDIA GeForce RTX 3060 Ti".into(),
+            card_memory_mib: Some(8192),
+            driver: Some("591.44".into()),
+            processor: "AMD Ryzen 7 5800X 8-Core Processor".into(),
+            cores: 16,
+            ram_mib: 16 * 1024,
+            windows: "Windows 11".into(),
+            version: "2.0.2".into(),
+            preset: "Series S".into(),
+            output: Some((1920, 1080)),
+            render: Some((1114, 626)),
+        },
+        parts: vec![lap(29.4, "ride"), lap(29.7, "ride"), lap(29.5, "ride"), lap(27.1, "story"), lap(26.0, "story"), lap(27.8, "story")],
+        cut: None,
+    };
+    a.bench.run = Some(Run::showing(Choice::Full, Phase::Done(Box::new(results.clone()))));
+    assert_eq!(a.poll()?, Action::Restore, "the launcher comes back with the results");
+    assert!(a.bench.run.is_none() && a.page == Page::Benchmark);
+    frame(&mut a)?;
+    shot(&a, "bench_results.png")?;
+    for (w, h) in [(1280, 800), (1024, 680)] {
+        covered(&mut a, w, h)?;
+    }
+    frame(&mut a)?;
+    assert!(a.hits.iter().any(|h| h.node == BENCH_COPY) && a.hits.iter().any(|h| h.node == BENCH_DONT));
+    assert!(!a.hits.iter().any(|h| h.node == BENCH_SEND), "no address yet: no send button");
+    assert_eq!(click(&mut a, BENCH_COPY)?, Action::Copy(results.text()));
+    assert!(a.bench.answered);
+    Ok(())
+}

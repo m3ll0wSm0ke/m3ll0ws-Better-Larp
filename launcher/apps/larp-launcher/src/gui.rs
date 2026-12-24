@@ -39,6 +39,7 @@ mod chrome;
 mod front;
 pub(crate) mod holiday;
 pub(crate) mod music;
+pub(crate) mod bench_tab;
 #[cfg(windows)]
 mod desktop;
 mod launching;
@@ -215,6 +216,14 @@ const LOOK_PAGE: u32 = 5323;
 const BANNER_NEXT: u32 = 5324;
 const HOME_MUSIC: u32 = 5325;
 const HOME_SHUFFLE: u32 = 5326;
+const TOP_BENCHMARK: u32 = 5327;
+const BENCH_DRIVE: u32 = 5328;
+const BENCH_FULL: u32 = 5329;
+const BENCH_START: u32 = 5330;
+const BENCH_STOP: u32 = 5331;
+const BENCH_SEND: u32 = 5332;
+const BENCH_COPY: u32 = 5333;
+const BENCH_DONT: u32 = 5334;
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -246,6 +255,7 @@ pub(crate) enum Page {
     Versions,
     Overlay,
     Multiplayer,
+    Benchmark,
     Experimental,
     PreLaunch,
     Launching,
@@ -295,6 +305,8 @@ pub(crate) enum Item {
 pub enum Action {
     None,
     Play,
+    /// The Benchmark tab's Start: a run of this test.
+    Benchmark(core::benchmark::Choice),
     Pick,
     PickCache,
     PickSave,
@@ -572,6 +584,8 @@ pub struct AppState {
     pub holiday_live: bool,
     /// The music on Home (music.rs).
     pub(crate) music: music::Music,
+    /// The Benchmark tab: its choice, a running test, the last results.
+    pub(crate) bench: bench_tab::Bench,
 }
 
 #[cfg(not(windows))]
@@ -839,6 +853,7 @@ impl AppState {
             holiday: Default::default(),
             holiday_live: false,
             music: Default::default(),
+            bench: Default::default(),
             os_reduce: false,
         };
         // The New Year whose show was seen: per Windows user, so an update or a second copy never plays it again.
@@ -2006,6 +2021,13 @@ impl AppState {
                 self.refresh_cache_size();
                 SHADERS
             }
+            Page::Benchmark => {
+                if self.bench.running() {
+                    BENCH_STOP
+                } else {
+                    BENCH_START
+                }
+            }
             Page::Achievements => {
                 self.ach_reset_arm = None;
                 self.refresh_mods();
@@ -2196,6 +2218,9 @@ impl AppState {
             self.flush()?;
         }
         if let Some(action) = self.poll_launch()? {
+            return Ok(action);
+        }
+        if let Some(action) = self.poll_bench() {
             return Ok(action);
         }
         if self.task.as_ref().is_none_or(|t| !t.worker.is_finished()) {
@@ -3126,7 +3151,7 @@ impl AppState {
                 self.goto(PAGES[(id - NAV) as usize])
             }
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS | TOP_ACHIEVEMENTS => self.goto(Achievements),
-            VERSION_LIST..=HOME_SHUFFLE | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
+            VERSION_LIST..=BENCH_DONT | PRESET_LIST..SEGMENT_END => return self.shell_action(id, dir),
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {
@@ -4022,6 +4047,7 @@ impl AppState {
             || self.update_job.is_some()
             || self.releases_job.is_some()
             || self.launch.is_some()
+            || self.bench.running()
             || self.cleanup.pending()
             || self.cleanup.armed()
             || self.mod_delete_arm.is_some()
