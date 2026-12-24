@@ -373,11 +373,16 @@ impl AppState {
         if matches!(self.page, Page::Launching | Page::Crash) {
             return;
         }
-        let bar = Rect::new(x + 282., y + 20., 716., 46.);
+        // Between the title and the pill on the right; nine tabs since the Characters and Benchmark pages.
+        let bar = Rect::new(x + 270., y + 20., 744., 46.);
         self.pane(p, 0, bar, 23., 0.30, None);
         let pad = self.mode == InputMode::Gamepad;
-        let widths = TOP.map(|(t, _, _)| p.measure(t, tx(15.5, true), false));
         let edge = if pad { 44. } else { 10. };
+        // The names get at least a 14 px gap each: smaller letters when they would not fit (with the pad's LB / RB).
+        let full = TOP.map(|(t, _, _)| p.measure(t, tx(15.5, true), false)).iter().sum::<f32>();
+        let room = bar.w - 2. * edge - 14. * TOP.len() as f32;
+        let size = if full > room { (15.5 * room / full).max(12.5) } else { 15.5 };
+        let widths = TOP.map(|(t, _, _)| p.measure(t, tx(size, true), false));
         let gap = (bar.w - 2. * edge - widths.iter().sum::<f32>()) / TOP.len() as f32;
         let mut left = bar.x + edge;
         let mut spots = [Rect::default(); TOP.len()];
@@ -408,7 +413,7 @@ impl AppState {
                 p.rect(r, veil(0.09), 17.);
             }
             let c = if on { WHITE } else { WHITE.alpha(0.9) };
-            p.text_center(t, r.x + r.w * 0.5, r.y + 22.5, tx(15.5, true), c);
+            p.text_center(t, r.x + r.w * 0.5, r.y + 17. + size * 0.36, tx(size, true), c);
             p.hit(id, Part::Button, r);
             self.ring(p, id, r, 17.);
         }

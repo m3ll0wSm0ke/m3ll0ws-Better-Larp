@@ -837,3 +837,29 @@ fn characters_page_lists_reports_and_deletes_with_two_presses() -> Result<()> {
     ensure!(a.upload_character(root.join("x.blend")).is_err());
     Ok(())
 }
+
+#[test]
+fn nine_tabs_fit_the_top_bar_with_mouse_and_pad() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = fixture(dir.path(), None, dir.path().join("art"))?;
+    a.goto(Page::Benchmark);
+    let shots = std::env::var_os("LARP_TEST_SHOTS").map(PathBuf::from);
+    for mode in [InputMode::Pointer, InputMode::Gamepad] {
+        a.mode = mode;
+        for (w, h) in [(1280, 800), (1024, 680)] {
+            a.paint(OutputSpec::new(w, h, 1))?;
+            a.soft_publish();
+            if let Some(d) = &shots {
+                larp_ui::soft::write_png(&a.software(), &d.join(format!("topbar-{mode:?}-{w}.png")))?;
+            }
+            // Every tab pressable, none over another, all inside the bar's glass.
+            let tabs: Vec<_> = a.hits.iter().filter(|h| chrome::TOP.iter().any(|t| t.1 == h.node)).copied().collect();
+            ensure!(tabs.len() == chrome::TOP.len(), "{} of {} tabs at {w}x{h}", tabs.len(), chrome::TOP.len());
+            for t in &tabs {
+                let got = a.hits.test(t.rect.x + t.rect.w * 0.5, t.rect.y + t.rect.h * 0.5, a.displayed, a.mask);
+                ensure!(got.is_some_and(|g| g.node == t.node), "tab {} covered at {w}x{h}", t.node);
+            }
+        }
+    }
+    Ok(())
+}
