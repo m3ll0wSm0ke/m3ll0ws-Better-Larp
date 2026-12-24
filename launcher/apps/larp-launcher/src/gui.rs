@@ -44,6 +44,7 @@ mod legacy_cache;
 mod lettering;
 mod multiplayer;
 mod mod_updates;
+mod characters_view;
 mod mods_view;
 mod paint;
 mod options;
@@ -211,6 +212,9 @@ const LOOK_FOLDER: u32 = 5321;
 const LOOK_TIPS: u32 = 5322;
 const LOOK_PAGE: u32 = 5323;
 const BANNER_NEXT: u32 = 5324;
+const TOP_CHARACTERS: u32 = 5330;
+const CHAR_UPLOAD: u32 = 5331;
+const CHAR_DELETE: u32 = 5340; // one per character
 const PRESET_LIST: u32 = 5400; // one per preset
 const VERSION_LIST: u32 = 5200; // one per listed version, to look at; `VERSION` installs it
 const ROW_RESET: u32 = 5500; // one per setting
@@ -234,6 +238,7 @@ pub(crate) enum Page {
     Display,
     Controls,
     Mods,
+    Characters,
     Tools,
     Achievements,
     Shader,
@@ -297,6 +302,7 @@ pub enum Action {
     PickModFiles,
     PickViseZip,
     PickPresetImport,
+    PickCharacter,
     PickMfgUnlocker,
     Reveal(PathBuf),
     Open(PathBuf),
@@ -363,6 +369,7 @@ enum Job {
     ModsImported(mods::ImportSummary),
     MfgDownloaded(mfg_unlocker::DownloadedUnlocker),
     AchievementsImported(achievements::ImportResult),
+    CharacterMade(larp_launcher::characters::Report),
 }
 struct Task {
     worker: std::thread::JoinHandle<Result<Job>>,
@@ -493,6 +500,10 @@ pub struct AppState {
     mod_inv: mods::ModInventory,
     mod_filter: ModFilter,
     mod_selected: usize,
+    characters: Vec<larp_launcher::characters::Character>,
+    blender: Option<larp_launcher::characters::Blender>,
+    character_report: Option<larp_launcher::characters::Report>,
+    character_delete_arm: Option<(String, Instant)>,
     mod_delete_arm: Option<(String, Instant)>,
     vise_latest: Option<mods::ViseReleaseInfo>,
     mod_upd: mod_updates::ModUpdates,
@@ -769,6 +780,10 @@ impl AppState {
             mod_filter: ModFilter::All,
             mod_selected: 0,
             mod_delete_arm: None,
+            characters: vec![],
+            blender: None,
+            character_report: None,
+            character_delete_arm: None,
             vise_latest: None,
             mod_upd: Default::default(),
             achievements: achievements::AchievementsSnapshot::default(),
@@ -2003,6 +2018,10 @@ impl AppState {
                 (self.preset_shown, self.preset_rays, self.preset_compare) = (None, None, false);
                 PRESET_LIST + self.shown_preset() as u32
             }
+            Page::Characters => {
+                self.refresh_characters();
+                CHAR_UPLOAD
+            }
             Page::Health => TOP_HEALTH,
             Page::Look => LOOK_TINT,
             Page::Multiplayer => multiplayer::JOIN,
@@ -2448,6 +2467,7 @@ impl AppState {
                 };
                 self.toast(msg, None);
             }
+            Job::CharacterMade(r) => self.character_made(r),
             Job::AchievementsImported(res) => {
                 self.refresh_achievements();
                 self.toast(res.summary_line(), None);
@@ -3344,6 +3364,13 @@ impl AppState {
                 ensure!(self.writable(), "Read only");
                 return Ok(Action::PickViseZip);
             }
+            TOP_CHARACTERS => self.goto(Page::Characters),
+            CHAR_UPLOAD => {
+                ensure!(self.writable(), "Close the game first");
+                ensure!(self.blender.is_some(), "Blender 4.2 or newer is needed to upload a model (blender.org)");
+                return Ok(Action::PickCharacter);
+            }
+            CHAR_DELETE..=5371 => self.delete_character((id - CHAR_DELETE) as usize)?,
             MOD_ADD => {
                 ensure!(self.writable(), "Read only");
                 return Ok(Action::PickModFiles);
@@ -4049,7 +4076,7 @@ impl AppState {
         Ok(())
     }
     pub(crate) fn wheel(&mut self, notches: f32) {
-        if self.page.list() || matches!(self.page, Page::Mods | Page::Achievements | Page::Presets | Page::Health | Page::Versions) {
+        if self.page.list() || matches!(self.page, Page::Mods | Page::Characters | Page::Achievements | Page::Presets | Page::Health | Page::Versions) {
             self.scroll = (self.scroll - notches * 132.).clamp(0., self.scroll_max);
         } else if self.page == Page::Snapshots {
             let len = self.snapshots.len();
@@ -4179,6 +4206,13 @@ impl AppState {
                 .partition(|path| preset_library::is_toml(path));
             for path in presets {
                 self.import_preset_file(path)?;
+            }
+            let (models, paths): (Vec<_>, Vec<_>) = paths
+                .into_iter()
+                .partition(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")));
+            if self.launch.is_none() && let Some(model) = models.into_iter().next() {
+                self.goto(Page::Characters);
+                self.upload_character(model)?;
             }
             if self.launch.is_none() && !paths.is_empty() {
                 if self.page != Page::Mods {

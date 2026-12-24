@@ -16,6 +16,7 @@ pub fn nonce() -> String {
             .as_nanos()
     )
 }
+pub mod characters;
 pub mod frontier;
 pub fn state_dir() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")

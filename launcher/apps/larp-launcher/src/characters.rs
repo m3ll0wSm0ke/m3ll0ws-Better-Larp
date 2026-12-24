@@ -1,0 +1,291 @@
+//! Characters of the player's own (offline test): a Blender file becomes a new character in the game.
+//!
+//! The file is only opened by a Blender of its own, with its scripts off, no network and limits on time and memory
+//! (`character-import/check_character.py`); only points, triangles, weights and colours are taken out of it. An
+//! uploaded character is always new: it never replaces one that is there. The files made for the game hold pieces of
+//! the player's own game files, so they stay on this PC.
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use wait_timeout::ChildExt;
+
+const SCRIPTS: [(&str, &str); 5] = [
+    ("check_character.py", include_str!("../character-import/check_character.py")),
+    ("read_character.py", include_str!("../character-import/read_character.py")),
+    ("convert_character.py", include_str!("../character-import/convert_character.py")),
+    ("part_format.py", include_str!("../character-import/part_format.py")),
+    ("game_joints.json", include_str!("../character-import/game_joints.json")),
+];
+/// How many the menu lists.
+pub const MOST: usize = 32;
+/// The revision from which on the menu gives characters pieces of their own.
+const REVISION: &str = "42";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Character {
+    pub id: String,
+    pub name: String,
+    pub pieces: usize,
+    pub bytes: u64,
+    /// All of its files are there.
+    pub whole: bool,
+}
+/// What came of an upload: a new character, or what is wrong with the model.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub file: String,
+    pub made: Option<String>,
+    pub problems: Vec<String>,
+    pub notes: Vec<String>,
+}
+#[derive(Clone, Debug)]
+pub struct Blender {
+    pub exe: PathBuf,
+    pub python: PathBuf,
+    pub version: (u32, u32),
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Said {
+    ok: bool,
+    problems: Vec<String>,
+    notes: Vec<String>,
+    id: String,
+    name: String,
+    pieces: Vec<String>,
+}
+
+fn list_dir(root: &Path) -> PathBuf {
+    root.join("bin/mods/MangoMenu/uploaded")
+}
+/// Where the game's files of the characters are: the folder the loader is given, or our own.
+pub fn stream_dir(root: &Path) -> PathBuf {
+    std::env::var_os("VIMP_STREAM_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| root.join("cache/stream/characters"))
+}
+/// What story play needs to load them: nothing when the loader already has a folder, or there is no character.
+pub fn play_env(root: &Path) -> Vec<(&'static str, String)> {
+    if std::env::var_os("VIMP_STREAM_DIR").is_some() || list(root).iter().all(|c| !c.whole) {
+        return vec![];
+    }
+    vec![("VIMP_STREAM_DIR", stream_dir(root).to_string_lossy().into_owned()), ("VIMP_STREAM_REV", REVISION.into())]
+}
+fn is_id(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn files(root: &Path, id: &str, pieces: usize) -> Vec<PathBuf> {
+    let dir = stream_dir(root);
+    (0..pieces).flat_map(|i| ["", "+hi", "+lo"].map(|l| dir.join(format!("up_{id}_{i}{l}.zdd")))).collect()
+}
+pub fn list(root: &Path) -> Vec<Character> {
+    let mut all: Vec<_> = fs::read_dir(list_dir(root))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let id = file.strip_suffix(".ini").filter(|id| is_id(id))?.to_owned();
+            let text = fs::read_to_string(e.path()).ok()?;
+            let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().to_owned());
+            let pieces = get("pieces")?.parse().ok().filter(|n| (1..=7).contains(n))?;
+            let sizes: Vec<_> = files(root, &id, pieces).iter().map(|f| fs::metadata(f).ok().map(|m| m.len())).collect();
+            Some(Character {
+                name: get("name").filter(|n| !n.is_empty()).unwrap_or_else(|| "My character".into()),
+                pieces,
+                bytes: sizes.iter().flatten().sum(),
+                whole: sizes.iter().all(Option::is_some),
+                id,
+            })
+        })
+        .collect();
+    all.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
+    all
+}
+/// Takes one away: its line first, so the menu never lists half a character.
+pub fn delete(root: &Path, id: &str) -> Result<()> {
+    ensure!(is_id(id), "No such character");
+    let c = list(root).into_iter().find(|c| c.id == id).context("No such character")?;
+    fs::remove_file(list_dir(root).join(format!("{id}.ini"))).context("The character could not be deleted")?;
+    for f in files(root, id, c.pieces) {
+        if let Err(e) = fs::remove_file(&f)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).context("The character is gone from the list, but some of its files are still in use");
+        }
+    }
+    Ok(())
+}
+
+/// The newest Blender on this PC that can do it (4.2 or newer).
+pub fn find_blender() -> Option<Blender> {
+    let bases = ["ProgramFiles", "ProgramW6432"].iter().filter_map(std::env::var_os);
+    bases.filter_map(|b| newest_in(&PathBuf::from(b).join("Blender Foundation"))).max_by_key(|b| b.version)
+}
+fn newest_in(folder: &Path) -> Option<Blender> {
+    fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (a, b) = name.strip_prefix("Blender ")?.split_once('.')?;
+            let version = (a.parse().ok()?, b.parse().ok()?);
+            let exe = e.path().join("blender.exe");
+            let python = e.path().join(format!("{}.{}/python/bin/python.exe", version.0, version.1));
+            (version >= (4, 2) && exe.is_file() && python.is_file()).then_some(Blender { exe, python, version })
+        })
+        .max_by_key(|b| b.version)
+}
+
+fn run(python: &Path, dir: &Path, script: &str, args: &[&std::ffi::OsStr], seconds: u64) -> Result<Said> {
+    let out = dir.join("said.json");
+    let mut cmd = Command::new(python);
+    cmd.args(["-E", "-s", "-B"]).arg(dir.join(script)).args(args).current_dir(dir);
+    cmd.stdin(Stdio::null()).stdout(fs::File::create(&out)?).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let mut child = cmd.spawn().context("Blender's Python did not start")?;
+    if child.wait_timeout(Duration::from_secs(seconds))?.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("The model took too long. Use a lighter version of it");
+    }
+    let text = fs::read_to_string(&out)?;
+    let line = text.lines().rev().find(|l| l.starts_with('{')).context("The model could not be converted")?;
+    serde_json::from_str(line).context("The model could not be converted")
+}
+
+/// Checks a Blender file, converts it and adds it as a new character. A model that will not do is a report, not an error.
+pub fn upload(root: &Path, game_dir: &Path, file: &Path, step: &dyn Fn(usize)) -> Result<Report> {
+    let mut report = Report { file: file.file_name().unwrap_or_default().to_string_lossy().into_owned(), ..Default::default() };
+    ensure!(list(root).len() < MOST, "There is room for {MOST} characters. Delete one first");
+    let blender = find_blender().context("Blender 4.2 or newer was not found on this PC")?;
+    let work = tempfile::Builder::new().prefix("character-upload-").tempdir()?;
+    for (name, text) in SCRIPTS {
+        fs::write(work.path().join(name), text)?;
+    }
+    let plain = work.path().join("plain");
+    step(1);
+    let said = run(&blender.python, work.path(), "check_character.py", &[file.as_os_str(), plain.as_os_str(), "--blender".as_ref(), blender.exe.as_os_str()], 130)?;
+    report.notes = said.notes;
+    if !said.ok {
+        report.problems = said.problems;
+        return Ok(report);
+    }
+    step(2);
+    let made = work.path().join("made");
+    let stem = file.file_stem().unwrap_or_default();
+    let said = run(&blender.python, work.path(), "convert_character.py", &[plain.as_os_str(), made.as_os_str(), "--game".as_ref(), game_dir.as_os_str(), "--name".as_ref(), stem], 180)?;
+    if !said.ok {
+        report.problems = said.problems;
+        return Ok(report);
+    }
+    ensure!(is_id(&said.id) && (1..=7).contains(&said.pieces.len()), "The model could not be converted");
+    step(3);
+    add(root, &made, &said.id, &said.name, said.pieces.len())?;
+    report.made = Some(said.name);
+    Ok(report)
+}
+/// Moves the finished files in. The line in the list comes last: without it there is no character.
+fn add(root: &Path, made: &Path, id: &str, name: &str, pieces: usize) -> Result<()> {
+    let (to, line) = (stream_dir(root), list_dir(root).join(format!("{id}.ini")));
+    fs::create_dir_all(&to)?;
+    fs::create_dir_all(list_dir(root))?;
+    let targets = files(root, id, pieces);
+    ensure!(!line.exists() && targets.iter().all(|t| !t.exists()), "Try again");
+    let copy = || -> Result<()> {
+        for t in &targets {
+            fs::copy(made.join(t.file_name().unwrap_or_default()), t)?;
+        }
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        fs::write(&line, format!("name={name}\npieces={pieces}\n"))?;
+        Ok(())
+    };
+    copy().inspect_err(|_| {
+        for t in targets.iter().chain([&line]) {
+            let _ = fs::remove_file(t);
+        }
+    })
+    .context("The character could not be saved")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn made(dir: &Path, id: &str, pieces: usize) -> PathBuf {
+        let d = dir.join("made");
+        fs::create_dir_all(&d).unwrap();
+        for i in 0..pieces {
+            for l in ["", "+hi", "+lo"] {
+                fs::write(d.join(format!("up_{id}_{i}{l}.zdd")), b"x").unwrap();
+            }
+        }
+        d
+    }
+    #[test]
+    fn an_upload_is_always_new_and_delete_takes_only_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        add(&root, &made(t.path(), "0a0b0c0d", 2), "0a0b0c0d", "Same", 2).unwrap();
+        add(&root, &made(t.path(), "11112222", 1), "11112222", "Same", 1).unwrap();
+        assert_eq!(list(&root).iter().map(|c| (c.name.as_str(), c.pieces, c.whole)).collect::<Vec<_>>(), [("Same", 2, true), ("Same", 1, true)]);
+        // the same id again: refused, and the one that is there stays whole
+        assert!(add(&root, &t.path().join("made"), "0a0b0c0d", "Other", 2).is_err());
+        assert!(list(&root).iter().any(|c| c.id == "0a0b0c0d" && c.name == "Same" && c.whole));
+        fs::write(stream_dir(&root).join("clouded_body.zdd"), b"y").unwrap();
+        delete(&root, "0a0b0c0d").unwrap();
+        assert_eq!(list(&root).len(), 1);
+        let left = fs::read_dir(stream_dir(&root)).unwrap().count();
+        assert_eq!(left, 3 + 1);
+        for bad in ["", "..", "0a0b0c0d", "../../x", "ABCDEF01"] {
+            assert!(delete(&root, bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn half_an_upload_leaves_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        let dir = made(t.path(), "0a0b0c0d", 2);
+        fs::remove_file(dir.join("up_0a0b0c0d_1+lo.zdd")).unwrap();
+        assert!(add(&root, &dir, "0a0b0c0d", "Half", 2).is_err());
+        assert!(list(&root).is_empty());
+        assert_eq!(fs::read_dir(stream_dir(&root)).unwrap().count(), 0);
+        assert!(play_env(&root).is_empty());
+    }
+}
+
+/// With a real Blender and a real game folder, so only when asked for:
+/// `LARP_TEST_GAME=<game folder> LARP_TEST_BLENDS=<folder of make_test_files.py>`, `--ignored`.
+#[cfg(test)]
+#[test]
+#[ignore]
+fn real_files_become_characters_or_are_refused() {
+    let env = |k: &str| PathBuf::from(std::env::var_os(k).expect("both folders"));
+    let (game, blends) = (env("LARP_TEST_GAME"), env("LARP_TEST_BLENDS"));
+    let t = tempfile::tempdir().unwrap();
+    let up = |f: &str| upload(t.path(), &game, &blends.join(f), &|_| {}).unwrap();
+    for f in ["bad_bones.blend", "bad_fake.blend", "bad_norig.blend"] {
+        let r = up(f);
+        assert!(r.made.is_none() && !r.problems.is_empty(), "{f}: {r:?}");
+    }
+    assert!(list(t.path()).is_empty());
+    let (one, two) = (up("good_mixamo.blend"), up("good_mixamo.blend"));
+    assert!(one.made.as_deref() == Some("good_mixamo") && two.made.is_some(), "{one:?} {two:?}");
+    let all = list(t.path());
+    assert!(all.len() == 2 && all.iter().all(|c| c.whole) && all[0].id != all[1].id, "{all:?}");
+    assert_eq!(play_env(t.path()).len(), 2);
+    let wrong = upload(t.path(), t.path(), &blends.join("good_mixamo.blend"), &|_| {});
+    assert!(wrong.is_err() || wrong.unwrap().made.is_none());
+    assert_eq!(list(t.path()).len(), 2);
+}
