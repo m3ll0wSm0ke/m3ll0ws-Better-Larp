@@ -233,6 +233,7 @@ impl AppState {
                 let sw_y = r.y + 108.;
                 let master_r = Rect::new(r.x + 18., sw_y, 228., 32.);
                 p.rect(master_r, BASE.with_alpha(190), 10.);
+                self.light(p, MOD_VISE_MASTER, master_r, 10.);
                 p.border(master_r, LINE, 1., 10., None);
                 label(
                     p,
@@ -251,11 +252,12 @@ impl AppState {
                     master_on,
                 );
                 p.hit(MOD_VISE_MASTER, Part::Toggle, master_r);
-                self.mark(p, MOD_VISE_MASTER, master_r);
+                self.ring(p, MOD_VISE_MASTER, master_r, 14.);
 
                 if let Some(menu_on) = self.mod_inv.vise_menu_enabled {
                     let menu_r = Rect::new(master_r.right() + 12., sw_y, 270., 32.);
                     p.rect(menu_r, BASE.with_alpha(190), 10.);
+                    self.light(p, MOD_VISE_MENU, menu_r, 10.);
                     p.border(menu_r, LINE, 1., 10., None);
                     label(
                         p,
@@ -273,7 +275,7 @@ impl AppState {
                         menu_on,
                     );
                     p.hit(MOD_VISE_MENU, Part::Toggle, menu_r);
-                    self.mark(p, MOD_VISE_MENU, menu_r);
+                    self.ring(p, MOD_VISE_MENU, menu_r, 14.);
                 }
             }
         }
@@ -401,9 +403,10 @@ impl AppState {
 
         p.rect(
             r,
-            super::chrome::veil(if selected { 0.19 } else if row_hot { 0.15 } else { 0.08 }),
+            super::chrome::veil(if selected { 0.19 } else { 0.08 }),
             12.,
         );
+        self.light_if(p, base_id, row_hot, r, 12., false);
         p.border(
             r,
             if selected { CYAN } else { super::chrome::veil(0.1) },
@@ -444,7 +447,7 @@ impl AppState {
         // Strictly disjoint row-select hit on the left 500px
         let select_hit = Rect::new(r.x, r.y, 502., r.h);
         p.hit(base_id, Part::Row, select_hit);
-        self.mark(p, base_id, select_hit);
+        self.ring(p, base_id, select_hit, 14.);
 
         // Right-side controls (disjoint from select_hit and from each other)
         self.button(
@@ -469,7 +472,7 @@ impl AppState {
         let tog_hit = Rect::new(r.right() - 78., r.y + 12., 68., 40.);
         self.toggle(p, toggle_id, r.right() - 70., r.y + 17., entry.enabled);
         p.hit(toggle_id, Part::Toggle, tog_hit);
-        self.mark(p, toggle_id, tog_hit);
+        self.ring(p, toggle_id, tog_hit, 14.);
     }
 
     fn paint_mods_sidebar(&mut self, p: &mut Painter, x: f32, y: f32) {
@@ -495,6 +498,7 @@ impl AppState {
             },
             10.,
         );
+        self.light(p, MOD_CLEAN_LAUNCH, clean_r, 10.);
         p.border(
             clean_r,
             if self.cfg.mods.clean_launch {
@@ -523,7 +527,7 @@ impl AppState {
             clean_on,
         );
         p.hit(MOD_CLEAN_LAUNCH, Part::Toggle, clean_r);
-        self.mark(p, MOD_CLEAN_LAUNCH, clean_r);
+        self.ring(p, MOD_CLEAN_LAUNCH, clean_r, 14.);
 
         let active_n = self.mod_inv.active_count();
         let conf_n = self.mod_inv.conflicts.len();

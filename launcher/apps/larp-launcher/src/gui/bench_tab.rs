@@ -127,12 +127,13 @@ impl AppState {
             let r = Rect::new(left.x + 24., left.y + 62. + i as f32 * 104., left.w - 48., 94.);
             let on = self.bench.choice == choice;
             p.rect(r, if on { CYAN.alpha(0.16) } else { veil(0.08) }, 16.);
+            self.light(p, id, r, 16.);
             p.border(r, if on { CYAN.alpha(0.75) } else { veil(0.2) }, 1., 16., None);
             label(p, name, r.x + 18., r.y + 30., 18., WHITE);
             p.wrap(about, r.x + 18., r.y + 56., r.w - 36., ty(14.), SUB);
             if !running {
                 p.hit(id, Part::Button, r);
-                self.mark(p, id, r);
+                self.ring(p, id, r, 14.);
             }
         }
         // Paragraphs one under the other, each as tall as its lines.
