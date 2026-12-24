@@ -120,8 +120,8 @@ impl AppState {
         // The two choices.
         label(p, "Choose a test", left.x + 24., left.y + 40., 21., WHITE);
         let cards = [
-            (BENCH_DRIVE, Choice::Drive, "Drive", "The recorded 83 s drive through the city: one warm-up lap, three measured, and one looking around."),
-            (BENCH_FULL, Choice::Full, "Full", "The drive, then the police fight: three stars until the street is clear, then 60 s at six. One short round, then three."),
+            (BENCH_DRIVE, Choice::Drive, "Drive", "The recorded 83 s drive: one warm-up lap, three measured, one looking around."),
+            (BENCH_FULL, Choice::Full, "Full", "The drive, then a police fight up to six stars: one short round, then three of 60 s."),
         ];
         for (i, (id, choice, name, about)) in cards.into_iter().enumerate() {
             let r = Rect::new(left.x + 24., left.y + 62. + i as f32 * 104., left.w - 48., 94.);
