@@ -30,7 +30,7 @@ pub struct MfgRelease<'a> {
 pub struct DownloadedUnlocker(Vec<u8>);
 
 impl MfgRelease<'_> {
-    pub fn download(self, http: &impl HttpClient) -> Result<DownloadedUnlocker> {
+    pub fn download(self, http: &dyn HttpClient) -> Result<DownloadedUnlocker> {
         let zip = http
             .get_bytes(self.url, MAX_DLL as usize)
             .context("Could not download the MFG Unlocker. You can also locate a DLL or ZIP")?;

@@ -8,7 +8,7 @@ use super::{
     paint::{BASE, CYAN, LINE, LIST_X, SIDE_W, SUB, WHITE, fit, label},
     *,
 };
-use larp_launcher::mods::updates::{self, Book, Latest};
+use larp_launcher::{mods::updates::{self, Book, Latest}, updater::UpdateStage};
 use std::collections::BTreeMap;
 
 pub(super) const LINK: u32 = 1950;
@@ -134,8 +134,10 @@ impl AppState {
                 ensure!(!files.is_empty(), "No ASI or DLL mods to update");
                 launch::ensure_idle(&root)?;
                 let (http, mut book) = (self.http.clone(), self.mod_upd.book.clone());
-                self.start("Updating all mods", move |_| {
-                    let done = updates::update_all(&*http, &root, &files, &mut book, &|| launch::ensure_idle(&root));
+                self.start_watched("Updating all mods", http, move |net| {
+                    let all = files.len();
+                    let say = |stage, n, name: &str| net.part(stage, name, Some((n, all)));
+                    let done = updates::update_all(net, &root, &files, &mut book, &|| launch::ensure_idle(&root), &say);
                     updates::save(&root, &book)?;
                     Ok(Job::ModsAllUpdated(book, done))
                 })?;
@@ -158,9 +160,12 @@ impl AppState {
                 };
                 launch::ensure_idle(&root)?;
                 let (http, mut book) = (self.http.clone(), self.mod_upd.book.clone());
-                self.start("Updating mod", move |_| {
+                self.start_watched("Updating mod", http, move |net| {
                     launch::ensure_idle(&root)?;
-                    let bytes = updates::download(&*http, &latest)?;
+                    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    net.stage(UpdateStage::Downloading, &name);
+                    let bytes = updates::download(net, &latest)?;
+                    net.stage(UpdateStage::Applying, &name);
                     let done = updates::install(&root, &file, &latest, &bytes, &mut book)?;
                     updates::save(&root, &book)?;
                     Ok(Job::ModUpdated(book, key(&file), done))

@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     let root = std::path::absolute(args.first().context("install folder")?)?;
     let wanted = args.get(1).context("version")?;
     if wanted == "--mfg" {
-        extras::get_mfg(&root, &WinHttpClient, &AtomicUsize::new(0))?;
+        extras::get_mfg(&root, &WinHttpClient)?;
         println!("MFG unlocker installed: {}", extras::mfg_installed(&root));
         return Ok(());
     }

@@ -94,6 +94,12 @@ impl Multi {
             Some((done, all)) => format!("Getting the {}… {:.1} of {:.1} MB", job.what, mb(done), mb(all)),
         })
     }
+    /// How much of the join's download is here; `Some(None)` while that is not known.
+    pub fn join_share(&self) -> Option<Option<f32>> {
+        let job = self.job.as_ref()?;
+        let at = *job.progress.lock().unwrap_or_else(|e| e.into_inner());
+        Some(at.filter(|(_, all)| *all > 0).map(|(done, all)| (done as f32 / all as f32).clamp(0., 1.)))
+    }
     pub fn mod_on(&self, name: &str) -> bool {
         !self.prefs.mods_off.iter().any(|m| m.eq_ignore_ascii_case(name))
     }

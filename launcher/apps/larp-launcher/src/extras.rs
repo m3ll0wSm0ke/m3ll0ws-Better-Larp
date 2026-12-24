@@ -7,7 +7,6 @@ use std::{
     fs,
     io::{Read, Write},
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 /// MFG Unlocker by dashdogy (MIT, with Intel-derived parts under Intel's terms, so it is not redistributed here).
@@ -36,9 +35,9 @@ pub fn needs_mfg(c: &LmbConfig, gpu: Option<&str>) -> bool {
         && g.frame_warp == "off"
 }
 
-pub fn get_mfg(root: &Path, http: &dyn HttpClient, progress: &AtomicUsize) -> Result<()> {
+pub fn get_mfg(root: &Path, http: &dyn HttpClient) -> Result<()> {
     ensure!(!mfg_installed(root), "The MFG unlocker is already installed");
-    let zip = http.get_with_progress(MFG_URL, 64 << 20, progress)?;
+    let zip = http.get_bytes(MFG_URL, 64 << 20)?;
     put_mfg(root, &zip, MFG_SHA256)
 }
 
@@ -107,13 +106,13 @@ pub fn needs_nr(root: &Path, c: &LmbConfig, hw: &Hardware) -> bool {
     c.graphics.dlss_nr && nr_member(hw).is_some() && !frontier::dlss_nr_ready(root, &c.graphics.dlss_nr_build, hw)
 }
 
-/// Downloads the model's file, counting MiB in `progress`. It appears under its name only whole and checked.
-pub fn get_nr(root: &Path, hw: &Hardware, http: &dyn HttpClient, progress: &AtomicUsize) -> Result<()> {
+/// Downloads the model's file; `count` hears the bytes done and the bytes there are. It appears under its name only whole and checked.
+pub fn get_nr(root: &Path, hw: &Hardware, http: &dyn HttpClient, count: &dyn Fn(u64, u64)) -> Result<()> {
     let member = nr_member(hw).context("DLSS 5 needs a GeForce RTX card")?;
-    get_member(root, NR_URL, member, http, progress)
+    get_member(root, NR_URL, member, http, count)
 }
 
-fn get_member(root: &Path, url: &str, m: &Member, http: &dyn HttpClient, progress: &AtomicUsize) -> Result<()> {
+fn get_member(root: &Path, url: &str, m: &Member, http: &dyn HttpClient, count: &dyn Fn(u64, u64)) -> Result<()> {
     let path = inside(root, Path::new(m.to))?;
     ensure!(!path.try_exists()?, "The DLSS 5 file is already there");
     let dir = path.parent().context("parent")?;
@@ -129,7 +128,7 @@ fn get_member(root: &Path, url: &str, m: &Member, http: &dyn HttpClient, progres
         "The DLSS 5 download is not the expected file"
     );
     let from = m.at + 30 + word(26) + word(28);
-    let parts = Parts { http, url, next: from, end: from + m.packed, part: Vec::new(), read: 0, progress, done: 0 };
+    let parts = Parts { http, url, next: from, end: from + m.packed, part: Vec::new(), read: 0, count, done: 0, all: m.packed };
     let mut unpacked = flate2::read::DeflateDecoder::new(parts).take(m.size + 1);
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let mut hash = Sha256::new();
@@ -161,8 +160,9 @@ struct Parts<'a> {
     end: u64,
     part: Vec<u8>,
     read: usize,
-    progress: &'a AtomicUsize,
-    done: usize,
+    count: &'a dyn Fn(u64, u64),
+    done: u64,
+    all: u64,
 }
 
 impl Read for Parts<'_> {
@@ -186,8 +186,8 @@ impl Read for Parts<'_> {
             };
             self.next += len as u64;
             self.read = 0;
-            self.done += len;
-            self.progress.store(self.done >> 20, Relaxed);
+            self.done += len as u64;
+            (self.count)(self.done, self.all);
         }
         let n = to.len().min(self.part.len() - self.read);
         to[..n].copy_from_slice(&self.part[self.read..self.read + n]);
@@ -241,12 +241,13 @@ mod tests {
         let sha: &'static str = Box::leak(format!("{:x}", Sha256::digest(&model)).into_boxed_str());
         let member = Member { name: "model.dll", at, packed, size: model.len() as u64, sha256: sha, to: "bin/x/model.dll" };
         let d = tempfile::tempdir()?;
-        let progress = AtomicUsize::new(0);
+        let seen = std::cell::Cell::new((0, 0));
+        let count = |done, all| seen.set((done, all));
         let http = Ranges(zip, Cell::new(0));
-        get_member(d.path(), "u", &member, &http, &progress)?;
+        get_member(d.path(), "u", &member, &http, &count)?;
         assert!(fs::read(d.path().join(member.to))? == model);
-        assert_eq!(progress.load(Relaxed), packed as usize >> 20);
-        assert!(get_member(d.path(), "u", &member, &http, &progress).is_err(), "already there");
+        assert_eq!(seen.get(), (packed, packed));
+        assert!(get_member(d.path(), "u", &member, &http, &count).is_err(), "already there");
 
         for wrong in [
             Member { sha256: MFG_SHA256, to: "bin/y/model.dll", ..member },
@@ -254,7 +255,7 @@ mod tests {
             Member { name: "other.dll", to: "bin/y/model.dll", ..member },
         ] {
             http.1.set(0);
-            assert!(get_member(d.path(), "u", &wrong, &http, &progress).is_err());
+            assert!(get_member(d.path(), "u", &wrong, &http, &count).is_err());
             assert_eq!(fs::read_dir(d.path().join("bin/y"))?.count(), 0, "nothing half done is left");
         }
         Ok(())
@@ -295,7 +296,7 @@ mod tests {
         let d = tempfile::tempdir_in(std::env::var("LARP_NR_TEST_DIR")?)?;
         for m in [&NR_OPEN, &NR_SIGNED] {
             let start = std::time::Instant::now();
-            get_member(d.path(), NR_URL, m, &crate::updater::WinHttpClient, &AtomicUsize::new(0))?;
+            get_member(d.path(), NR_URL, m, &crate::updater::WinHttpClient, &|_, _| {})?;
             println!("{} in {:.0?}", m.to, start.elapsed());
         }
         Ok(())
@@ -328,14 +329,13 @@ mod tests {
         zip.write_all(b"dll")?;
         let zip = zip.finish()?.into_inner();
         let d = tempfile::tempdir()?;
-        let progress = AtomicUsize::new(0);
-        assert!(get_mfg(d.path(), &Serve(zip.clone()), &progress).is_err(), "wrong hash");
+        assert!(get_mfg(d.path(), &Serve(zip.clone())).is_err(), "wrong hash");
         assert!(!mfg_installed(d.path()));
 
         put_mfg(d.path(), &zip, &format!("{:x}", Sha256::digest(&zip)))?;
         assert_eq!(fs::read(d.path().join(MFG_DLL))?, b"dll");
         assert!(mfg_installed(d.path()));
-        assert!(get_mfg(d.path(), &Serve(zip), &progress).is_err(), "already there");
+        assert!(get_mfg(d.path(), &Serve(zip)).is_err(), "already there");
         assert_eq!(fs::read(d.path().join(MFG_DLL))?, b"dll");
         Ok(())
     }

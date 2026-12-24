@@ -18,7 +18,6 @@ use std::{
     fs,
     io::{Cursor, Read},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 pub const DEFAULT_VISE_RELEASE_API: &str =
@@ -247,11 +246,10 @@ pub fn install_vise_online(
     root: &Path,
     cfg: &LmbConfig,
     client: &dyn HttpClient,
-    progress: Option<&AtomicUsize>,
+    say: &dyn Fn(crate::updater::UpdateStage),
 ) -> Result<ViseInstallResult> {
-    if let Some(p) = progress {
-        p.store(10, Ordering::Relaxed);
-    }
+    use crate::updater::UpdateStage;
+    say(UpdateStage::Checking);
     let info = check_latest_vise(&cfg.mods.vise_release_url, client)?;
     let mut expected_sha = info.asset_sha256.clone();
 
@@ -273,21 +271,12 @@ pub fn install_vise_online(
             .map(|(_, h)| h.clone());
     }
 
-    if let Some(p) = progress {
-        p.store(35, Ordering::Relaxed);
-    }
+    say(UpdateStage::Downloading);
     let zip_bytes = client
         .get_bytes(&info.asset_url, MAX_VISE_ZIP_BYTES)
         .with_context(|| format!("Failed to download {}", info.asset_name))?;
-    if let Some(p) = progress {
-        p.store(75, Ordering::Relaxed);
-    }
-
-    let res = install_vise_from_zip_bytes(root, &zip_bytes, expected_sha.as_deref(), cfg)?;
-    if let Some(p) = progress {
-        p.store(100, Ordering::Relaxed);
-    }
-    Ok(res)
+    say(UpdateStage::Applying);
+    install_vise_from_zip_bytes(root, &zip_bytes, expected_sha.as_deref(), cfg)
 }
 
 /// Tier 3 offline/local installer: install VISE directly from a local `.zip` bundle.
@@ -1033,7 +1022,7 @@ mod tests {
         ]));
 
         let cfg = LmbConfig::default(); // kbm_enabled = true, vise_auto_disable_mnk = true
-        let res = install_vise_online(root, &cfg, &client, None)?;
+        let res = install_vise_online(root, &cfg, &client, &|_| {})?;
         assert_eq!(res.version, "0.7.1");
         assert!(res.backed_up_foreign_xinput.is_some());
         assert!(root.join("bin/xinput1_4.dll.pre-vise.bak").is_file());
