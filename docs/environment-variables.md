@@ -132,12 +132,12 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
 | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
 | `LARP_NVIDIA_SHADOW_REPLACE` | `auto`, `1`/`o3`, `od`, `0` | `auto` | Controls `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) on Windows NVIDIA. `auto` uses `-O3` on Ada/Ampere/Turing (`#1201`) and selects the `nvidia-od` `-Od` sidecar on Blackwell `616.00..620.99` to avoid `ptxas` OOM (`#249`/`#1215`); `1`/`o3` forces `-O3`, `od` forces `-Od`, `0` skips the replacement. |
-| `LARP_TABLE_DIRECT_READ` | `0`, `1` | `0` (off) | Reads the records of a descriptor table the thread has just filled without asking their stripes. |
-| `LARP_TABLE_AHEAD` | `0`, `1` | `0` (off) | Prefetches the staged views a table's list is about to name. |
+| `LARP_TABLE_DIRECT_READ` | `0`, `1` | `1` (on) | Reads the records of a descriptor table the thread has just filled without asking their stripes. |
+| `LARP_TABLE_AHEAD` | `0`, `1` | `1` (on) | Prefetches the staged views a table's list is about to name. |
 | `LARP_TABLE_DIRECT_CHECK` | `0`, `1` | `0` (off) | Diagnostic, slow: with `LARP_TABLE_DIRECT_READ=1`, compares each record with a striped read and warns of a striped write into a page that held such a table. |
-| `LARP_HEAPFEED_BEHIND` | `0`, `1` | `0` (off) | The pages an enqueue announces are copied into the card's memory by one worker instead of the game's render thread; the submission that reads them waits for it. |
+| `LARP_HEAPFEED_BEHIND` | `0`, `1` | `1` (on) | The pages an enqueue announces are copied into the card's memory by one worker instead of the game's render thread; the submission that reads them waits for it. |
 | `LARP_HEAPFEED_BEHIND_CHECK` | `0`, `1` | `0` (off) | Diagnostic: with `LARP_HEAPFEED_BEHIND=1`, sums each page at the hand-over and after its copy, and warns if it changed. |
-| `LARP_MIP_RELEASE_LATER` | `0`, `1` | `0` (off) | A streamed texture the game gives back is taken apart by a worker after the next submission instead of on the game's render thread. |
+| `LARP_MIP_RELEASE_LATER` | `0`, `1` | `1` (on) | A streamed texture the game gives back is taken apart by a worker after the next submission instead of on the game's render thread. |
 | `LARP_MIP_RELEASE_CHECK` | `0`, `1` | `0` (off) | Diagnostic: with `LARP_MIP_RELEASE_LATER=1`, warns when the game uses a texture handle it has given back, and logs how late the releases ran. |
 | `LARP_FLIP` | names of live switches, comma separated | unset | Measuring aid: turns them on and off while the game runs and logs each block, so both sides see the same scene. |
 | `LARP_FLIP_MS` | integer from `100` | `2000` | Length of one `LARP_FLIP` block in milliseconds. |

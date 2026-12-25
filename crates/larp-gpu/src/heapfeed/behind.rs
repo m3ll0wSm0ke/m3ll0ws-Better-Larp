@@ -1,4 +1,4 @@
-//! `LARP_HEAPFEED_BEHIND=1` (off by default): the bytes of an enqueue's pages go into the card
+//! `LARP_HEAPFEED_BEHIND` (on by default): the bytes of an enqueue's pages go into the card
 //! buffer behind the title's render thread, on one worker.
 //!
 //! Each batch holds an [`InFlightGuard`] taken on the announcing thread, so the submission whose

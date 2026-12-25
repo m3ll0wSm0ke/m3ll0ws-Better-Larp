@@ -41,14 +41,17 @@ pub(crate) static REFLEX_WAIT: Live = Live::new("LARP_REFLEX_WAIT", true);
 pub(crate) static KEPT_CLOSE: Live = Live::new("LARP_KEPT_CLOSE", true);
 /// Without Reflex a game tick waits at its beginning for what its frame would have waited at the end (`crate::latetick`).
 pub(crate) static LATE_TICK: Live = Live::new("LARP_LATE_TICK", false);
+// The next four (am-not-a-dog's) are on since 2.0.8: together in seven fast rides with friends' cars, on and off every second: 31.9 fps against
+// 31.5 without the cap, 1% low 20.7 against 19.5, with the cap no difference; their checks found nothing in 280 million records, 220,000
+// copies and 210,000 releases.
 /// The records of a table the thread has just filled are read as they lie (`State::stand`).
-pub(crate) static TABLE_DIRECT_READ: Live = Live::new("LARP_TABLE_DIRECT_READ", false);
+pub(crate) static TABLE_DIRECT_READ: Live = Live::new("LARP_TABLE_DIRECT_READ", true);
 /// The staged views a list is about to name are fetched ahead of the walk over them (`descriptor::stage::ahead`).
-pub(crate) static TABLE_AHEAD: Live = Live::new("LARP_TABLE_AHEAD", false);
+pub(crate) static TABLE_AHEAD: Live = Live::new("LARP_TABLE_AHEAD", true);
 /// A mip handle the title gives back is taken apart by a worker after the next submission (`crate::mips` `later`).
-pub(crate) static MIP_RELEASE_LATER: Live = Live::new("LARP_MIP_RELEASE_LATER", false);
+pub(crate) static MIP_RELEASE_LATER: Live = Live::new("LARP_MIP_RELEASE_LATER", true);
 /// An enqueue's pages are copied behind the render thread (`heapfeed::behind`).
-pub(crate) static HEAPFEED_BEHIND: Live = Live::new("LARP_HEAPFEED_BEHIND", false);
+pub(crate) static HEAPFEED_BEHIND: Live = Live::new("LARP_HEAPFEED_BEHIND", true);
 static ALL: [&Live; 18] =
     [&HEAPFEED_BEHIND, &MIP_RELEASE_LATER, &TABLE_DIRECT_READ, &TABLE_AHEAD, &KEPT_CLOSE, &REFLEX_WAIT, &LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 

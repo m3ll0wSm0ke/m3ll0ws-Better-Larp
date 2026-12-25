@@ -1,4 +1,4 @@
-//! `LARP_MIP_RELEASE_LATER=1` (live, off by default): a mip handle the title gives back
+//! `LARP_MIP_RELEASE_LATER` (live, on by default): a mip handle the title gives back
 //! ([`super::release`]) is taken apart by a worker after the next submission, not by the title's
 //! render thread.
 //!
@@ -173,7 +173,8 @@ mod tests {
     #[test]
     fn a_handle_given_back_lives_until_the_worker_has_it_and_no_handle_is_lost() {
         let (a, b, now) = (handed(), handed(), handed());
-        assert!(!give(a), "off by default: the caller releases it");
+        crate::live::MIP_RELEASE_LATER.set(false);
+        assert!(!give(a), "off: the caller releases it");
         super::super::release(now);
         assert!(!lives(now), "off: gone at once");
 
@@ -198,5 +199,6 @@ mod tests {
         }
         super::super::release(next);
         assert!(!lives(next));
+        crate::live::MIP_RELEASE_LATER.set(true);
     }
 }
