@@ -1886,9 +1886,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         let from = address.max(start);
         let to = end.min(stop);
         if from < to {
-            if behind::on() {
-                behind::shared().settle(from, to);
-            }
+            // (Also after the switch went off: a batch may still be on its way.)
+            behind::shared().settle(from, to);
             written_rebar_fast(start, stop, mapped_base, from, to, event);
         }
         return;
