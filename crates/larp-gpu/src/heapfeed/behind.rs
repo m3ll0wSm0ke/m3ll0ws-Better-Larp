@@ -26,8 +26,7 @@ const SPIN: Duration = Duration::from_micros(30);
 const PER_LINE: u64 = 20_000;
 
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_HEAPFEED_BEHIND").is_ok_and(|v| v.trim() == "1"))
+    crate::live::HEAPFEED_BEHIND.on()
 }
 
 fn checking() -> bool {
