@@ -227,7 +227,48 @@ pub enum Mode {
 
 /// NVAPI's calls, or why there are none; looked for when the mode is first
 /// asked to be on.
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+static API: ApiCell = ApiCell { native: OnceLock::new(), streamline: OnceLock::new() };
+
+/// The calls of the provider in force: NVAPI's, or Streamline's from the moment its Reflex is there (at the start, or
+/// once frame generation is turned on while playing).
+struct ApiCell {
+    native: OnceLock<Result<Api, String>>,
+    streamline: OnceLock<Result<Api, String>>,
+}
+
+impl ApiCell {
+    fn cell(&self) -> &OnceLock<Result<Api, String>> {
+        if crate::slfg::reflex_ready() { &self.streamline } else { &self.native }
+    }
+
+    fn get(&self) -> Option<&Result<Api, String>> {
+        self.cell().get()
+    }
+
+    fn get_or_init(&self, load: fn() -> Result<Api, String>) -> &Result<Api, String> {
+        self.cell().get_or_init(load)
+    }
+}
+
+/// Reflex goes over to Streamline in a running game: the driver's own mode is turned off and the mode asked for is given
+/// again, to the new provider.
+pub(crate) fn provider_changed() {
+    let mut driver = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+    let off = Setting { mode: Mode::Off as u8, backend: BACKEND_NVAPI, interval_us: 0 };
+    if driver.active()
+        && let Some(Ok(api)) = API.native.get()
+        && !api.streamline
+    {
+        let _ = nvapi_set(api.set_sleep_mode, api.device, off);
+    }
+    *driver = Driver::new();
+    GIVEN.store(NONE, Relaxed);
+    ACTIVE.store(false, Relaxed);
+    let epoch = applied().epoch;
+    APPLIED.store(Applied { setting: Setting { backend: BACKEND_UNLOADED, ..off }, epoch }.pack(), Release);
+    drop(driver);
+    provider_reset();
+}
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);

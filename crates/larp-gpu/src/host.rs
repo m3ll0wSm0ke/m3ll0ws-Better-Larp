@@ -23915,18 +23915,25 @@ impl Host {
         // picture waits behind the next frame's draws and reaches the screen
         // together with the frame it should come before. Made again as a start
         // with frame generation on makes it (queue and buffers).
+        // DLSS's own generator is started first where the card has it ([`crate::slfg::late`]).
+        let late = presenter.as_ref().map_or(crate::slfg::Late::No, |_| crate::slfg::late(&self.device));
         if let Some(p) = presenter.as_ref()
-            && remake_for_generation(
-                p.for_generation,
-                crate::dlssfg::asked_count() != 0,
-                crate::xefg::on() || crate::xefg::presents() || crate::slfg::live(),
-            )
+            && (late == crate::slfg::Late::Ready
+                || late == crate::slfg::Late::No
+                    && remake_for_generation(
+                        p.for_generation,
+                        crate::dlssfg::asked_count() != 0,
+                        crate::xefg::on() || crate::xefg::presents() || crate::slfg::live(),
+                    ))
         {
             settle_now(WHY_SYNC);
             if !drained(crate::dlssfg::before_resize(self, p.present_queue.as_deref(), true), frame, None) {
                 return None;
             }
-            tracing::info!(frame, "swap chain: made again for frame generation, turned on while playing");
+            tracing::info!(frame, ?late, "swap chain: made again for frame generation, turned on while playing");
+            if late == crate::slfg::Late::Ready {
+                crate::reflex::provider_changed();
+            }
             *presenter = None;
         }
         if presenter.is_none() {
@@ -23960,6 +23967,7 @@ impl Host {
         }
         if !streamline
             && !xefg
+            && late != crate::slfg::Late::Coming
             && crate::dlssfg::present(
                 self,
                 &p.swap_chain,

@@ -127,7 +127,7 @@ fn edit_needs_proxy_restart(backend: BackendAsk, armed: bool) -> bool {
 pub(crate) fn dlss_edit_needs_restart(proxied: bool) -> bool {
     static BACKEND: OnceLock<BackendAsk> = OnceLock::new();
     let backend = *BACKEND.get_or_init(|| backend_ask(std::env::var("LARP_FG_BACKEND").ok().as_deref()));
-    edit_needs_proxy_restart(backend, proxied)
+    edit_needs_proxy_restart(backend, proxied) && !late_possible()
 }
 
 fn backend_streamline_from(env: Option<&str>, preferred: bool, inputs: BackendInputs) -> bool {
@@ -419,6 +419,115 @@ pub(crate) fn init() {
             }
         }
     });
+}
+
+// Frame generation turned on in a game started with it off. A start leaves Streamline out then (it costs frame rate and
+// startup time even while it generates nothing), and FSR's generated pictures ghost where DLSS's do not. So Streamline
+// is loaded at the moment it is first asked for, on a thread of its own; the picture stays plain until it is there, and
+// the swap chain is then made again through it. `LARP_FG_LIVE_START=0`: as before (FSR, or a restart).
+
+const LATE_NONE: u32 = 0;
+const LATE_STARTING: u32 = 1;
+const LATE_OVER: u32 = 2;
+static LATE: AtomicU32 = AtomicU32::new(LATE_NONE);
+static LATE_UNLOCKER: OnceLock<fn(bool) -> bool> = OnceLock::new();
+
+/// What a start of Streamline in a running game means for this present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Late {
+    /// Nothing: not asked for, not possible here, or it failed.
+    No,
+    /// On its way: present plainly, generate with nothing else.
+    Coming,
+    /// There: the swap chain is to be made again through it.
+    Ready,
+}
+
+/// How the process loads the external MFG Unlocker (RTX 20 and 30) after the start: with `false` only says whether it
+/// could, with `true` loads it and says whether it is in.
+pub fn set_late_unlocker(load: fn(bool) -> bool) {
+    let _ = LATE_UNLOCKER.set(load);
+}
+
+/// The rule of [`late_possible`], without what this PC has.
+fn late_from(switch: Option<&str>, ask: BackendAsk, inputs: BackendInputs, needs_unlocker: bool, unlocker: bool) -> bool {
+    !switch.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+        && ask != BackendAsk::Native
+        && !(inputs.frame_warp && !inputs.warp_with_fg)
+        && !inputs.xefg
+        && !inputs.wine
+        && inputs.nvidia
+        && inputs.runtime_found
+        && (!needs_unlocker || unlocker)
+}
+
+/// Streamline can still be started in this run.
+fn late_possible() -> bool {
+    static HERE: OnceLock<bool> = OnceLock::new();
+    LATE.load(Acquire) != LATE_OVER
+        && !backend_streamline()
+        && *HERE.get_or_init(|| {
+            let ask = backend_ask(std::env::var("LARP_FG_BACKEND").ok().as_deref());
+            let wine = crate::host::on_wine();
+            let runtime_found = find_runtime().is_ok();
+            let inputs = BackendInputs {
+                frame_warp: crate::framewarp::wanted(),
+                warp_with_fg: crate::framewarp::with_fg(),
+                xefg: crate::xefg::on(),
+                nvidia: !wine && runtime_found && crate::nvapi::ensure_initialized().is_ok(),
+                wine,
+                runtime_found,
+                ..BackendInputs::default()
+            };
+            let needs_unlocker = inputs.nvidia && matches!(crate::mfg::arch(), crate::mfg::Arch::AmpereTuring);
+            let unlocker = needs_unlocker && LATE_UNLOCKER.get().is_some_and(|f| f(false));
+            let switch = std::env::var("LARP_FG_LIVE_START").ok();
+            late_from(switch.as_deref(), ask, inputs, needs_unlocker, unlocker)
+        })
+}
+
+/// Called at each present of a swap chain that is not Streamline's.
+pub(crate) fn late(device: &ID3D12Device) -> Late {
+    if live() || crate::dlssfg::asked_count() == 0 {
+        return Late::No;
+    }
+    match LATE.load(Acquire) {
+        LATE_STARTING => return Late::Coming,
+        LATE_OVER => return if FG_READY.load(Acquire) { Late::Ready } else { Late::No },
+        _ => {}
+    }
+    if !crate::dlssfg::dlss_generator_selected()
+        || crate::nr::present::avoids_dlss_fg(crate::dlssfg::asked_count())
+        || !late_possible()
+    {
+        return Late::No;
+    }
+    LATE.store(LATE_STARTING, Release);
+    let device = device.clone();
+    let started = std::thread::Builder::new().name("streamline start".into()).spawn(move || {
+        let begun = std::time::Instant::now();
+        if matches!(crate::mfg::arch(), crate::mfg::Arch::AmpereTuring) {
+            let _ = LATE_UNLOCKER.get().is_some_and(|f| f(true));
+        }
+        match load_and_init() {
+            Ok(()) => device_made(&device),
+            Err(why) => {
+                tracing::warn!("Streamline frame generation, turned on while playing: {why}; the other generator is used");
+                let _ = WHY_NOT.set(why);
+            }
+        }
+        tracing::info!(
+            ready = FG_READY.load(Acquire),
+            ms = begun.elapsed().as_millis() as u64,
+            "frame generation: Streamline started while playing"
+        );
+        LATE.store(LATE_OVER, Release);
+    });
+    if started.is_err() {
+        LATE.store(LATE_OVER, Release);
+        return Late::No;
+    }
+    Late::Coming
 }
 
 const NVIDIA_VENDOR_ID: u32 = 0x10de;
@@ -3049,6 +3158,23 @@ pub(crate) mod tests {
         assert!(!backend_streamline_from(None, false, BackendInputs { runtime_found: false, ..ready }));
         assert!(!backend_streamline_from(None, false, BackendInputs { dlss_generator: false, ..ready }));
         assert!(!backend_streamline_from(None, false, BackendInputs { fg_asked: false, ..ready }));
+    }
+
+    #[test]
+    fn streamline_starts_in_a_running_game_only_where_it_can_work() {
+        let here = BackendInputs { nvidia: true, runtime_found: true, ..BackendInputs::default() };
+        let late = |switch, ask, inputs| late_from(switch, ask, inputs, false, false);
+        assert!(late(None, BackendAsk::Auto, here));
+        assert!(late(Some("1"), BackendAsk::Streamline, here));
+        assert!(!late(Some("0"), BackendAsk::Auto, here), "switched off");
+        assert!(!late(None, BackendAsk::Native, here), "another backend asked for");
+        assert!(!late(None, BackendAsk::Auto, BackendInputs { nvidia: false, ..here }), "AMD or Intel");
+        assert!(!late(None, BackendAsk::Auto, BackendInputs { runtime_found: false, ..here }), "no files");
+        assert!(!late(None, BackendAsk::Auto, BackendInputs { wine: true, ..here }), "Wine");
+        assert!(!late(None, BackendAsk::Auto, BackendInputs { frame_warp: true, ..here }), "Frame Warp");
+        assert!(!late(None, BackendAsk::Auto, BackendInputs { xefg: true, ..here }), "XeSS owns the swap chain");
+        assert!(!late_from(None, BackendAsk::Auto, here, true, false), "RTX 20/30 without the unlocker");
+        assert!(late_from(None, BackendAsk::Auto, here, true, true), "RTX 20/30 with it");
     }
 
     #[test]

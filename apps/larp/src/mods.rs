@@ -360,6 +360,25 @@ fn load_mfg() -> bool {
             streamline.is_ok(),
         )
     {
+        // Frame generation is off, but may be turned on while playing. On RTX 20 and 30 the unlocker has to be in before
+        // the card's libraries are used; Streamline itself waits until it is asked for.
+        if let Some(dll) = dll.filter(|_| !selected_adjacent)
+            && auto_external_mfg_allowed(
+                backend.as_deref(),
+                std::env::var("LARP_FRAME_GENERATOR").ok().as_deref(),
+                None,
+                streamline.is_ok(),
+            )
+            && display_names().iter().any(|name| needs_unlocker_by_name(name))
+        {
+            match load_library(&dll) {
+                Ok(()) => {
+                    UNLOCKER_WAITS.store(true, std::sync::atomic::Ordering::Release);
+                    tracing::info!(path = %dll.display(), "MFG Unlocker loaded, unused until frame generation is turned on");
+                }
+                Err(code) => tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load"),
+            }
+        }
         return adjacent.is_some();
     }
     let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
@@ -416,6 +435,52 @@ fn load_mfg() -> bool {
         }
     }
     false
+}
+
+/// The unlocker was loaded at the start with frame generation off.
+static UNLOCKER_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The display adapters' names, without DXGI (the unlocker has to be loaded before its first use).
+fn display_names() -> Vec<String> {
+    use windows_sys::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    (0..16)
+        .map_while(|i| {
+            // SAFETY: a plain structure to fill, with its size.
+            let mut device: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            let there = unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut device, 0) } != 0;
+            there.then(|| {
+                let end = device.DeviceString.iter().position(|&c| c == 0).unwrap_or(device.DeviceString.len());
+                String::from_utf16_lossy(&device.DeviceString[..end])
+            })
+        })
+        .collect()
+}
+
+/// RTX 20 and 30: DLSS frame generation only with the external unlocker.
+fn needs_unlocker_by_name(name: &str) -> bool {
+    name.split_once("RTX ").is_some_and(|(_, model)| {
+        let digits = model.bytes().take_while(u8::is_ascii_digit).count();
+        digits == 4 && matches!(&model[..2], "20" | "30")
+    })
+}
+
+/// The external unlocker for frame generation turned on while playing (`larp_hle::slfg::set_late_unlocker`): whether it
+/// is in and allowed; with `load`, put to use.
+fn late_unlocker(load: bool) -> bool {
+    if larp_hle::mfg::external_loaded() {
+        return true;
+    }
+    if larp_hle::mfg::mode() == larp_hle::mfg::Mode::Off || larp_hle::framewarp::wanted() {
+        return false;
+    }
+    // Loaded only now it does nothing: the card's libraries are in use already.
+    let there = UNLOCKER_WAITS.load(std::sync::atomic::Ordering::Acquire);
+    if there && load {
+        larp_hle::mfg::set_external_loaded(true);
+        tracing::info!("MFG Unlocker: in use from now on (Backspace opens its menu)");
+    }
+    there
 }
 
 /// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks larp's
@@ -752,6 +817,7 @@ fn plan_installed_mods() -> ModPlan {
 /// for the post-map phase, then restore the real host name.
 pub(crate) fn load_early(host: crate::host_name::Guard) -> DeferredMods {
     let skip_adjacent_winmm = load_mfg();
+    larp_hle::slfg::set_late_unlocker(late_unlocker);
     load_winmm(host.shown_as(), skip_adjacent_winmm);
     let plan = plan_installed_mods();
     if let Some(mod_dll) = detect_external_achievement_mod(&plan) {
@@ -1175,6 +1241,10 @@ mod fg_choice_tests {
         assert!(!mfg_asked_with(false, Mode::Auto));
         assert!(mfg_asked_with(false, Mode::On));
         assert!(builtin_mfg_arch(true, false, || panic!("DXGI must wait for the proxy")).is_none());
+        assert!(needs_unlocker_by_name("NVIDIA GeForce RTX 3060 Ti") && needs_unlocker_by_name("NVIDIA GeForce RTX 2070 SUPER"));
+        for other in ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5080", "NVIDIA GeForce GTX 1080", "AMD Radeon RX 7900 XTX", "NVIDIA RTX A2000", "RTX 20"] {
+            assert!(!needs_unlocker_by_name(other), "{other}");
+        }
         assert!(auto_external_mfg_allowed(None, None, None, true));
         assert!(auto_external_mfg_allowed(Some("streamline"), Some("dlss"), Some("2x"), true));
         for backend in ["ngx", "dlss_ngx", " NATIVE ", "mvfg", "fsr", "xess", "off", "0", "false", "no"] {
