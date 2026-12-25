@@ -393,6 +393,34 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// How often each place faulted, so that one that does it all the time is told less and less: the first 8 times, then the
+/// 16th, 32nd, 64th and so on. No lock and no memory of its own: it runs inside a fault. A place that finds no room (64
+/// others came first) is always told. What ends the game is told by `filter`, whatever this says.
+struct Repeats([(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU32); 64]);
+
+static REPEATS: Repeats = Repeats::new();
+
+impl Repeats {
+    const fn new() -> Self {
+        Self([const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0)) }; 64])
+    }
+
+    fn tell(&self, place: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (known, times) in &self.0 {
+            let at = match known.compare_exchange(0, place, Relaxed, Relaxed) {
+                Ok(_) => place,
+                Err(other) => other,
+            };
+            if at == place {
+                let n = times.fetch_add(1, Relaxed).wrapping_add(1);
+                return n <= 8 || n.is_power_of_two();
+            }
+        }
+        true
+    }
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -418,6 +446,13 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+        // SAFETY: as above.
+        let record = unsafe { &*(*info).ExceptionRecord };
+        // A mod's guarded read that misses is no crash. Told in full each time, with the log flushed to the drive, 120,000
+        // of them held the first 20 seconds of a game at 11 to 20 pictures a second.
+        if !kills(record) && !REPEATS.tell(record.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
@@ -1060,6 +1095,28 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod repeats_tests {
+    use super::Repeats;
+
+    #[test]
+    fn a_place_that_faults_all_the_time_is_told_less_and_less() {
+        let r = Repeats::new();
+        let told: Vec<u32> = (1..=120_000u32).filter(|_| r.tell(0x1000)).collect();
+        assert_eq!(told[..10], [1, 2, 3, 4, 5, 6, 7, 8, 16, 32]);
+        assert_eq!(told.len(), 21);
+        // another place is told in full, whatever the first one did
+        assert!((0..8).all(|_| r.tell(0x2000)) && !r.tell(0x2000));
+    }
+
+    #[test]
+    fn a_place_without_room_is_always_told() {
+        let r = Repeats::new();
+        assert!((1..=64).all(|k| r.tell(k)));
+        assert!((0..100).all(|_| r.tell(999)));
     }
 }
 

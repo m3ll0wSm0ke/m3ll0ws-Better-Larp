@@ -38,6 +38,7 @@ use feedback::{Feedback, Motors};
 mod taps;
 mod playstation;
 mod ps5_trigger;
+pub mod mod_pad;
 pub(super) mod script;
 mod sdl;
 mod stats;
@@ -732,6 +733,11 @@ fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) 
     overlay::frame(pads, keys);
     crate::settings::first_person_key(first_person_held(keys));
     // The mod's menu holds the game's input through the engine (LarpMenuHoldInput).
+    if larp_gpu::overlay::ingame::pad_nav_held() {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !mod_pad::NAV;
+        }
+    }
     larp_gpu::overlay::ingame::is_open() || larp_gpu::overlay::ingame::input_held()
 }
 
@@ -1102,6 +1108,7 @@ impl Hub {
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
+        mod_pad::publish(&raw_pads);
         let user = raw_pads.iter().flatten().any(|p| p.buttons != 0) || !keys.is_empty();
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
         if !script::host_input_isolated() {

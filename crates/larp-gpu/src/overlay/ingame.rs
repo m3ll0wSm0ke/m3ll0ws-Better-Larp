@@ -365,6 +365,20 @@ pub fn input_held() -> bool {
     held_still(HELD_AT.load(Acquire), (now() * 1000.0) as u64)
 }
 
+/// When a mod's small menu last said it takes the D-pad, A and B (ms + 1; 0: never or closed).
+static NAV_HELD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A mod says each frame that its small menu is open: the title gets the pad without the D-pad, A and B, so one walks and
+/// drives on. It lapses by itself.
+pub fn hold_pad_nav(on: bool) {
+    NAV_HELD_AT.store(if on { (now() * 1000.0) as u64 + 1 } else { 0 }, Release);
+}
+
+/// Whether a mod's small menu holds the D-pad, A and B now.
+pub fn pad_nav_held() -> bool {
+    held_still(NAV_HELD_AT.load(Acquire), (now() * 1000.0) as u64)
+}
+
 /// A mod's menu says so every frame: a hold not said again for this long has lapsed (the mod stopped, a crash).
 const HOLD_MS: u64 = 400;
 

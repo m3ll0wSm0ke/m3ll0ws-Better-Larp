@@ -59,6 +59,26 @@ pub extern "C" fn LarpPadKind() -> u32 {
     catch_unwind(|| u32::from(larp_hle::modules::gameinput::playstation_pad())).unwrap_or(0)
 }
 
+/// The player's pad, all of them put together, as `XINPUT_GAMEPAD` (12 bytes): 1 and written, or 0 with none connected.
+/// Never held back, DualSense and DualShock 4 included, which no other way of asking has. Since 2.0.8.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpPadState(to: *mut larp_hle::modules::gameinput::mod_pad::ModPad) -> u32 {
+    let Ok(Some(pad)) = catch_unwind(larp_hle::modules::gameinput::mod_pad::state) else { return 0 };
+    if to.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller gives room for one at `to`.
+    unsafe { to.write_unaligned(pad) };
+    1
+}
+
+/// Called each frame with 1 while a mod's small menu is open: the title gets no D-pad, A and B, and all the rest.
+/// 0 gives them back at once. Since 2.0.8.
+#[unsafe(no_mangle)]
+pub extern "C" fn LarpMenuHoldPadNav(on: u32) {
+    let _ = catch_unwind(|| ingame::hold_pad_nav(on != 0));
+}
+
 /// 1 when F10 or Start+Select was pressed since the last call.
 #[unsafe(no_mangle)]
 pub extern "C" fn LarpMenuAsked() -> u32 {
