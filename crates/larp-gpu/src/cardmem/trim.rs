@@ -428,7 +428,10 @@ impl Sources for Live {
         let _raised = self.raise_priority.then(Raised::enter);
         crate::resource::trim_offer(ms, frames, out);
         crate::shadow::trim_offer(ms, frames, out);
-        crate::mips::trim_offer(ms, frames, out);
+        // With `LARP_KEPT_CLOSE` the kept textures' own limit decides about them until the target is passed.
+        if !(super::kept_close() && super::figures().is_some_and(|f| f.used <= f.target())) {
+            crate::mips::trim_offer(ms, frames, out);
+        }
     }
 
     fn let_go(&mut self, kind: Kind, chosen: &[Candidate]) -> Gone {

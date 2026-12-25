@@ -2842,7 +2842,7 @@ impl Store {
             f.target(), kept_cap(), crate::heaps::large_card(dedicated) && kept_large_card_ram_ok(), dedicated,
         );
         self.trim_to_limit(frame);
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(f.kept_reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -3339,7 +3339,7 @@ pub(crate) fn trim_if_needed() {
 
 pub(crate) fn trim_kept_if_tight() {
     crate::cardmem::look_then_drain();
-    let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
+    let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.kept_reserve()) >= f.target());
     let ram_limited = kept_cap().is_none() && !kept_large_card_ram_ok()
         && crate::heaps::host_vram().is_some_and(crate::heaps::large_card);
     if !tight && !ram_limited {

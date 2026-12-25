@@ -167,6 +167,11 @@ impl Figures {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 
+    /// The reserve the kept textures give way for: the whole of it, or with `LARP_KEPT_CLOSE` a quarter on the cards it is for.
+    pub(crate) fn kept_reserve(&self) -> u64 {
+        kept_reserve_for(self.reserve(), kept_close())
+    }
+
     /// Whether the use is within the reserve under the target.
     pub(crate) fn near_target(&self) -> bool {
         self.used.saturating_add(self.reserve()) >= self.target()
@@ -208,6 +213,25 @@ pub(crate) fn compaction_threshold_for(f: Figures, tight: bool) -> u64 {
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+
+#[cfg(test)]
+mod kept_reserve_tests {
+    #[test]
+    fn kept_textures_give_way_later_only_when_asked() {
+        assert_eq!(super::kept_reserve_for(512 << 20, false), 512 << 20);
+        assert_eq!(super::kept_reserve_for(512 << 20, true), 128 << 20);
+    }
+}
+
+fn kept_reserve_for(reserve: u64, close: bool) -> u64 {
+    if close { reserve / 4 } else { reserve }
+}
+
+/// `LARP_KEPT_CLOSE` on a card it is for.
+pub(crate) fn kept_close() -> bool {
+    crate::live::KEPT_CLOSE.on()
+        && crate::heaps::host_vram().is_some_and(|d| crate::heaps::low_end(d) && d >= crate::heaps::TINY_CARD)
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;

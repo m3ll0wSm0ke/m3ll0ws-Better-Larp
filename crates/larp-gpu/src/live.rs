@@ -35,10 +35,14 @@ pub static A1_SPLIT: Live = Live::new("LARP_A1_SPLIT", false);
 pub static SLOT_HINT: Live = Live::new("LARP_SLOT_HINT", false);
 /// The driver's sleep before a game tick (`LARP_REFLEX_SLEEP` decides at the start; this one while the game runs).
 pub(crate) static REFLEX_WAIT: Live = Live::new("LARP_REFLEX_WAIT", true);
+/// On cards from 7 to under 10 GiB the kept textures give way later (`crate::cardmem::Figures::kept_reserve`): frame generation
+/// takes about 400 MiB there, and all of it came out of them. Six fast rides on 8 GiB: 58 to 59 % of the asked textures ready at
+/// once in place of 46 to 50 %, frame times the same.
+pub(crate) static KEPT_CLOSE: Live = Live::new("LARP_KEPT_CLOSE", true);
 /// Without Reflex a game tick waits at its beginning for what its frame would have waited at the end (`crate::latetick`).
 pub(crate) static LATE_TICK: Live = Live::new("LARP_LATE_TICK", false);
-static ALL: [&Live; 13] =
-    [&REFLEX_WAIT, &LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
+static ALL: [&Live; 14] =
+    [&KEPT_CLOSE, &REFLEX_WAIT, &LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
