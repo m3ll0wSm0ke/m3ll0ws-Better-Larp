@@ -4,7 +4,7 @@ Larp Launcher") and writes them as a small TrueType font, so that the title look
 Only the letters that stand in the artwork; capitals and small letters are the same shape.
 
 With --words <lettering.otf>, a few fixed holiday words are added, each drawn once with that lettering and kept as ONE
-shape at a private code (WORDS): "Happy New Year" and the years. They are fixed pictures of whole words, as the title
+shape at a private code (WORDS): "Happy New Year", "Merry Christmas!" and the years. They are fixed pictures of whole words, as the title
 is, never single letters to type with (owner, 2026-12-23: New Year's in the title's lettering; Pricedown's free
 license covers fixed designs, not an alphabet in an app).
 Needs Python with Pillow and numpy. Usage: make-title-font.py <logo.png> [--words <lettering.otf>] <out.ttf> [...]
@@ -20,8 +20,8 @@ CAP = 720  # a letter's height in units
 FINE = 8  # the artwork is enlarged this much before its edges are followed
 GAP = 12  # pixels between two letters in the artwork
 # The letters of the artwork's three lines, from left to right, and the characters each one stands for.
-# The fixed words and their private codes: U+E000 "Happy New Year", U+E100 + n the year 2026 + n.
-WORDS = [("Happy New Year", 0xE000)] + [(str(y), 0xE100 + y - 2026) for y in range(2026, 2051)]
+# The fixed words and their private codes: U+E000 "Happy New Year", U+E001 and U+E002 "Merry Christmas!", U+E100 + n the year 2026 + n.
+WORDS = [("Happy New Year", 0xE000), ("Merry", 0xE001), ("Christmas!", 0xE002)] + [(str(y), 0xE100 + y - 2026) for y in range(2026, 2051)]
 LINES = [["m", "3", "l", "l", "o", "w", "'", "s"], ["b", "e", "t", "t", "e", "r", "l", "a", "r", "p"], ["l", "a", "u", "n", "c", "h", "e", "r"]]
 
 

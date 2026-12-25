@@ -56,6 +56,7 @@ impl AppState {
                 self.soft_button(p, BANNER_NEXT, r, &format!("{} of {}  ›", at + 1, list.len()), true);
             }
         }
+        self.holiday.greeting(p, x + 640., y + 222.);
         let ready = if self.game_running {
             "The game is running"
         } else if self.game.is_none() {

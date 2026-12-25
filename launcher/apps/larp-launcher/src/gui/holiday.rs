@@ -88,6 +88,13 @@ impl Holiday {
             lights(p, w, h, if moving { self.t } else { 0. }, moving);
         }
     }
+    /// "Merry Christmas!" in the empty sky of the Home page, for as long as the snow and the lights are there.
+    pub fn greeting(&self, p: &mut Painter, cx: f32, y: f32) {
+        if self.clock.unwrap_or_else(Local::now).christmas() {
+            festive(p, "\u{E001}", false, cx, y, 74., self.t as f32, 1., 30);
+            festive(p, "\u{E002}", true, cx, y + 74., 74., self.t as f32 + 0.5, 1., 30);
+        }
+    }
     /// Snow and fireworks over the page; whether it is moving (the caller asks for the next frame in 33 ms).
     pub fn paint(&mut self, p: &mut Painter, w: f32, h: f32, now: f64, moving: bool) -> bool {
         let local = self.clock.unwrap_or_else(Local::now);
@@ -354,7 +361,7 @@ fn bulb_c9(p: &mut Painter, wire: [f32; 2], inward: [f32; 2], color: Rgba, lit: 
 /// Words for the holidays in the title's lettering and style (`lettering.rs`): a thick black edge, its shadow to the
 /// lower right, white or filled from gold to coral to pink with a gloss from above; then a shine sweeping across and
 /// sparkles twinkling round them. `size` is the em; a letter is 0.72 of it high.
-fn festive(p: &mut Painter, s: &str, colored: bool, cx: f32, base: f32, size: f32, t: f32, a: f32) {
+fn festive(p: &mut Painter, s: &str, colored: bool, cx: f32, base: f32, size: f32, t: f32, a: f32, spare: usize) {
     let black = Rgba::hex(0);
     let white = Rgba::hex(WHITE_HEX);
     // Its width, drawn nowhere first.
@@ -373,7 +380,7 @@ fn festive(p: &mut Painter, s: &str, colored: bool, cx: f32, base: f32, size: f3
     let tone = |u: f32| if u < 0.5 { mix(grad[0], grad[1], u * 2.) } else { mix(grad[1], grad[2], u * 2. - 1.) };
     if colored {
         // Up to 20 bands, from the clips the page left (64 in all), keeping 6 for the gloss, the shine and the page's own.
-        let bands = 20.min(p.clips_left().saturating_sub(6));
+        let bands = 20.min(p.clips_left().saturating_sub(spare));
         if bands < 4 {
             p.lettering(s, x, base, size, tone(0.5).alpha(a));
             return;
@@ -582,9 +589,9 @@ fn fireworks(p: &mut Painter, w: f32, h: f32, s: f64, year: u16, moving: bool) {
         // In the title's own lettering and style, as the logo has it: the first line white, the second from gold to
         // pink (BetterLarpTitle.ttf holds both as fixed words: tools/make-title-font.py --words).
         let base = h * 0.5;
-        festive(p, "\u{E000}", false, w / 2., base, 62., s, text_in);
+        festive(p, "\u{E000}", false, w / 2., base, 62., s, text_in, 6);
         if let Some(year) = year.checked_sub(2026).filter(|n| *n < 25).and_then(|n| char::from_u32(0xE100 + n as u32)) {
-            festive(p, &year.to_string(), true, w / 2., base + 92., 96., s + 0.7, text_in);
+            festive(p, &year.to_string(), true, w / 2., base + 92., 96., s + 0.7, text_in, 6);
         }
     }
 }
