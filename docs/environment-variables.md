@@ -132,6 +132,8 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_TABLE_DIRECT_READ` | `0`, `1` | `0` (off) | Reads the records of a descriptor table the thread has just filled without asking their stripes. |
 | `LARP_TABLE_AHEAD` | `0`, `1` | `0` (off) | Prefetches the staged views a table's list is about to name. |
 | `LARP_TABLE_DIRECT_CHECK` | `0`, `1` | `0` (off) | Diagnostic, slow: with `LARP_TABLE_DIRECT_READ=1`, compares each record with a striped read and warns of a striped write into a page that held such a table. |
+| `LARP_HEAPFEED_BEHIND` | `0`, `1` | `0` (off) | The pages an enqueue announces are copied into the card's memory by one worker instead of the game's render thread; the submission that reads them waits for it. |
+| `LARP_HEAPFEED_BEHIND_CHECK` | `0`, `1` | `0` (off) | Diagnostic: with `LARP_HEAPFEED_BEHIND=1`, sums each page at the hand-over and after its copy, and warns if it changed. |
 | `LARP_MIP_RELEASE_LATER` | `0`, `1` | `0` (off) | A streamed texture the game gives back is taken apart by a worker after the next submission instead of on the game's render thread. |
 | `LARP_MIP_RELEASE_CHECK` | `0`, `1` | `0` (off) | Diagnostic: with `LARP_MIP_RELEASE_LATER=1`, warns when the game uses a texture handle it has given back, and logs how late the releases ran. |
 | `LARP_FLIP` | names of live switches, comma separated | unset | Measuring aid: turns them on and off while the game runs and logs each block, so both sides see the same scene. |
