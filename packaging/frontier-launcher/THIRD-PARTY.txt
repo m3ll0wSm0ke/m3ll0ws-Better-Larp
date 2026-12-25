@@ -35,6 +35,13 @@ Statically linked open-source libraries in bin\larp.exe and bin\larp-znver5.exe:
     libopus 1.5.2 (Xiph.Org Foundation and others), BSD 3-clause licence (linked via crates\larp-hle\lib\opus.lib):
     Opus audio decoding. https://opus-codec.org
 
+    D3D12 Memory Allocator (Advanced Micro Devices), MIT licence, with changes of our own.
+    The texture layouts follow AMD's address library (addrlib, in Mesa), MIT licence.
+
+The full licence texts are in bin\legal\licenses: AMD-FidelityFX.txt, SDL3.txt, libdeflate.txt, opus.txt,
+D3D12MemoryAllocator.txt, AMD-addrlib.txt, and those of every Rust library inside: engine-libraries.txt (larp.exe)
+and launcher-libraries.txt (the launcher).
+
 No game files are part of this package: you must supply your own GDK title directory.
 
 RenoDX (https://github.com/clshortfuse/renodx), MIT License, Copyright (c) 2023-2026 Carlos Lopez (clshortfuse) and
