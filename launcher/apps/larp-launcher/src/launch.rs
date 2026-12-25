@@ -1546,6 +1546,18 @@ mod win {
     };
     pub fn mutex() -> Result<OwnedHandle> {
         unsafe {
+            // The lock is one for the whole PC, and the tests that start something run side by side: each waits its turn.
+            #[cfg(test)]
+            for _ in 0..600 {
+                let there = CreateMutexW(None, false, w!("Local\\larp-start"))?;
+                let free = GetLastError() != ERROR_ALREADY_EXISTS;
+                let there = OwnedHandle::from_raw_handle(there.0);
+                if free {
+                    return Ok(there);
+                }
+                drop(there);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             let m = CreateMutexW(None, false, w!("Local\\larp-start"))?;
             let last = GetLastError();
             let guard = OwnedHandle::from_raw_handle(m.0);

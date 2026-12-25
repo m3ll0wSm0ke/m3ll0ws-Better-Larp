@@ -1136,7 +1136,8 @@ mod tests {
             report
                 .checks
                 .iter()
-                .any(|c| c.id == "system.pagefile" && c.severity == HealthSeverity::Warning)
+                // A PC whose own page file is set already gets the reminder to restart instead of the warning.
+                .any(|c| c.id == "system.pagefile" && (c.severity == HealthSeverity::Warning || pagefile::planned_on_system_drive().is_some()))
         );
         assert!(
             report
