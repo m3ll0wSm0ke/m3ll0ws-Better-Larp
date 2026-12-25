@@ -1591,6 +1591,41 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// The entry whose key [`quick`] loads for the record of `words` (its tag, number and generation,
+/// then what it carries), if it names one: found from the words alone, with none of its memory read.
+#[inline]
+fn entry_named(words: &[u64; 4]) -> Option<&'static Entry> {
+    let (tag, i, generation) = (words[0] as u32, (words[0] >> 32) as u32, words[1] as u32);
+    if tag != super::VIEW_TAG {
+        return None;
+    }
+    match generation >> KIND_SHIFT {
+        0 => entry_made(i),
+        // (The words carried: a, b, c, d, e from the record's fourth on.)
+        PLACED | MIP if words[3] as u32 == ENTRY => PLACED_TABLE.made((words[1] >> 32) as u32),
+        _ => None,
+    }
+}
+
+/// Asks the processor for the memory the walk over `records` will read of their staged views: the
+/// entries, then the views of those whose slot the list has not `named`. A hint: it reads nothing a
+/// result depends on.
+#[inline]
+pub(crate) fn ahead<'a>(records: impl Iterator<Item = &'a [u64; 4]> + Clone, named: impl Fn(usize) -> bool) {
+    use crate::safecopy::prefetch_range;
+    for e in records.clone().filter_map(entry_named) {
+        prefetch_range(std::ptr::from_ref(e).cast(), std::mem::size_of::<Entry>());
+    }
+    for e in records.filter_map(entry_named) {
+        if numbered(e.key.load(Relaxed) as u32).is_some_and(|n| !named(n)) {
+            let kept = e.view.load(Relaxed);
+            if !kept.is_null() {
+                prefetch_range(kept.cast_const().cast(), std::mem::size_of::<Kept>());
+            }
+        }
+    }
+}
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,
@@ -3958,5 +3993,38 @@ mod entry_busy_direct_tests {
         let expected = ((generation + 1) & super::super::GENERATIONS).max(1);
         assert_eq!(e.generation.load(Acquire), expected);
         assert!(matches!(take_kept(i, generation), Got::Gone));
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    fn words(r: &Record) -> [u64; 4] {
+        let [a, b, c, d, e] = r.carried;
+        // SAFETY: both arrays are 32 bytes with every bit pattern valid.
+        unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>([super::super::VIEW_TAG, r.i, r.generation, a, b, c, d, e]) }
+    }
+
+    /// The entry fetched ahead is the one [`quick`] will read, and asking changes nothing.
+    #[test]
+    fn the_entry_named_is_the_one_the_walk_reads() {
+        let i = (PAGES * PAGE - 3) as u32;
+        let made = entry(i).expect("inside the table");
+        let kept = Record { i, generation: 5, carried: [0; 5] };
+        assert!(std::ptr::eq(entry_named(&words(&kept)).unwrap(), made));
+
+        let placed = PLACED_TABLE.entry(i).expect("inside the table");
+        let mut r = Record { i: 9, generation: PLACED << KIND_SHIFT | 7, carried: [0; 5] };
+        assert!(entry_named(&words(&r)).is_none(), "it carries no entry");
+        r.carried = entry_words(&r, i, 11);
+        assert_eq!(carried_entry(&r), Some((i, 11)));
+        assert!(std::ptr::eq(entry_named(&words(&r)).unwrap(), placed));
+
+        assert!(entry_named(&[0; 4]).is_none(), "no view");
+        assert!(entry_named(&words(&Record { i: u32::MAX, ..kept })).is_none(), "past the table");
+        let key = made.key.load(Relaxed);
+        ahead([words(&kept), words(&r), [0; 4]].iter(), |_| false);
+        assert_eq!(made.key.load(Relaxed), key);
     }
 }
