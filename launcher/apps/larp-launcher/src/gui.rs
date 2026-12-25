@@ -383,6 +383,8 @@ enum Job {
     OldCache(u64),
     Imported(saves::ImportResult),
     Backup(Option<PathBuf>),
+    /// It could not be fetched now, and why.
+    MfgNotYet(String),
     MfgUnlocker,
     Dlss5,
     ViseInstalled(mods::ViseInstallResult),
@@ -1255,12 +1257,15 @@ impl AppState {
         Ok(())
     }
 
-    fn start_mfg(&mut self) -> Result<()> {
+    fn start_mfg(&mut self, asked: bool) -> Result<()> {
         let (root, http) = (self.root.clone(), self.http.clone());
         self.start_watched("Downloading the DLSS frame generation mod", http, move |net| {
             net.stage(updater::UpdateStage::Downloading, "Frame generation mod");
-            core::extras::get_mfg(&root, net)?;
-            Ok(Job::MfgUnlocker)
+            // It comes by itself, so without internet the player is not told off for it: the next start tries again.
+            match core::extras::get_mfg(&root, net) {
+                Err(e) if !asked => Ok(Job::MfgNotYet(format!("{e:#}"))),
+                done => done.map(|()| Job::MfgUnlocker),
+            }
         })
     }
     /// Turning on DLSS frame generation is enough on RTX 20 and 30: the mod it needs comes by itself, tried once per run.
@@ -1277,7 +1282,7 @@ impl AppState {
         }
         self.mfg_tried = true;
         if !core::extras::mfg_installed(&self.root)
-            && let Err(e) = self.start_mfg()
+            && let Err(e) = self.start_mfg(false)
         {
             self.log(&format!("DLSS frame generation mod: {e:#}"));
         }
@@ -2306,6 +2311,7 @@ impl AppState {
                 ),
                 None,
             ),
+            Job::MfgNotYet(e) => self.log(&format!("DLSS frame generation mod not here yet: {e}")),
             Job::MfgUnlocker => self.toast(
                 "DLSS frame generation mod installed · Ready for the next start of the game".into(),
                 None,
@@ -3821,7 +3827,7 @@ impl AppState {
             }
             VERSIONS => self.open_versions(),
             MFG_GET if self.writable() => {
-                self.start_mfg()?
+                self.start_mfg(true)?
             }
             VERSION_CHECK => self.fetch_releases(),
             PRERELEASES => self.toggle_prereleases()?,
