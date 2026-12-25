@@ -73,8 +73,19 @@ pub fn id_of(file: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(file))[..8].to_owned()
 }
+/// One line file for each character. Not directly in `characters`: what is there may go to friends.
 fn list_dir(root: &Path) -> PathBuf {
-    root.join("bin/mods/MangoMenu/uploaded")
+    root.join("characters/mine")
+}
+/// Up to 2.0.7 the older menu kept the list in its own folder: moved here once, a character already here stays.
+fn bring_over(root: &Path) {
+    let to = list_dir(root);
+    for e in fs::read_dir(root.join("bin/mods/MangoMenu/uploaded")).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.strip_suffix(".ini").is_some_and(is_id) && !to.join(&name).exists() && fs::create_dir_all(&to).is_ok() {
+            let _ = fs::rename(e.path(), to.join(&name));
+        }
+    }
 }
 /// Where the game's files of the characters are: the folder the loader is given, or our own.
 pub fn stream_dir(root: &Path) -> PathBuf {
@@ -88,7 +99,13 @@ pub fn play_env(root: &Path) -> Vec<(&'static str, String)> {
     if std::env::var_os("VIMP_STREAM_DIR").is_some() || list(root).iter().all(|c| !c.whole) {
         return vec![];
     }
-    vec![("VIMP_STREAM_DIR", stream_dir(root).to_string_lossy().into_owned()), ("VIMP_STREAM_REV", REVISION.into())]
+    let text = |p: PathBuf| p.to_string_lossy().into_owned();
+    vec![
+        ("VIMP_STREAM_DIR", text(stream_dir(root))),
+        ("VIMP_STREAM_REV", REVISION.into()),
+        ("VIMP_CHARACTERS_DIR", text(stream_dir(root))),
+        ("VIMP_CHARACTERS_LIST", text(list_dir(root))),
+    ]
 }
 impl Character {
     /// Whether it may go to friends: this player's own, whole, and made since characters can travel.
@@ -129,6 +146,7 @@ fn files(root: &Path, id: &str, pieces: usize) -> Vec<PathBuf> {
     (0..pieces).flat_map(|i| ["", "+hi", "+lo"].map(|l| dir.join(format!("up_{id}_{i}{l}.zdd")))).collect()
 }
 pub fn list(root: &Path) -> Vec<Character> {
+    bring_over(root);
     let mut all: Vec<_> = fs::read_dir(list_dir(root))
         .into_iter()
         .flatten()
@@ -411,6 +429,20 @@ mod tests {
         }
     }
     #[test]
+    fn the_older_menus_list_is_brought_over_once() {
+        let t = tempfile::tempdir().unwrap();
+        let (old, new) = (t.path().join("bin/mods/MangoMenu/uploaded"), t.path().join("characters/mine"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        for (d, f, text) in [(&old, "0a0b0c0d.ini", "name=Old\npieces=1\n"), (&old, "11112222.ini", "name=Two\npieces=1\n"), (&new, "0a0b0c0d.ini", "name=New\npieces=1\n"), (&old, "note.txt", "x")] {
+            fs::write(d.join(f), text).unwrap();
+        }
+        assert_eq!(list(t.path()).iter().map(|c| c.name.clone()).collect::<Vec<_>>(), ["New", "Two"]);
+        assert!(old.join("note.txt").is_file() && !old.join("11112222.ini").exists());
+        delete(t.path(), "11112222").unwrap();
+        assert_eq!(list(t.path()).len(), 1);
+    }
+    #[test]
     fn a_session_gets_others_characters_only_when_they_are_wanted() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("root");
@@ -498,7 +530,7 @@ fn real_files_become_characters_or_are_refused() {
     assert!(receive(there.path(), &game, &wrong, "Bo").is_err() && list(there.path()).len() == 1);
     delete(there.path(), &got[0].id).unwrap();
     assert!(!travel_file(there.path(), &got[0].id).exists() && list(there.path()).is_empty());
-    assert_eq!(play_env(t.path()).len(), 2);
+    assert_eq!(play_env(t.path()).len(), 4);
     let wrong = upload(t.path(), t.path(), &blends.join("good_mixamo.blend"), &|_| {});
     assert!(wrong.is_err() || wrong.unwrap().made.is_none());
     assert_eq!(list(t.path()).len(), 1);

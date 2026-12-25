@@ -341,7 +341,7 @@ mod tests {
 
     fn page(root: &Path) -> Result<AppState> {
         let mut a = fixture(root, None, root.join("art"))?;
-        let list = root.join("bin/mods/MangoMenu/uploaded");
+        let list = root.join("characters/mine");
         fs::create_dir_all(&list)?;
         fs::create_dir_all(root.join("characters"))?;
         for (i, name) in ["Ann", "Ben", "Old one"].iter().enumerate() {
@@ -423,7 +423,7 @@ mod tests {
         // Deleted while it is looked at: back to the words.
         a.show_character(1);
         a.characters.clear();
-        fs::remove_file(d.path().join("bin/mods/MangoMenu/uploaded/0a0b0c01.ini"))?;
+        fs::remove_file(d.path().join("characters/mine/0a0b0c01.ini"))?;
         a.refresh_characters();
         assert!(a.figure.is_none());
         Ok(())

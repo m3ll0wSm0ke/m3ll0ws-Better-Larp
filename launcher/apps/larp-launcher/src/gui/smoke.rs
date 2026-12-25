@@ -798,7 +798,7 @@ fn characters_page_lists_reports_and_deletes_with_two_presses() -> Result<()> {
     };
     a.goto(Page::Characters);
     shot(&mut a, "empty")?;
-    let (list, files) = (root.join("bin/mods/MangoMenu/uploaded"), root.join("cache/stream/characters"));
+    let (list, files) = (root.join("characters/mine"), root.join("cache/stream/characters"));
     fs::create_dir_all(&list)?;
     fs::create_dir_all(&files)?;
     for i in 0..9 {

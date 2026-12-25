@@ -149,7 +149,7 @@ mod tests {
         let raw = fs::read(env("LARP_TEST_VCHAR")).unwrap();
         let id = characters::receive(&ann, &game, &raw, "Ann").unwrap();
         // made Ann's own, as an upload would
-        let ini = ann.join("bin/mods/MangoMenu/uploaded").join(format!("{id}.ini"));
+        let ini = ann.join("characters/mine").join(format!("{id}.ini"));
         let own = fs::read_to_string(&ini).unwrap().replace("from=Ann\n", "");
         fs::write(&ini, own).unwrap();
         for allowed in [false, true] {
