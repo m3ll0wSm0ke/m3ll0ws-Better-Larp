@@ -446,7 +446,7 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
-    let mut sends = Sends::new(heapfeed::fast_copy_on(), heapfeed::written, heapfeed::written_all);
+    let mut sends = Sends::new(heapfeed::batches_on(), heapfeed::written, heapfeed::written_all);
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {

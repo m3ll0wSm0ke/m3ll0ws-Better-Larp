@@ -10503,7 +10503,9 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
+        let timed = crate::flip::timed();
         let handle = self.stage_lists(list, inputs, plan, compute, made, flat_vas, table_ats, lists);
+        drop(timed);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -11399,7 +11401,14 @@ impl State {
         }
         let single_read = single_read && matches!(described, Described::Transient(_));
         let handle = |k: u32| table + u64::from(k) * 32;
-        let read_record = |k: u32| TableRecord::read(handle(k), k < in_heap, single_read);
+        let filled = single_read && crate::live::TABLE_DIRECT_READ.on();
+        let read_record = |k: u32| {
+            if filled && k < in_heap {
+                TableRecord::Snapshot(crate::descriptor::filled_record_words(handle(k)))
+            } else {
+                TableRecord::read(handle(k), k < in_heap, single_read)
+            }
+        };
         let batch_in_heap = (persistent_snapshotted || (single_read && crate::perf_flags::desc_batch_32())).then_some(in_heap);
         let promo_reaches = (single_read && (!stands || built.counts.moved != now.moved))
             .then(|| table_promo_reaches(promo_cbvs, table_slot));
@@ -11418,7 +11427,7 @@ impl State {
             && self.rebuild_table_list(
                 list, host, heap_key, staged_here, (table, described), now, reads, promo_cbvs,
                 tail, need_view, built, single_read, writes, &read_record, &min_reach, batch_in_heap,
-                persistent_snapshotted, preloaded_count,
+                persistent_snapshotted, preloaded_count, filled,
             )?
         {
             return Some(());
@@ -11430,7 +11439,7 @@ impl State {
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
             if let Some(in_heap) = batch_in_heap && !persistent_snapshotted {
-                crate::descriptor::read_records_table_batch(table, in_heap, &built.entries, tablefill::INDEX, &mut self.stand_records);
+                read_table_records(filled)(table, in_heap, &built.entries, tablefill::INDEX, &mut self.stand_records);
             }
             for (i, e) in built.entries.iter_mut().enumerate() {
                 let k = *e & tablefill::INDEX;
@@ -11584,6 +11593,7 @@ impl State {
         batch_in_heap: Option<u32>,
         pre_snapshotted: bool,
         preloaded_count: Option<u32>,
+        filled: bool,
     ) -> Option<bool> {
         use crate::tablefill::{self, N};
         let handle = |k: u32| table + u64::from(k) * 32;
@@ -11750,7 +11760,13 @@ impl State {
         });
         let batched = batch_in_heap.filter(|_| sorted.is_none() && !prefetched.probed);
         if let Some(in_heap) = batched && !pre_snapshotted {
-            crate::descriptor::read_records_table_batch(table, in_heap, &built.entries, tablefill::INDEX, &mut self.stand_records);
+            read_table_records(filled)(table, in_heap, &built.entries, tablefill::INDEX, &mut self.stand_records);
+        }
+        if batched.is_some() && staged_here && crate::live::TABLE_AHEAD.on() {
+            let before = &built.records;
+            let found = self.stand_records.iter().enumerate().filter(|&(i, r)| !(from_before && before[i].as_ref() == Some(r))).map(|(_, r)| r);
+            let named = &self.seen.named;
+            crate::descriptor::stage::ahead(found, |n| named.test(n));
         }
         for i in 0..built.entries.len() {
             let e = built.entries[i];
@@ -14623,6 +14639,12 @@ fn entry_kind(entry: u32) -> ResourceType {
         crate::tablefill::UAV => ResourceType::Uav,
         _ => ResourceType::Cbv,
     }
+}
+
+/// How a table's records are taken together: one the thread has just `filled` as it lies.
+#[inline]
+fn read_table_records(filled: bool) -> fn(u64, u32, &[u32], u32, &mut Vec<[u64; 4]>) {
+    if filled { crate::descriptor::read_filled_table } else { crate::descriptor::read_records_table_batch }
 }
 
 #[inline]
