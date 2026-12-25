@@ -129,6 +129,21 @@ mod tests {
         assert_eq!(&b[..2], b"a\0");
     }
 
+    /// The linker gives a mod only what `build.rs` names: `LarpPadState` was written, tested and not to be found.
+    #[test]
+    fn every_function_here_is_exported() {
+        let (code, list) = (include_str!("menu_api.rs"), include_str!("../build.rs"));
+        let names: Vec<&str> = code
+            .split("\npub extern \"C\" fn ")
+            .skip(1)
+            .filter_map(|rest| rest.split('(').next())
+            .collect();
+        assert!(names.len() >= 12, "{names:?}");
+        for name in names {
+            assert!(list.contains(&format!("\"{name}\"")), "{name} is missing in build.rs");
+        }
+    }
+
     #[test]
     fn a_setting_that_is_not_there_is_refused() {
         assert_eq!(LarpSettingChange(9999, 0), -1);
