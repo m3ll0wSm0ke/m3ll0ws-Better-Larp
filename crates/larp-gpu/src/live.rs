@@ -39,8 +39,10 @@ pub(crate) static LATE_TICK: Live = Live::new("LARP_LATE_TICK", false);
 pub(crate) static TABLE_DIRECT_READ: Live = Live::new("LARP_TABLE_DIRECT_READ", false);
 /// The staged views a list is about to name are fetched ahead of the walk over them (`descriptor::stage::ahead`).
 pub(crate) static TABLE_AHEAD: Live = Live::new("LARP_TABLE_AHEAD", false);
-static ALL: [&Live; 14] =
-    [&TABLE_DIRECT_READ, &TABLE_AHEAD, &LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
+/// A mip handle the title gives back is taken apart by a worker after the next submission (`crate::mips` `later`).
+pub(crate) static MIP_RELEASE_LATER: Live = Live::new("LARP_MIP_RELEASE_LATER", false);
+static ALL: [&Live; 15] =
+    [&MIP_RELEASE_LATER, &TABLE_DIRECT_READ, &TABLE_AHEAD, &LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
