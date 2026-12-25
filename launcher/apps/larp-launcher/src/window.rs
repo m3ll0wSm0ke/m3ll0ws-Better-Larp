@@ -1,5 +1,5 @@
 //! HWND and swap chain ownership ends before crossing the Play boundary.
-use crate::gui::{Action, AppState, CloseGate, Input, scenery::Level};
+use crate::gui::{self, Action, AppState, CloseGate, Input, scenery::Level};
 use crate::figure::FigureRenderer;
 use crate::scene::{SceneRenderer, barrier as transition};
 use anyhow::{Context, Result, ensure};
@@ -1305,7 +1305,10 @@ impl View {
 fn buttons(state: &XINPUT_STATE) -> u16 {
     let pad = &state.Gamepad;
     let (x, y) = (pad.sThumbLX as i32, pad.sThumbLY as i32);
+    let trigger = |t: u8, bit| if t > 100 { bit } else { 0 };
     pad.wButtons
+        | trigger(pad.bLeftTrigger, gui::TRIGGER_LEFT)
+        | trigger(pad.bRightTrigger, gui::TRIGGER_RIGHT)
         | if x.abs().max(y.abs()) < 12000 {
             0
         } else if x.abs() > y.abs() {
@@ -1340,6 +1343,7 @@ fn interact(root: &Path) -> Result<()> {
     // Controllers through the game's SDL3.dll (DualSense without Steam and the rest), XInput without it.
     let pads = crate::pads::Pads::start(root);
     let mut repeat = next_pad;
+    let mut held = 0u32;
     let mut dirty = true;
     unsafe {
         'events: loop {
@@ -1381,20 +1385,23 @@ fn interact(root: &Path) -> Result<()> {
                 let connected = match pads.read() {
                     Some(s) => {
                         (input.Gamepad.wButtons, input.Gamepad.sThumbLX, input.Gamepad.sThumbLY) = (s.buttons, s.left_x, s.left_y);
+                        // (SDL's triggers come as their two bits already.)
                         true
                     }
                     None => (0..4).any(|i| XInputGetState(i, &mut input) == 0),
                 };
                 let b = if connected { buttons(&input) } else { 0 };
                 let mut pressed = b & !pad;
+                // Held, a direction repeats: after a moment, then faster the longer it is held.
                 if b & 15 != pad & 15 {
-                    repeat = now + Duration::from_millis(380)
-                } else if now >= repeat {
+                    (repeat, held) = (now + Duration::from_millis(350), 0);
+                } else if now >= repeat && b & 15 != 0 {
                     pressed |= b & 15;
-                    repeat = now + Duration::from_millis(105)
+                    held += 1;
+                    repeat = now + Duration::from_millis(if held < 8 { 120 } else { 60 });
                 }
                 pad = b;
-                for bit in [1, 2, 4, 8, 256, 512, 4096, 8192, 16384, 32768] {
+                for bit in [1, 2, 4, 8, 256, 512, gui::TRIGGER_LEFT, gui::TRIGGER_RIGHT, 4096, 8192, 16384, 32768] {
                     if pressed & bit != 0 {
                         if v.dispatch(Event::Input(Input::Pad(bit))).is_some() {
                             break 'events;

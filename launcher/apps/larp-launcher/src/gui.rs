@@ -33,6 +33,10 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+/// LT and RT among a pad's button bits: two XInput leaves free.
+pub(crate) const TRIGGER_LEFT: u16 = 0x0400;
+pub(crate) const TRIGGER_RIGHT: u16 = 0x0800;
+
 mod achievements_view;
 mod beer_rr;
 mod chrome;
@@ -54,6 +58,7 @@ mod options;
 mod rows;
 pub(crate) mod scenery;
 pub mod smoke;
+mod steer;
 #[cfg(test)]
 mod tests;
 use achievements_view::AchievementFilter;
@@ -485,6 +490,10 @@ pub struct AppState {
     http: Http,
     page: Page,
     focus: u32,
+    /// The column up and down keep to: the focus it holds for, and its x.
+    lane: Option<(u32, f32)>,
+    /// Where the focus was on each page the shoulder buttons left.
+    left_at: Vec<(Page, u32)>,
     down: Option<(u32, Part)>,
     /// The slider in hand (a setting's or the glass).
     drag: Option<options::Drag>,
@@ -783,6 +792,8 @@ impl AppState {
             http,
             page: Page::Home,
             focus: PLAY,
+            lane: None,
+            left_at: vec![],
             down: None,
             drag: None,
             hover: None,
@@ -4181,6 +4192,79 @@ impl AppState {
             }
         }
     }
+    /// Moves the focus to the nearest thing `way` of it; with nothing there a longer page scrolls. `first`: where it
+    /// starts when what had it is gone.
+    fn steer(&mut self, way: steer::Way, first: u32) {
+        let mut things: Vec<(u32, Rect)> = vec![];
+        for h in self.hits.iter().filter(|h| h.slot & self.mask != 0 && h.part != Part::Label) {
+            // A setting's choices side by side are the mouse's way: left and right on the setting do the same.
+            if (SEGMENT..SEGMENT_END).contains(&h.node) {
+                continue;
+            }
+            match things.iter_mut().find(|(id, _)| *id == h.node) {
+                Some((_, r)) if h.rect.w * h.rect.h > r.w * r.h => *r = h.rect,
+                Some(_) => {}
+                None => things.push((h.node, h.rect)),
+            }
+        }
+        let Some(&from) = things.iter().find(|(id, _)| *id == self.focus) else {
+            (self.focus, self.lane, self.reveal) = (first, None, true);
+            return;
+        };
+        let r = from.1;
+        let lane = match (way.upright(), self.lane) {
+            (true, Some((id, x))) if id == self.focus => x,
+            (true, _) => r.x + r.w.min(400.) / 2.,
+            (false, _) => r.y + r.h / 2.,
+        };
+        match steer::next(&things, from, way, lane) {
+            Some(id) => {
+                (self.focus, self.reveal) = (id, true);
+                self.lane = way.upright().then_some((id, lane));
+            }
+            None if way.upright() => self.wheel(if way == steer::Way::Up { 1. } else { -1. }),
+            None => {}
+        }
+    }
+    /// The page open now, among those at the side of the settings.
+    fn side_page(&self) -> Option<u32> {
+        self.hits.iter().filter(|h| h.slot & self.mask != 0 && (NAV..UNDO).contains(&h.node)).map(|h| h.node).find(|id| PAGES.get((id - NAV) as usize) == Some(&self.page))
+    }
+    /// LT and RT: the section before or after in the settings, about a screenful elsewhere.
+    fn leap(&mut self, down: bool) {
+        if !self.page.list() {
+            self.wheel(if down { -4. } else { 4. });
+            return;
+        }
+        // The first setting of each section.
+        let (mut firsts, mut fresh) = (vec![], true);
+        let mut at = None;
+        for item in self.items() {
+            match item {
+                Item::Head(_) | Item::Group(_) => fresh = true,
+                Item::Row(i) => {
+                    let id = ROW + i as u32;
+                    if std::mem::take(&mut fresh) {
+                        firsts.push(id);
+                    }
+                    if id == self.focus {
+                        at = Some((firsts.len() - 1, firsts.last() == Some(&id)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let to = match (at, down) {
+            (Some((s, _)), true) => s + 1,
+            (Some((s, true)), false) => s.saturating_sub(1),
+            (Some((s, false)), false) => s,
+            (None, true) => 0,
+            (None, false) => firsts.len().saturating_sub(1),
+        };
+        if let Some(&id) = firsts.get(to) {
+            (self.focus, self.lane, self.reveal) = (id, None, true);
+        }
+    }
     fn list_step(&mut self, key: u32) -> bool {
         if self.page == Page::Achievements
             && (ACH_ITEM_BASE..ACH_ITEM_BASE + 256).contains(&self.focus)
@@ -4484,11 +4568,21 @@ impl AppState {
                 2 => 40,
                 4 => 37,
                 8 => 39,
+                TRIGGER_LEFT => 33,
+                TRIGGER_RIGHT => 34,
                 4096 => 13,
                 8192 if self.page == Page::Home
                     || (self.page == Page::Setup(1) && !self.cfg.meta.setup_done) =>
                 {
                     self.toast("Press Esc to quit".into(), None);
+                    return Ok(Action::None);
+                }
+                // In a setting left and right change it: B goes to the pages at the side first, then back.
+                8192 if self.page.list() && self.typing.is_none() && !self.search_focused && self.open_choice.is_none() && !self.preset_open
+                    && (ROW..TITLE).contains(&self.focus)
+                    && self.side_page().is_some() =>
+                {
+                    (self.focus, self.lane) = (self.side_page().unwrap_or(BACK), None);
                     return Ok(Action::None);
                 }
                 8192 => 27,
@@ -4499,7 +4593,14 @@ impl AppState {
                         if !self.external {
                             self.flush()?;
                         }
+                        // Each page is found again as it was left.
+                        let (page, focus) = (self.page, self.focus);
+                        self.left_at.retain(|(p, _)| *p != page);
+                        self.left_at.push((page, focus));
                         self.goto(chrome::TOP[(i + if b == 256 { tabs - 1 } else { 1 }) % tabs].2);
+                        if let Some(&(_, focus)) = self.left_at.iter().find(|(p, _)| *p == self.page) {
+                            (self.focus, self.reveal) = (focus, true);
+                        }
                     }
                     return Ok(Action::None);
                 }
@@ -4663,13 +4764,12 @@ impl AppState {
         if matches!(key, 38 | 40) && self.list_step(key) {
             return Ok(Action::None);
         }
-        if matches!(key, 9 | 37..=40) {
-            let step = if matches!(key, 37 | 38) {
-                ids.len() - 1
-            } else {
-                1
-            };
-            self.focus = ids[i.map_or(0, |i| (i + step) % ids.len())];
+        if let Some(way) = steer::Way::of(key) {
+            self.steer(way, ids[0]);
+        } else if matches!(key, 33 | 34) {
+            self.leap(key == 34);
+        } else if key == 9 {
+            self.focus = ids[i.map_or(0, |i| (i + 1) % ids.len())];
             self.reveal = true;
         }
         Ok(Action::None)

@@ -3528,28 +3528,37 @@ fn a_controller_alone_reaches_everything_on_every_page() -> Result<()> {
         }
         // A setting's choices side by side are the mouse's way to what left and right do on the setting: not counted.
         ids.retain(|id| !(SEGMENT..SEGMENT_END).contains(id));
-        let mut seen = std::collections::BTreeSet::from([a.focus]);
-        for button in [2u16, 1] {
-            for _ in 0..ids.len() * 2 + 300 {
+        // From where the page starts, every direction from everything found: how many presses each thing is away. B, LT and
+        // RT count as presses too. In a setting left and right change its value: they are not walked there.
+        let start = (a.focus, a.scroll);
+        let mut seen = std::collections::BTreeMap::from([(start.0, 0u32)]);
+        let mut moved = std::collections::BTreeSet::new();
+        let mut open = std::collections::VecDeque::from([(start.0, start.1, 0u32)]);
+        while let Some((focus, scroll, presses)) = open.pop_front() {
+            for button in [1u16, 2, 4, 8, TRIGGER_LEFT, TRIGGER_RIGHT, 8192] {
+                let setting = (ROW..TITLE).contains(&focus);
+                if button & 12 != 0 && (setting || matches!(focus, LOOK_TINT | ACH_SET_TOASTS | ACH_SET_VOLUME | ACH_SET_POSITION)) || button == 8192 && !setting {
+                    continue;
+                }
+                (a.focus, a.lane, a.scroll) = (focus, None, scroll);
+                a.springs.remove(&902);
+                frame(&mut a)?;
                 a.input(Input::Pad(button))?;
                 a.springs.remove(&902);
                 frame(&mut a)?;
-                seen.insert(a.focus);
-                if a.page != page {
-                    a.goto(page);
-                    frame(&mut a)?;
+                assert_eq!(a.page, page, "a direction never leaves the page");
+                if !seen.contains_key(&a.focus) {
+                    assert!(a.hits.iter().any(|h| h.node == a.focus), "{page:?}: focus {} is not on the page", a.focus);
+                    seen.insert(a.focus, presses + 1);
+                    open.push_back((a.focus, a.scroll, presses + 1));
+                } else if a.focus == focus && a.scroll != scroll && moved.insert((focus, a.scroll as i32)) {
+                    open.push_back((focus, a.scroll, presses + 1));  // nothing that way: the page moved on
                 }
             }
         }
-        // Buttons side by side in one item: left and right from the one up and down stops on.
-        for (from, side) in [(MFG_DOWNLOAD, MFG_INSTALL), (MFG_INSTALL, MFG_REMOVE)] {
-            if seen.contains(&from) && ids.contains(&side) {
-                a.focus = from;
-                a.input(Input::Pad(8))?;
-                frame(&mut a)?;
-                seen.insert(a.focus);
-            }
-        }
+        let far = seen.iter().filter(|(id, _)| ids.contains(id)).map(|(id, n)| (*n, *id)).max().unwrap_or_default();
+        println!("{page:?}: {} things, the furthest ({}) {} presses away", ids.len(), far.1, far.0);
+        let seen: std::collections::BTreeSet<u32> = seen.into_keys().collect();
         let missed: Vec<_> = ids.difference(&seen).copied().collect();
         if !missed.is_empty() {
             report.push(format!("{page:?}: {missed:?}"));

@@ -263,6 +263,11 @@ fn run(api: &Api, wanted: &AtomicBool, state: &AtomicU64, sdl: &AtomicBool) {
                 let buttons = BUTTONS.iter().filter(|(b, _)| (api.get_gamepad_button)(*g, *b)).fold(0, |all, (_, bit)| all | bit);
                 // SDL's y is down positive; XInput's up.
                 let (x, y) = ((api.get_gamepad_axis)(*g, 0), (api.get_gamepad_axis)(*g, 1));
+                // The triggers (axes 4 and 5, 0 to 32767) as buttons, pressed from about 40 %.
+                let buttons = [(4, crate::gui::TRIGGER_LEFT), (5, crate::gui::TRIGGER_RIGHT)]
+                    .iter()
+                    .filter(|(axis, _)| (api.get_gamepad_axis)(*g, *axis) > 12_900)
+                    .fold(buttons, |all, (_, bit)| all | bit);
                 merge(&mut now, buttons, x, y.saturating_add(1).saturating_neg());
             }
         }
