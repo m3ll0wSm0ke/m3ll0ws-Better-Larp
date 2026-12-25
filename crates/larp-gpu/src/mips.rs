@@ -235,6 +235,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+mod later;
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -1219,6 +1221,7 @@ fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32,
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
+    later::asked(handle);
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("set_levels({handle:#x}, {first})"));
@@ -1236,6 +1239,7 @@ pub fn set_levels(handle: u64, first: u32) {
 /// [`kept_check`], which reads it to compare). A handle not known reads, as
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
+    later::asked(handle);
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
         Err(_) => true,
@@ -1256,6 +1260,7 @@ pub fn not_read(len: u64) {
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    later::asked(handle);
     if len == 0 {
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
@@ -1329,6 +1334,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    later::asked(handle);
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1346,6 +1352,7 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
+    later::asked(handle);
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
@@ -1357,7 +1364,15 @@ pub fn reads_pending(handle: u64) -> bool {
 
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
+///
+/// With `LARP_MIP_RELEASE_LATER` on a worker does it after the next submission ([`later`]).
 pub fn release(handle: u64) {
+    if !later::give(handle) {
+        release_now(handle);
+    }
+}
+
+fn release_now(handle: u64) {
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1413,6 +1428,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let _zone = larp_tracy::zone_fine!("mips: a view of a handle");
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
+    later::asked(handle);
     let first = crate::resource::first_mip(desc);
     with_mips(|m| match record(m, handle) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
@@ -3393,6 +3409,7 @@ pub(crate) fn submission() -> Vec<Op> {
         }
     });
     crate::cardmem::run_deferred_trims();
+    later::submitted();
     ops
 }
 
