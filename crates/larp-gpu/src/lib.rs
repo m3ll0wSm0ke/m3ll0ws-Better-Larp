@@ -190,6 +190,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+pub mod flip;
 pub mod planes;
 mod stall;
 pub mod streamed;

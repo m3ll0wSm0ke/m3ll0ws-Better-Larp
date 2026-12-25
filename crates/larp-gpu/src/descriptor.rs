@@ -869,6 +869,24 @@ mod placed_words_fast_tests {
 mod record_batch_tests {
     use super::*;
 
+    /// A filled table read as it lies gives what the read under the stripes gives, also past the
+    /// heap's end and for no table.
+    #[test]
+    fn a_filled_table_reads_the_same_with_and_without_stripes() {
+        #[repr(align(32))]
+        struct Slots([[u64; 4]; 65]);
+        let slots = Slots(std::array::from_fn(|i| std::array::from_fn(|w| (i as u64) << 32 | w as u64 | 0xA5 << 56)));
+        let base = slots.0.as_ptr() as u64;
+        let entries: Vec<u32> = [64, 0, 3, 2, 1, 33, 40].into_iter().chain(4..60).map(|k| k | 1 << 31).collect();
+        for (table, in_heap) in [(base, 65), (base, 34), (base, 0), (0, 65)] {
+            let (mut plain, mut striped) = (vec![[7; 4]; 3], Vec::new());
+            read_filled_table(table, in_heap, &entries, 0x7fff_ffff, &mut plain);
+            read_records_table_batch(table, in_heap, &entries, 0x7fff_ffff, &mut striped);
+            assert_eq!(plain, striped);
+        }
+        assert_eq!(filled_record_words(base + 32 * 5), slots.0[5]);
+    }
+
     #[repr(align(32))]
     struct Table([[u64; 4]; 65]);
 
@@ -2585,6 +2603,9 @@ impl Stripe {
 
 /// Brackets a write to a valid descriptor slot.
 pub(crate) fn writing(handle: u64) -> Writing<'static> {
+    if filled_check() {
+        filled_pages::written(handle);
+    }
     stripe(handle).write()
 }
 
@@ -2701,6 +2722,83 @@ pub(crate) fn read_records_table_batch(table: u64, in_heap: u32, entries: &[u32]
         read_words::<8>,
         read_record::<8>,
     );
+}
+
+/// As [`read_records_table_batch`], for a table the calling thread has just filled: the title's
+/// own stores wrote its records, which take no stripe, and nothing writes the table after its fill
+/// (`crate::tablefill`). Asking the stripes guards nothing there, and each is a cache line of its
+/// own.
+pub(crate) fn read_filled_table(table: u64, in_heap: u32, entries: &[u32], index_mask: u32, out: &mut Vec<[u64; 4]>) {
+    out.clear();
+    out.extend(entries.iter().map(|&entry| match table_record_handle(table, in_heap, entry & index_mask) {
+        0 => [0; 4],
+        handle => filled_record_words(handle),
+    }));
+    if filled_check() {
+        filled_pages::read(table, entries.iter().map(|e| e & index_mask).max().map_or(0, |k| k + 1));
+        let mut striped = Vec::new();
+        read_records_table_batch(table, in_heap, entries, index_mask, &mut striped);
+        filled_checked(entries.len() as u64, out.iter().zip(&striped).filter(|(a, b)| a != b).count() as u64);
+    }
+}
+
+/// The record at `handle` of a table the calling thread has just filled ([`read_filled_table`]).
+#[inline]
+pub(crate) fn filled_record_words(handle: u64) -> [u64; 4] {
+    record_u64s(read_words::<8>(handle))
+}
+
+/// `LARP_TABLE_DIRECT_CHECK=1`: which pages held filled tables, and whether a write that takes a
+/// stripe ever lands in one. While none does, a stripe asked for such a table guards nothing.
+mod filled_pages {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static PAGES: [Mutex<Option<HashSet<u64>>>; 64] = [const { Mutex::new(None) }; 64];
+    /// Pages that held filled tables, striped writes seen, those of them in such a page.
+    pub(super) static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    fn held<R>(page: u64, f: impl FnOnce(&mut HashSet<u64>) -> R) -> R {
+        f(PAGES[page as usize % 64].lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+    }
+
+    pub(super) fn read(table: u64, slots: u32) {
+        if table == 0 || slots == 0 {
+            return;
+        }
+        for page in table >> 12..=(table + u64::from(slots) * 32 - 1) >> 12 {
+            SEEN[0].fetch_add(u64::from(held(page, |p| p.insert(page))), Relaxed);
+        }
+    }
+
+    pub(super) fn written(handle: u64) {
+        SEEN[1].fetch_add(1, Relaxed);
+        let page = handle >> 12;
+        if held(page, |p| p.contains(&page)) && SEEN[2].fetch_add(1, Relaxed) < 20 {
+            tracing::warn!(handle = format_args!("{handle:#x}"), "filled tables: a write under a stripe in a page that held one");
+        }
+    }
+}
+
+/// `LARP_TABLE_DIRECT_CHECK=1`: each record so read is read again under its stripe and compared.
+fn filled_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TABLE_DIRECT_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cold]
+fn filled_checked(read: u64, other: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static READ: AtomicU64 = AtomicU64::new(0);
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+    const PER_LINE: u64 = 20_000_000;
+    let others = OTHER.fetch_add(other, Relaxed) + other;
+    let before = READ.fetch_add(read, Relaxed);
+    if before / PER_LINE != (before + read) / PER_LINE || other != 0 && others < 20 {
+        let [pages, writes, inside] = std::array::from_fn(|i| filled_pages::SEEN[i].load(Relaxed));
+        tracing::info!(records = before + read, differ = others, pages, writes, inside, "filled tables: read as they lie against under their stripes");
+    }
 }
 
 #[inline]

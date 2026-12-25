@@ -35,8 +35,12 @@ pub static A1_SPLIT: Live = Live::new("LARP_A1_SPLIT", false);
 pub static SLOT_HINT: Live = Live::new("LARP_SLOT_HINT", false);
 /// Without Reflex a game tick waits at its beginning for what its frame would have waited at the end (`crate::latetick`).
 pub(crate) static LATE_TICK: Live = Live::new("LARP_LATE_TICK", false);
-static ALL: [&Live; 12] =
-    [&LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
+/// The records of a table the thread has just filled are read as they lie (`State::stand`).
+pub(crate) static TABLE_DIRECT_READ: Live = Live::new("LARP_TABLE_DIRECT_READ", false);
+/// The staged views a list is about to name are fetched ahead of the walk over them (`descriptor::stage::ahead`).
+pub(crate) static TABLE_AHEAD: Live = Live::new("LARP_TABLE_AHEAD", false);
+static ALL: [&Live; 14] =
+    [&TABLE_DIRECT_READ, &TABLE_AHEAD, &LATE_TICK, &SLOT_HINT, &A1_SPLIT, &JOB_TRACE_SAVE, &SOUND_DROP_TEST, &SOUND_DROP_DIRECT, &KEPT_INDEX, &READER_GUARD, &READ_HELPERS, &ONE_HELPER, &LATE_HELPERS, &INFLATE_REUSE];
 
 /// `LARP_KEPT_MIPS_MB` as the file last gave it; `u64::MAX`: it did not.
 static KEPT_MB: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -68,6 +72,18 @@ impl Live {
         });
         self.on.load(Relaxed)
     }
+
+    /// Sets it from now on; what it was.
+    pub(crate) fn set(&self, on: bool) -> bool {
+        let was = self.on();
+        self.on.store(on, Relaxed);
+        was
+    }
+}
+
+/// The switch of this name.
+pub(crate) fn named(name: &str) -> Option<&'static Live> {
+    ALL.into_iter().find(|s| s.name == name)
 }
 
 fn watch() {
