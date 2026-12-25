@@ -21,14 +21,14 @@ pub fn mfg_installed(root: &Path) -> bool {
         .any(|rel| root.join(rel).exists())
 }
 
-/// DLSS frame generation is asked for on an RTX 20 or 30, which only runs it with the unlocker.
+/// An RTX 20 or 30, which only runs DLSS frame generation with the unlocker. Also while it is off: it can be turned on in
+/// the running game, and the unlocker has to be there from the game's start.
 pub fn needs_mfg(c: &LmbConfig, gpu: Option<&str>) -> bool {
     let g = &c.graphics;
     let gpu = gpu.unwrap_or_default().to_ascii_uppercase();
     let model = gpu.split("GEFORCE RTX").nth(1).unwrap_or_default().trim_start();
     (model.starts_with("20") || model.starts_with("30"))
         && model.bytes().take_while(u8::is_ascii_digit).count() == 4
-        && g.frame_generation != "off"
         && g.frame_generator == "dlss"
         && g.mfg_unlocker != "off"
         && g.streamline != "off"
@@ -307,7 +307,7 @@ mod tests {
         let mut c = LmbConfig::default();
         c.graphics.frame_generator = "dlss".into();
         let card = Some("NVIDIA GeForce RTX 3060 Ti");
-        assert!(!needs_mfg(&c, card), "frame generation is off");
+        assert!(needs_mfg(&c, card), "it can be turned on in the game");
         c.graphics.frame_generation = "2x".into();
         assert!(needs_mfg(&c, card));
         assert!(needs_mfg(&c, Some("NVIDIA GeForce RTX 2080 Laptop GPU")));

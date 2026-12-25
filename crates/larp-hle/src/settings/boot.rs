@@ -412,6 +412,10 @@ pub fn pipeline_env(
         _ => "off",
     };
     env.push(("LARP_REFLEX", reflex.to_owned()));
+    // On only because frame generation needs it: it holds no game tick (`larp_gpu::reflex`).
+    if reflex != "off" && effective.latency.requested == "off" {
+        env.push(("LARP_REFLEX_WAIT", "0".to_owned()));
+    }
     if changed(&effective.frame_warp) && effective.frame_warp.effective == "off" {
         env.push(("LARP_FRAME_WARP", "off".to_owned()));
     }
@@ -647,6 +651,7 @@ mod tests {
         assert_eq!(value("LARP_FRAME_GENERATION"), Some("2x"));
         assert_eq!(value("LARP_XESS_FG"), Some("0"));
         assert_eq!(value("LARP_REFLEX"), Some("on"));
+        assert_eq!(value("LARP_REFLEX_WAIT"), Some("0"));
         assert_eq!(value("LARP_DLSS_NR_BUILD"), Some("fp16"));
         let model = dir.join("dlssnr").join("fp16").display().to_string();
         assert_eq!(value("LARP_DLSS_NR_DIR"), Some(model.as_str()));

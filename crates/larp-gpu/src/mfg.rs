@@ -129,6 +129,20 @@ pub fn set_external_loaded(loaded: bool) {
     EXTERNAL_LOADED.store(loaded, Ordering::Release);
 }
 
+static WAITING: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// An external unlocker is in, unused until frame generation is turned on. Should the DLSS upscaler not start with it
+/// (0xBAD00004 on some RTX 20 and 30, #1080), `note` is written, and later starts with frame generation off leave it out.
+pub fn set_external_waits(note: std::path::PathBuf) {
+    let _ = WAITING.set(note);
+}
+
+pub(crate) fn upscaler_did_not_start(result: u32) {
+    let Some(note) = WAITING.get().filter(|_| result == 0xBAD0_0004) else { return };
+    let written = std::fs::write(note, "The DLSS upscaler did not start with the MFG Unlocker loaded; it is left out while frame generation is off. Delete this file to try it again.\r\n");
+    tracing::warn!(note = %note.display(), ok = written.is_ok(), "MFG Unlocker: the DLSS upscaler did not start with it; left out from the next start on");
+}
+
 /// Whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` is loaded.
 pub fn external_loaded() -> bool {
     EXTERNAL_LOADED.load(Ordering::Acquire)

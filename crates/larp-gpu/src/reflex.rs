@@ -504,7 +504,36 @@ fn given_mode() -> Option<u8> {
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
-    WANTED.store(mode as u8, Relaxed);
+    let was = WANTED.swap(mode as u8, Relaxed);
+    if SET_BEFORE.swap(true, Relaxed) && was != mode as u8 {
+        CHOSEN.store(true, Relaxed);
+    }
+}
+
+static SET_BEFORE: AtomicBool = AtomicBool::new(false);
+/// The mode was changed while the game runs: from then on it is the player's own.
+static CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the driver may hold a game tick until the card can take its frame. That makes the picture younger, and leaves no
+/// frame ready for when one takes long: with DLSS frame generation at 30 frames a second five times as many took over 50 ms
+/// (5.4 against 1.0 in a thousand, 2026-12-24). So it holds none where Reflex is on only because frame generation needs it
+/// (`LARP_REFLEX_WAIT=0`, set by the settings then), and does where the player chose Reflex.
+fn waits() -> bool {
+    waits_for(WANTED.load(Relaxed), CHOSEN.load(Relaxed), crate::live::REFLEX_WAIT.on())
+}
+
+fn waits_for(wanted: u8, chosen: bool, switch: bool) -> bool {
+    wanted != Mode::Off as u8 && (chosen || switch)
+}
+
+#[cfg(test)]
+#[test]
+fn ticks_are_held_only_for_a_player_who_chose_reflex() {
+    let (off, on, boost) = (Mode::Off as u8, Mode::On as u8, Mode::Boost as u8);
+    assert!(waits_for(on, false, true) && waits_for(boost, false, true), "chosen in the settings before the start");
+    assert!(!waits_for(on, false, false), "on for frame generation alone");
+    assert!(waits_for(boost, true, false), "and then chosen in the game");
+    assert!(!waits_for(off, false, true) && !waits_for(off, true, false), "turned on by a live start of frame generation");
 }
 
 /// For the settings menu: how the mode stands now.
@@ -1549,7 +1578,7 @@ fn sleep_enabled() -> bool {
             );
         }
         on
-    })
+    }) && waits()
 }
 
 fn say_unpaced_boot() {

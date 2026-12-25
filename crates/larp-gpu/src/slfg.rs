@@ -463,27 +463,33 @@ fn late_from(switch: Option<&str>, ask: BackendAsk, inputs: BackendInputs, needs
 
 /// Streamline can still be started in this run.
 fn late_possible() -> bool {
+    LATE.load(Acquire) != LATE_OVER && !backend_streamline() && runs_here()
+}
+
+/// DLSS frame generation runs on this card with what is installed: FSR then never takes its place by itself
+/// ([`crate::dlssfg::chosen`]). Should it fail all the same, nothing is generated and the menu says why.
+pub(crate) fn runs_here() -> bool {
     static HERE: OnceLock<bool> = OnceLock::new();
-    LATE.load(Acquire) != LATE_OVER
-        && !backend_streamline()
-        && *HERE.get_or_init(|| {
-            let ask = backend_ask(std::env::var("LARP_FG_BACKEND").ok().as_deref());
-            let wine = crate::host::on_wine();
-            let runtime_found = find_runtime().is_ok();
-            let inputs = BackendInputs {
-                frame_warp: crate::framewarp::wanted(),
-                warp_with_fg: crate::framewarp::with_fg(),
-                xefg: crate::xefg::on(),
-                nvidia: !wine && runtime_found && crate::nvapi::ensure_initialized().is_ok(),
-                wine,
-                runtime_found,
-                ..BackendInputs::default()
-            };
-            let needs_unlocker = inputs.nvidia && matches!(crate::mfg::arch(), crate::mfg::Arch::AmpereTuring);
-            let unlocker = needs_unlocker && LATE_UNLOCKER.get().is_some_and(|f| f(false));
-            let switch = std::env::var("LARP_FG_LIVE_START").ok();
-            late_from(switch.as_deref(), ask, inputs, needs_unlocker, unlocker)
-        })
+    *HERE.get_or_init(|| {
+        let ask = backend_ask(std::env::var("LARP_FG_BACKEND").ok().as_deref());
+        let wine = crate::host::on_wine();
+        let runtime_found = find_runtime().is_ok();
+        let inputs = BackendInputs {
+            frame_warp: crate::framewarp::wanted(),
+            warp_with_fg: crate::framewarp::with_fg(),
+            xefg: crate::xefg::on(),
+            nvidia: !wine && runtime_found && crate::nvapi::ensure_initialized().is_ok(),
+            wine,
+            runtime_found,
+            ..BackendInputs::default()
+        };
+        let needs_unlocker = inputs.nvidia && matches!(crate::mfg::arch(), crate::mfg::Arch::AmpereTuring);
+        let unlocker = needs_unlocker && (crate::mfg::external_loaded() || LATE_UNLOCKER.get().is_some_and(|f| f(false)));
+        let switch = std::env::var("LARP_FG_LIVE_START").ok();
+        // An older card has none of it, whatever is installed.
+        let has_it = !matches!(crate::mfg::arch(), crate::mfg::Arch::Other);
+        has_it && late_from(switch.as_deref(), ask, inputs, needs_unlocker, unlocker)
+    })
 }
 
 /// Called at each present of a swap chain that is not Streamline's.
@@ -512,7 +518,7 @@ pub(crate) fn late(device: &ID3D12Device) -> Late {
         match load_and_init() {
             Ok(()) => device_made(&device),
             Err(why) => {
-                tracing::warn!("Streamline frame generation, turned on while playing: {why}; the other generator is used");
+                tracing::warn!("Streamline frame generation, turned on while playing: {why}");
                 let _ = WHY_NOT.set(why);
             }
         }

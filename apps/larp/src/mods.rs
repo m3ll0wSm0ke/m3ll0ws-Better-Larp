@@ -362,7 +362,7 @@ fn load_mfg() -> bool {
     {
         // Frame generation is off, but may be turned on while playing. On RTX 20 and 30 the unlocker has to be in before
         // the card's libraries are used; Streamline itself waits until it is asked for.
-        if let Some(dll) = dll.filter(|_| !selected_adjacent)
+        if let Some(dll) = dll.filter(|dll| !selected_adjacent && !left_out_note(dll).exists())
             && auto_external_mfg_allowed(
                 backend.as_deref(),
                 std::env::var("LARP_FRAME_GENERATOR").ok().as_deref(),
@@ -371,9 +371,11 @@ fn load_mfg() -> bool {
             )
             && display_names().iter().any(|name| needs_unlocker_by_name(name))
         {
+            even_pacing();
             match load_library(&dll) {
                 Ok(()) => {
                     UNLOCKER_WAITS.store(true, std::sync::atomic::Ordering::Release);
+                    larp_hle::mfg::set_external_waits(left_out_note(&dll));
                     tracing::info!(path = %dll.display(), "MFG Unlocker loaded, unused until frame generation is turned on");
                 }
                 Err(code) => tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load"),
@@ -413,6 +415,7 @@ fn load_mfg() -> bool {
         return false;
     }
     let Some(dll) = dll else { return false };
+    even_pacing();
     match load_library(&dll) {
         Ok(()) => {
             larp_hle::mfg::set_external_loaded(true);
@@ -437,8 +440,65 @@ fn load_mfg() -> bool {
     false
 }
 
+/// The unlocker's settings file, beside the exe.
+const UNLOCKER_INI: &str = "RTX40MFG-UI.ini";
+
+/// The unlocker's settings with flip metering off; `None` where they name it already (the player's choice stays).
+fn without_flip_metering(ini: &str) -> Option<String> {
+    let key = |line: &str| line.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Rtx30FlipMetering"));
+    if ini.lines().any(key) {
+        return None;
+    }
+    let mut out = String::with_capacity(ini.len() + 48);
+    let mut placed = false;
+    for line in ini.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+        if !placed && line.trim().eq_ignore_ascii_case("[Compatibility]") {
+            out.push_str("Rtx30FlipMetering=0\r\n");
+            placed = true;
+        }
+    }
+    if !placed {
+        out.push_str("[Compatibility]\r\nRtx30FlipMetering=0\r\n");
+    }
+    Some(out)
+}
+
+/// On RTX 20 and 30 the unlocker lets Streamline leave the spacing of generated pictures to the display (flip metering).
+/// Those cards take the request and do nothing with it: a generated picture and the real one after it come out about 1 ms
+/// apart, so 60 pictures a second look like 30. Without it Streamline spaces them itself (16.7 ms apart).
+/// `LARP_MFG_FLIP_METERING=1` leaves the unlocker as it is.
+fn even_pacing() {
+    if std::env::var("LARP_MFG_FLIP_METERING").is_ok_and(|v| v.trim() == "1")
+        || !display_names().iter().any(|name| needs_unlocker_by_name(name))
+    {
+        return;
+    }
+    let Some(path) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(UNLOCKER_INI))) else { return };
+    let ini = match std::fs::read_to_string(&path) {
+        Ok(ini) => ini,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "MFG Unlocker: its settings could not be read; flip metering stays as it is");
+            return;
+        }
+    };
+    let Some(ini) = without_flip_metering(&ini) else { return };
+    let new = path.with_extension("ini.new");
+    match std::fs::write(&new, ini).and_then(|()| std::fs::rename(&new, &path)) {
+        Ok(()) => tracing::info!(path = %path.display(), "MFG Unlocker: flip metering off, generated pictures are spaced evenly"),
+        Err(error) => tracing::warn!(path = %path.display(), %error, "MFG Unlocker: flip metering could not be turned off"),
+    }
+}
+
 /// The unlocker was loaded at the start with frame generation off.
 static UNLOCKER_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Beside the unlocker: the DLSS upscaler did not start with it once (`larp_gpu::mfg::set_external_waits`).
+fn left_out_note(dll: &Path) -> PathBuf {
+    dll.with_file_name("left-out.txt")
+}
 
 /// The display adapters' names, without DXGI (the unlocker has to be loaded before its first use).
 fn display_names() -> Vec<String> {
@@ -932,6 +992,20 @@ mod mod_phase_tests {
 
     fn folder(dir: &str, files: &[&str]) -> Vec<PathBuf> {
         files.iter().map(|name| Path::new(dir).join(name)).collect()
+    }
+
+    #[test]
+    fn flip_metering_goes_off_once_and_a_players_choice_stays() {
+        assert_eq!(without_flip_metering("").unwrap(), "[Compatibility]\r\nRtx30FlipMetering=0\r\n");
+        let ini = "[Overlay]\r\nLayoutScale=1.0\r\n";
+        let off = without_flip_metering(ini).unwrap();
+        assert_eq!(off, "[Overlay]\r\nLayoutScale=1.0\r\n[Compatibility]\r\nRtx30FlipMetering=0\r\n");
+        assert_eq!(without_flip_metering(&off), None);
+        assert_eq!(without_flip_metering("[compatibility]\r\n rtx30flipmetering = 1\r\n"), None);
+        assert_eq!(
+            without_flip_metering("[Compatibility]\nOther=1\n[Overlay]\n").unwrap(),
+            "[Compatibility]\r\nRtx30FlipMetering=0\r\nOther=1\r\n[Overlay]\r\n"
+        );
     }
 
     #[test]

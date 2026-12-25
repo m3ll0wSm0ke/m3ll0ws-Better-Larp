@@ -218,12 +218,12 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 }
 
 /// The generator [`ask_generator`] named; unless it named one (Auto), DLSS where
-/// it can generate (or Streamline presents), else FSR where it can. DLSS 5 can
+/// the card runs it (or Streamline presents), else FSR where it can. DLSS 5 can
 /// still hand DLSS's frame generation to FSR (below).
 pub fn chosen() -> Generator {
     let named = chosen_from(
         ASKED_GENERATOR.load(Relaxed),
-        can(Generator::Dlss) || crate::slfg::live(),
+        can(Generator::Dlss) || crate::slfg::live() || dlss_runs_here(),
         can(Generator::Fsr),
     );
     // DLSS 5 on RTX 20 to 40 stops while DLSS's frame generation runs through the MFG unlocker (it can hang the
@@ -240,6 +240,12 @@ pub fn chosen() -> Generator {
         return Generator::Fsr;
     }
     named
+}
+
+/// Asked only once [`prepare`] has looked at the device: before, the card and its libraries do not answer yet, and what
+/// [`crate::slfg::runs_here`] finds stands for the run.
+fn dlss_runs_here() -> bool {
+    OFFERED[Generator::Dlss.index()].get().is_some() && crate::slfg::runs_here()
 }
 
 fn chosen_from(asked: u32, dlss: bool, fsr: bool) -> Generator {

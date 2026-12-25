@@ -1652,6 +1652,7 @@ fn prepare_ngx() -> Result<String, String> {
         )
     };
     if !succeeded(result) {
+        crate::mfg::upscaler_did_not_start(result as u32);
         return Err(format!(
             "NGX init refused ({}; core {core})",
             result_text(result)
@@ -1680,6 +1681,7 @@ fn prepare_ngx() -> Result<String, String> {
         return Err("DLSS needs a newer driver".to_owned());
     }
     if available != Some(1) {
+        crate::mfg::upscaler_did_not_start(init_result.unwrap_or_default() as u32);
         return Err(format!(
             "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {}; \
              model folder {})",
