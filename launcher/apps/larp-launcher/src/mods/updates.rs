@@ -31,15 +31,14 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("vicehook.dll", "0x000NULL/vicehook", ""),
     ("vicemenu.asi", "0x000NULL/vicehook", "ViceHook"),
     ("unbound.asi", "m3ll0wSm0ke/UNBOUND", ""),
-    // Better Larp's MangoMenu (am-not-a-dog's bridge and character creator) comes with each Better Larp release, as a
-    // file of its own: Lorkydey's has neither, so an update from there would take the creator away (2026-12-24).
-    ("mangomenu.asi", BETTER_LARP, ""),
+    // From 2.0.8 the menu is Better Larp's own and holds the creator; whoever keeps MangoMenu has it from its maker again.
+    ("mangomenu.asi", "Lorkydey/MangoMenu", ""),
     ("viper_asi.dll", "viper-community/viper", ""),
 ];
 
 const BETTER_LARP: &str = "m3ll0wSm0ke/m3ll0ws-Better-Larp";
 /// Homes known before, taken as the known one now (the player did not choose them: they were the default).
-const MOVED: &[(&str, &str)] = &[("mangomenu.asi", "Lorkydey/MangoMenu")];
+const MOVED: &[(&str, &str)] = &[("mangomenu.asi", BETTER_LARP)];
 
 fn known(k: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
     KNOWN.iter().find(|(n, _, _)| *n == k)
@@ -196,7 +195,8 @@ fn parse_latest_for(repo: &str, mod_name: &str, hint: Option<&str>, json: &[u8])
     } else {
         let named: Vec<&serde_json::Value> =
             usable.iter().copied().filter(|a| name_of(a).to_ascii_lowercase().contains(&stem)).collect();
-        let pool = if named.is_empty() && usable.len() == 1 { usable.clone() } else { named };
+        // Better Larp's own release is the whole game launcher, never one mod.
+        let pool = if named.is_empty() && usable.len() == 1 && !repo.eq_ignore_ascii_case(BETTER_LARP) { usable.clone() } else { named };
         let extra = |a: &serde_json::Value| {
             let n = name_of(a).to_ascii_lowercase().replace(&stem, " ");
             n.split(['-', '_', '.', ' ']).filter(|w| !plain_word(w)).count()
@@ -586,56 +586,33 @@ fn put_back(dir: &Path, back: &Path, undo: &Undo) -> Result<()> {
     Ok(())
 }
 
-/// The release's own copy of the menu with the character creator, outside the mods folder.
-pub const SHIPPED_MENU: &str = "bin/menu/MangoMenu.asi";
-
-/// What became of an installed MangoMenu that is not the release's.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Menu {
-    /// Replaced by the release's; the one before is one step back.
-    Replaced,
-    /// Left alone: the player linked it to a repository of their own choice.
-    Theirs(String),
-}
-
-/// A MangoMenu the player had before Better Larp shipped one stays through every update (updates keep the player's
-/// mods), and it has no character creator (owner, 2026-12-24). So the launcher looks when it opens: once for each menu
-/// that ships, so Roll back stays the player's choice. One that is off or was removed is left like that.
-pub fn renew_menu(root: &Path, version: &str) -> Result<Option<Menu>> {
-    let Ok(ours) = fs::read(root.join(SHIPPED_MENU)) else { return Ok(None) };
-    let seen = root.join("mods").join(".versions").join("menu-seen.txt");
-    let sha = format!("{:x}", Sha256::digest(&ours));
-    if fs::read_to_string(&seen).is_ok_and(|s| s.trim() == sha) {
-        return Ok(None);
+/// MangoMenu came with Better Larp up to 2.0.7. From 2.0.8 the menu is our own (F2, F11), so the one that came with it is
+/// switched off, once: two menus on one key help nobody. Nothing is deleted, its settings stay, and Mods switches it on
+/// again. One the player linked to a repository of their own choice, or switched on again, is left alone. True: done now.
+pub fn retire_menu(root: &Path) -> Result<bool> {
+    let seen = root.join("mods").join(".versions").join("menu-retired.txt");
+    if seen.is_file() {
+        return Ok(false);
     }
-    let mut book = load(root);
-    let mut out = None;
+    let book = load(root);
+    let mut done = false;
     for file in ["bin/mods/MangoMenu.asi", "mods/MangoMenu.asi"].map(|f| root.join(f)) {
-        if !file.is_file() || fs::read(&file)? == ours {
+        let theirs = book.mods.get(&key(&file)).is_some_and(|m| {
+            !m.repo.is_empty() && !m.repo.eq_ignore_ascii_case(BETTER_LARP) && !m.repo.eq_ignore_ascii_case("Lorkydey/MangoMenu")
+        });
+        if !file.is_file() || theirs {
             continue;
         }
-        let repo = book.repo(&file).unwrap_or_default();
-        if !repo.eq_ignore_ascii_case(BETTER_LARP) {
-            out = Some(Menu::Theirs(repo));
+        let off = file.with_file_name("MangoMenu.asi.disabled");
+        if off.exists() {
             continue;
         }
-        let latest = Latest {
-            repo,
-            version: version.trim_start_matches(['v', 'V']).to_owned(),
-            asset: "MangoMenu.asi".into(),
-            url: String::new(),
-            size: ours.len() as u64,
-            sha256: Some(sha.clone()),
-            sums_url: None,
-            page: String::new(),
-        };
-        install(root, &file, &latest, &ours, &mut book)?;
-        save(root, &book)?;
-        out = Some(Menu::Replaced);
+        fs::rename(&file, &off).with_context(|| format!("{} could not be switched off", file.display()))?;
+        done = true;
     }
     fs::create_dir_all(seen.parent().context("no versions folder")?)?;
-    fs::write(&seen, &sha)?;
-    Ok(out)
+    fs::write(&seen, "1")?;
+    Ok(done)
 }
 
 pub fn can_roll_back(root: &Path, mod_file: &Path) -> bool {
@@ -840,62 +817,50 @@ mod tests {
     }
 
     #[test]
-    fn an_older_menu_is_renewed_once_and_the_players_choices_stay() {
+    fn the_older_menu_is_switched_off_once_and_the_players_choices_stay() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
-        let (old, new, newer) = (dll(b"lorkydey"), dll(b"creator"), dll(b"creator 2"));
-        let file = root.join("bin/mods/MangoMenu.asi");
+        let (file, off) = (root.join("bin/mods/MangoMenu.asi"), root.join("bin/mods/MangoMenu.asi.disabled"));
         fs::create_dir_all(root.join("bin/mods/MangoMenu")).unwrap();
-        fs::create_dir_all(root.join("bin/menu")).unwrap();
         fs::write(root.join("bin/mods/MangoMenu/settings.ini"), "a=mine").unwrap();
-        fs::write(&file, &old).unwrap();
-        assert_eq!(renew_menu(root, "v1.20.5").unwrap(), None, "a release without a menu of its own");
-        fs::write(root.join(SHIPPED_MENU), &new).unwrap();
-        let mut book = Book::default();
-        book.mods.insert("mangomenu.asi".into(), Source { repo: "Lorkydey/MangoMenu".into(), version: Some("1.1.0-beta.25".into()), ..Default::default() });
-        save(root, &book).unwrap();
-        assert_eq!(renew_menu(root, "v1.20.5").unwrap(), Some(Menu::Replaced));
-        assert!(fs::read(&file).unwrap() == new);
+        fs::write(&file, dll(b"creator")).unwrap();
+        assert!(retire_menu(root).unwrap());
+        assert!(!file.exists() && fs::read(&off).unwrap() == dll(b"creator"), "off, not gone");
         assert_eq!(fs::read_to_string(root.join("bin/mods/MangoMenu/settings.ini")).unwrap(), "a=mine");
-        assert_eq!(load(root).version(&file), Some("1.20.5"));
-        // going back is the player's choice, until another menu ships
-        let mut book = load(root);
-        roll_back(root, &file, &mut book).unwrap();
-        save(root, &book).unwrap();
-        assert!(fs::read(&file).unwrap() == old);
-        assert_eq!(renew_menu(root, "v1.20.5").unwrap(), None);
-        assert!(fs::read(&file).unwrap() == old);
-        fs::write(root.join(SHIPPED_MENU), &newer).unwrap();
-        // linked by the player to another repository: theirs
-        let mut book = load(root);
+        // switched on again by the player: theirs from now on
+        fs::rename(&off, &file).unwrap();
+        assert!(!retire_menu(root).unwrap());
+        assert!(file.is_file());
+        // one of the player's own choice, on a first start
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("bin/mods/MangoMenu.asi");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, dll(b"fork")).unwrap();
+        let mut book = Book::default();
         book.set_repo(&file, "someone/MangoFork").unwrap();
-        save(root, &book).unwrap();
-        assert_eq!(renew_menu(root, "v1.20.6").unwrap(), Some(Menu::Theirs("someone/MangoFork".into())));
-        assert!(fs::read(&file).unwrap() == old);
-        assert_eq!(renew_menu(root, "v1.20.6").unwrap(), None, "said once");
-        // removed or off: stays so
-        fs::remove_file(&file).unwrap();
-        fs::remove_file(root.join("mods/.versions/menu-seen.txt")).unwrap();
-        assert_eq!(renew_menu(root, "v1.20.6").unwrap(), None);
-        assert!(!file.exists());
+        save(d.path(), &book).unwrap();
+        assert!(!retire_menu(d.path()).unwrap());
+        assert!(file.is_file());
+        // none there at all
+        let d = tempfile::tempdir().unwrap();
+        assert!(!retire_menu(d.path()).unwrap());
     }
 
     #[test]
-    fn mangomenu_comes_from_better_larp_even_where_lorkydeys_was_kept() {
+    fn mangomenu_comes_from_its_maker_again_and_never_as_the_whole_release() {
         let mango = Path::new("bin/mods/MangoMenu.asi");
         let mut book = Book::default();
-        assert_eq!(book.repo(mango).as_deref(), Some(BETTER_LARP));
-        // a book from before, holding the old default home
-        book.mods.insert("mangomenu.asi".into(), Source { repo: "Lorkydey/MangoMenu".into(), version: Some("1.1.0-beta.24".into()), ..Default::default() });
-        assert_eq!(book.repo(mango).as_deref(), Some(BETTER_LARP));
-        assert!(is_newer(book.version(mango), "1.20.2"), "the first Better Larp MangoMenu replaces Lorkydey's");
-        // one the player links on purpose stays theirs
+        assert_eq!(book.repo(mango).as_deref(), Some("Lorkydey/MangoMenu"));
+        // a book from 2.0.2 to 2.0.7
+        book.mods.insert("mangomenu.asi".into(), Source { repo: BETTER_LARP.into(), version: Some("1.20.7".into()), ..Default::default() });
+        assert_eq!(book.repo(mango).as_deref(), Some("Lorkydey/MangoMenu"));
         book.set_repo(mango, "github.com/someone/MangoFork").unwrap();
         assert_eq!(book.repo(mango).as_deref(), Some("someone/MangoFork"));
-        // the release's own MangoMenu.asi is chosen over the Better Larp zip
-        let json = release("v1.20.2", &[("Better-Larp-2.0.2.zip", b"z"), ("MangoMenu.asi", b"m"), ("mangomenu-character-creator.patch", b"p")]);
-        let latest = parse_latest(BETTER_LARP, "MangoMenu.asi", &json).unwrap();
-        assert_eq!((latest.asset.as_str(), latest.version.as_str()), ("MangoMenu.asi", "1.20.2"));
+        // the release without it: its zip is no mod
+        let json = release("v1.20.8", &[("Better-Larp-2.0.8.zip", b"z")]);
+        assert!(parse_latest(BETTER_LARP, "MangoMenu.asi", &json).is_err());
+        let json = release("v1", &[("Whatever-1.zip", b"z")]);
+        assert!(parse_latest("someone/Whatever", "MangoMenu.asi", &json).is_ok(), "anyone else's only file still counts");
     }
 
     fn list(releases: &[(&str, bool, &[(&str, &[u8])])]) -> Vec<u8> {

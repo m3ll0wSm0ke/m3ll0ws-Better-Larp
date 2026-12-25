@@ -917,7 +917,7 @@ impl AppState {
             }
             let _ = mods::ensure_mods_dirs(&s.root);
         }
-        s.renew_menu();
+        s.retire_menu();
         s.refresh_mods();
         s.refresh_achievements();
         if real_root
@@ -2981,16 +2981,15 @@ impl AppState {
         self.save_sources = saves::discover_save_sources(&self.root, &tid, &[]).unwrap_or_default();
         self.backups = saves::list_backups(&self.root, &tid).unwrap_or_default();
     }
-    /// An older MangoMenu than the release's has no character creator: it is renewed when the launcher opens.
-    fn renew_menu(&mut self) {
+    /// The older menu that came with Better Larp up to 2.0.7 is switched off once: the menu is our own now.
+    fn retire_menu(&mut self) {
         if !self.writable() || launch::ensure_idle(&self.root).is_err() {
             return;
         }
-        let said = match mods::updates::renew_menu(&self.root, &self.version) {
-            Ok(None) => return,
-            Ok(Some(mods::updates::Menu::Replaced)) => "MangoMenu updated: the character creator is in the F2 menu now. Mods, Roll back undoes it".into(),
-            Ok(Some(mods::updates::Menu::Theirs(repo))) => format!("Your MangoMenu is from {repo}, so it was not updated and has no character creator"),
-            Err(e) => format!("MangoMenu could not be updated, so it has no character creator: {e:#}"),
+        let said = match mods::updates::retire_menu(&self.root) {
+            Ok(false) => return,
+            Ok(true) => "The MB LARP menu is here (F2 or F11) and brings over what you saved. MangoMenu is switched off; Mods switches it on again".into(),
+            Err(e) => format!("MangoMenu could not be switched off: {e:#}"),
         };
         self.toast(said, None);
         self.until = self.now() + 20.;
