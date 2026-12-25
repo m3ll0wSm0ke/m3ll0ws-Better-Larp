@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_loader::{LoadedImage, detour};
 
@@ -38,7 +38,10 @@ static ORIGINAL_FADE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_CLOSE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_HDR: AtomicUsize = AtomicUsize::new(0);
-static SETTINGS_OPEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// When the game last began to open its Settings screen, in ms since the first use; 0 = not opening.
+static SETTINGS_OPENING: AtomicU64 = AtomicU64::new(0);
+/// How long an opening counts as open before the game's own state has to say so.
+const OPENING_MS: u64 = 1_000;
 
 thread_local! {
     static IN_SETTINGS_OPEN: Cell<bool> = const { Cell::new(false) };
@@ -71,10 +74,22 @@ pub(super) fn is_active() -> bool {
 }
 
 pub(super) fn settings_open() -> bool {
-    SETTINGS_OPEN_ACTIVE.load(Ordering::Acquire)
-        || PREVIEW
-            .get()
-            .is_some_and(|p| p.provider().is_some_and(|prov| p.settings_active(prov)))
+    let shown = PREVIEW
+        .get()
+        .is_some_and(|p| p.provider().is_some_and(|prov| p.settings_active(prov)));
+    open_from(shown, SETTINGS_OPENING.load(Ordering::Acquire), now_ms())
+}
+
+/// The game's own state decides. An opening is only believed for a moment: the game also runs the open
+/// and update functions while loading, with no Settings screen and no close after it, and a flag kept from
+/// that paused frame generation for the whole session.
+fn open_from(shown: bool, opening: u64, now: u64) -> bool {
+    shown || (opening != 0 && now.saturating_sub(opening) < OPENING_MS)
+}
+
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 pub(super) fn active_for(provider: usize) -> bool {
@@ -360,7 +375,7 @@ fn is_calibration(subscreen: u32) -> bool {
 }
 
 unsafe extern "system" fn settings_open_hook(this: *mut u8, arg2: *const u32, arg3: u32) -> u32 {
-    SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
+    SETTINGS_OPENING.store(now_ms(), Ordering::Release);
     super::sync_menu_fg_pause();
     struct ResetOpen(bool);
     impl Drop for ResetOpen {
@@ -390,7 +405,6 @@ unsafe extern "system" fn update(component: *mut u8) {
     let original =
         unsafe { std::mem::transmute::<usize, Lifecycle>(ORIGINAL_UPDATE.load(Ordering::Acquire)) };
     unsafe { original(component) };
-    SETTINGS_OPEN_ACTIVE.store(true, Ordering::Release);
     super::sync_menu_fg_pause();
     let provider = component.wrapping_add(COMPONENT_PROVIDER) as usize;
     if !larp_gpu::frame::window_focused() {
@@ -420,7 +434,7 @@ unsafe extern "system" fn close(provider: *mut u8) {
         unsafe { preview.reset() };
     }
     rows::on_settings_close();
-    SETTINGS_OPEN_ACTIVE.store(false, Ordering::Release);
+    SETTINGS_OPENING.store(0, Ordering::Release);
     super::sync_menu_fg_pause();
     if let Err(error) = crate::settings::lmb_config::flush_lmb_writes_sync() {
         tracing::warn!(%error, "native settings: lmb.toml flush on close failed");
@@ -590,6 +604,16 @@ mod tests {
         Visitor,
     };
     use dev_override::{PROTECTED_CONTENT_AREA_ID, PROTECTED_SETTINGS_CONTAINER_ID};
+
+    #[test]
+    fn an_opening_without_a_settings_screen_stops_counting_as_open() {
+        assert!(!open_from(false, 0, 5_000), "never opened");
+        assert!(open_from(false, 5_000, 5_000), "opening");
+        assert!(open_from(false, 5_000, 5_999), "opening");
+        assert!(!open_from(false, 5_000, 6_000), "opened while loading, no screen and no close");
+        assert!(open_from(true, 5_000, 90_000), "really open for long");
+        assert!(open_from(true, 0, 90_000), "really open, opening not seen");
+    }
 
     #[test]
     fn enter_fade_trims_only_settings_open_channel_c_025s() {
