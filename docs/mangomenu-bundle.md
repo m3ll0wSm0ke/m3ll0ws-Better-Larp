@@ -1,5 +1,8 @@
 # MangoMenu in Better Larp
 
+**Up to 2.0.7 only.** Since 2.0.8 Better Larp has a menu of its own (the MB LARP menu) and MangoMenu is no longer in it.
+This page stays for whoever builds an older version.
+
 am-not-a-dog asked for MangoMenu (by Lorkydey, MIT, F11) to ship with Better Larp. Its pages then also show inside
 M3LL0W'S BETTER LARP MENU (multiplayer PR #3, `client/mango.h`). This file is the release step; nothing here is
 built by the repo's own tools.
