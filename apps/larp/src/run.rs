@@ -588,6 +588,9 @@ pub fn run(
         let size = image_size;
         // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
         unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        // Room for every weapon (LARP_WEAPON_STORE=0 disables).
+        // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
+        unsafe { larp_hle::weaponstore::install(image.base(), size) };
         crate::hair::install(image.base(), size);
         if known {
             // SAFETY: mapped known image, before any title thread runs.

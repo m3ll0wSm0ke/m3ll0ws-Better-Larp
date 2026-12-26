@@ -52,6 +52,7 @@ pub mod spin_floor;
 pub mod water_order;
 pub mod ui_text;
 pub mod vehicle;
+pub mod weaponstore;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
