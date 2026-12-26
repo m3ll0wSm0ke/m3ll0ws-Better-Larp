@@ -818,7 +818,7 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default`: split defaults (K for DLAA..Balanced, M for Performance, L for UltraPerformance).
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default`: split defaults (K for DLAA, M from UltraQuality to Performance, L for UltraPerformance).
 #[doc(hidden)]
 pub const PRESET_DEFAULT: u32 = 0;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_F`: the only preset that reads `DLSS.Input.Bias.Current.Color.Mask`.
@@ -1419,28 +1419,28 @@ pub fn parse_sr_preset(raw: Option<&str>) -> u32 {
     }
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or number), else `0` (K through Balanced, M for Performance, L for UltraPerformance).
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or number), else `0` (K for DLAA, M from UltraQuality to Performance, L for UltraPerformance).
 fn preset() -> u32 {
     parse_sr_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
 }
 
 /// Maps `LARP_DLSS_PRESET` to the 6 NGX Super Resolution render preset hints.
-/// When unset/default (`0`), uses Preset K (`11`) for DLAA/UltraQuality/Quality/Balanced
-/// (avoiding Preset M over-sharpening/greasy skin at DLAA, #46), Preset M (`13`)
-/// for Performance, and Preset L (`12`) for UltraPerformance.
+/// When unset/default (`0`), uses Preset K (`11`) for DLAA only (Preset M over-sharpens skin there, #46), Preset M (`13`)
+/// from UltraQuality to Performance, and Preset L (`12`) for UltraPerformance. K smears what the title gives no motion
+/// for: leaves in the wind ran into each other and left trails at Quality; M and L keep them apart.
 #[doc(hidden)]
 pub fn sr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
-    let (hi, perf, ultra_perf) = if preset == PRESET_DEFAULT {
+    let (dlaa, scaled, ultra_perf) = if preset == PRESET_DEFAULT {
         (PRESET_K, PRESET_M, PRESET_L)
     } else {
         (preset, preset, preset)
     };
     [
-        (c"DLSS.Hint.Render.Preset.DLAA", hi),
-        (c"DLSS.Hint.Render.Preset.UltraQuality", hi),
-        (c"DLSS.Hint.Render.Preset.Quality", hi),
-        (c"DLSS.Hint.Render.Preset.Balanced", hi),
-        (c"DLSS.Hint.Render.Preset.Performance", perf),
+        (c"DLSS.Hint.Render.Preset.DLAA", dlaa),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", scaled),
+        (c"DLSS.Hint.Render.Preset.Quality", scaled),
+        (c"DLSS.Hint.Render.Preset.Balanced", scaled),
+        (c"DLSS.Hint.Render.Preset.Performance", scaled),
         (c"DLSS.Hint.Render.Preset.UltraPerformance", ultra_perf),
     ]
 }
