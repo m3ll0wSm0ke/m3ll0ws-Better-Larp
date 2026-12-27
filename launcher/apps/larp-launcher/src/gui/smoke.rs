@@ -323,9 +323,18 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     a.refresh_mods();
     a.mod_selected = a.mod_inv.mods.iter().position(|m| m.name.contains("ViceHook")).context("ViceHook.dll is not listed")?;
     draw(&mut a, "07b_mod_updates")?;
-    // Under two warnings (a duplicate and VISE missing) the block still fits.
-    let warn = a.mod_inv.conflicts.first().cloned().context("no warning in the smoke mods")?;
-    let dup = mods::ModConflict { title: "Duplicate mod 'ViceMenu.asi' in two folders".into(), fix_label: Some("Keep One Copy".into()), fix: warn.fix.clone().or(Some(mods::ConflictFix::DisableViseMnk)), ..warn.clone() };
+    // Under two warnings (a duplicate and a paused VISE) the block still fits.
+    let warn = mods::ModConflict {
+        id: "mods.needs_vise".into(),
+        kind: mods::ConflictKind::NeedsVise,
+        severity: mods::ConflictSeverity::Info,
+        title: "VISE is paused — scripts & plugins won't load".into(),
+        detail: "Turn VISE back ON to load your installed scripts, plugins, and stream assets.".into(),
+        fix_label: Some("Enable VISE".into()),
+        fix: Some(mods::ConflictFix::EnableVise),
+        related_mod_id: None,
+    };
+    let dup = mods::ModConflict { title: "Duplicate mod 'ViceMenu.asi' in two folders".into(), fix_label: Some("Keep One Copy".into()), fix: Some(mods::ConflictFix::DisableViseMnk), ..warn.clone() };
     a.mod_inv.conflicts = vec![dup, warn];
     draw(&mut a, "07c_mod_updates_two_warnings")?;
     a.refresh_mods();

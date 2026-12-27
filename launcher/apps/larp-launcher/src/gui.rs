@@ -2065,7 +2065,7 @@ impl AppState {
             Page::Mods => {
                 self.mod_delete_arm = None;
                 self.refresh_mods();
-                MOD_VISE_INSTALL
+                MOD_ADD
             }
             Page::Tools => {
                 self.refresh_cache_size();
@@ -2543,14 +2543,7 @@ impl AppState {
                     format!("Installed VISE v{ver} from archive")
                 } else if sum.installed.len() == 1 {
                     let item = &sum.installed[0];
-                    if sum.needs_vise_hint {
-                        format!(
-                            "Installed {} -> {} · Click Install VISE above",
-                            item.name, item.dest_rel
-                        )
-                    } else {
-                        format!("Installed {} -> {}", item.name, item.dest_rel)
-                    }
+                    format!("Installed {} -> {}", item.name, item.dest_rel)
                 } else if !sum.installed.is_empty() {
                     format!("Installed {} mod items", sum.installed.len())
                 } else if let Some(w) = sum.warnings.first() {
