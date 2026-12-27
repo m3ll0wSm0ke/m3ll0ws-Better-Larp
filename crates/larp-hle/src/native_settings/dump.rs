@@ -471,10 +471,16 @@ pub(super) fn read_at<const N: usize>(base: usize, offset: usize) -> Option<[u8;
     if base == 0 || !readable(address, N) {
         return None;
     }
+    copy_at(address)
+}
+
+/// `read_at` for the title image's own data, without asking for the region first: `VirtualQuery` walks every page of the
+/// region up to its end, which kept the input poll busy for about 30 % of a core here. The copy fails by itself where nothing is mapped.
+pub(super) fn copy_at<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0u8; N];
     let mut copied = 0;
-    // SAFETY: the output has N bytes. ReadProcessMemory handles a title page disappearing
-    // between VirtualQuery and the copy, without directly dereferencing a title pointer.
+    // SAFETY: the output has N bytes. ReadProcessMemory handles a page that is not there,
+    // or that disappears before the copy, without directly dereferencing a title pointer.
     let ok = unsafe {
         ReadProcessMemory(
             GetCurrentProcess(),

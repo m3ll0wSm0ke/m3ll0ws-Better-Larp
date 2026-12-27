@@ -9,7 +9,7 @@ use larp_loader::{LoadedImage, detour};
 
 use super::catalog::{self, PREVIEW_INDEX};
 use super::dev_override;
-use super::dump::{read_at, readable};
+use super::dump::{copy_at, read_at, readable};
 use super::{offsets::*, rows};
 
 // The native caller at 0x239b81a passes the byte address in RCX, the BOOL in
@@ -188,7 +188,7 @@ impl Preview {
     }
 
     pub(super) fn provider(&self) -> Option<usize> {
-        let provider = usize::from_le_bytes(read_at(self.provider_slot, 0)?);
+        let provider = usize::from_le_bytes(copy_at(self.provider_slot)?);
         if !readable(provider, PROVIDER_LEN) {
             return None;
         }
@@ -211,7 +211,7 @@ impl Preview {
         if !self.settings_active(provider) {
             return None;
         }
-        let manager = usize::from_le_bytes(read_at(self.manager_slot, 0)?);
+        let manager = usize::from_le_bytes(copy_at(self.manager_slot)?);
         let list = read_at::<10>(manager, 0x20)?;
         let entries = usize::from_le_bytes(list[..8].try_into().ok()?);
         let count = u16::from_le_bytes(list[8..].try_into().ok()?);
