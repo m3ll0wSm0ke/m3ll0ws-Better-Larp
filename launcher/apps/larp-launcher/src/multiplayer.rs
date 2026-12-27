@@ -403,12 +403,16 @@ pub struct Shared {
     pub size: u64,
     /// Bytes this PC does not have yet.
     pub missing: u64,
+    /// Programs of the set the player never said yes to and has not among their own mods. None: a session program too old
+    /// to say.
+    pub new_programs: Option<u32>,
 }
 
 /// Asks the session program something about mods or characters (`owner`: shared_characters.rs). Its answer, or why not.
 pub(crate) fn ask(root: &Path, args: &[&std::ffi::OsStr], password: &str, owner: Option<&str>) -> Result<Vec<u8>> {
     let mut cmd = std::process::Command::new(program(root));
     let cmd = own_process(root, cmd.args(args)).env("VIMP_PASSWORD", password);
+    cmd.env("VIMP_LARP", root); // where the player's own mods are
     if let Some(o) = owner {
         cmd.env("VIMP_OWNER", o);
     }
@@ -1511,15 +1515,18 @@ mod tests {
         }
         let friend = Request::new(&format!("127.0.0.1:{port}"), "Friend", "hunter2")?;
         assert!(Visit::start(&root, &Request { password: "wrong".into(), ..friend.clone() }).is_err());
+        // The friend is on the same installation here, so the mod goes from it first: what they have is not downloaded.
+        fs::remove_file(root.join("bin/mods/Menu.asi"))?;
+        fs::remove_dir_all(root.join("bin/mods/Menu"))?;
         let visit = Visit::start(&root, &friend)?;
         assert_eq!((&visit.shared.set, &visit.shared.mods), (&offered.set, &offered.mods));
         assert!(visit.shared.missing > 0);
+        assert_eq!(visit.shared.new_programs, Some(1));
         let last = std::cell::Cell::new((0, 0));
         visit.fetch(&root, |done, all| last.set((done, all)))?;
         assert_eq!(last.get(), (visit.shared.missing, visit.shared.missing));
-        assert_eq!(Visit::start(&root, &friend)?.shared.missing, 0);
-        fs::remove_file(root.join("bin/mods/Menu.asi"))?;
-        fs::remove_dir_all(root.join("bin/mods/Menu"))?;
+        let again = Visit::start(&root, &friend)?.shared;
+        assert_eq!((again.missing, again.new_programs), (0, Some(0)));
         let other = Request { mods: Mods::Host("ab".repeat(32)), ..friend.clone() };
         let why = session(&root, Some(&other))?;
         assert!(why.contains("have changed"), "{why}");
