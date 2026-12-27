@@ -121,12 +121,8 @@ impl Preview {
             setter,
             subscreen,
             postfx: None,
-            pause_menu_live: || {
-                matches!(
-                    crate::mousehook::pause_state(),
-                    larp_ingame_ui::GamePauseState::NativePauseMenu
-                )
-            },
+            // Not `pause_state`: the Settings screen covers the pause menu, which then counts as not shown.
+            pause_menu_live: crate::mousehook::pause_menu_open,
             heal_focus: larp_gpu::frame::heal_window_focus,
             seed_preview_cell: catalog::seed,
             backdrop: None,

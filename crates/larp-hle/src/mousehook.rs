@@ -707,9 +707,35 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
+/// What a HUD component says about itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HudComp {
+    visibility: u32,
+    /// How many screens lie over it: the pause menu has 1 while its Settings screen is open.
+    covered: u16,
+    state: u8,
+}
+
+impl HudComp {
+    /// Open, also while another screen covers it.
+    fn open(self) -> bool {
+        self.state == 2
+    }
+
+    fn visible(self) -> bool {
+        self.open() && self.covered == 0 && ((self.visibility & 2) != 0 || (self.visibility & 1) == 0)
+    }
+}
+
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
 unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+    // SAFETY: the caller's promise.
+    unsafe { hud_comp(base, entries, count, hash) }.is_some_and(HudComp::visible)
+}
+
+/// The HUD component `hash` from the HUD manager's sorted table (`count` entries at `entries`).
+unsafe fn hud_comp(base: usize, entries: u64, count: usize, hash: u32) -> Option<HudComp> {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -724,27 +750,25 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                 unsafe {
                     let comp = ((entry + 8) as *const u64).read_unaligned();
                     if !ptr_ok(comp) {
-                        return false;
+                        return None;
                     }
                     let vtbl = (comp as *const u64).read_unaligned();
                     if !ptr_ok(vtbl)
                         || ((vtbl + 0x28) as *const u64).read_unaligned()
                             != (base + HUD_STD_STATE_VFN) as u64
                     {
-                        return false;
+                        return None;
                     }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
+                    return Some(HudComp {
+                        visibility: ((comp + 0x34) as *const u32).read_unaligned(),
+                        covered: ((comp + 0x38) as *const u16).read_unaligned(),
+                        state: ((comp + 0x3a) as *const u8).read(),
+                    });
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
@@ -792,6 +816,24 @@ pub fn is_radial_wheel_active() -> bool {
         }
     }
     false
+}
+
+/// Whether the title's pause menu is open, also while its Settings screen covers it
+/// ([`pause_state`] only reports it while nothing does).
+pub(crate) fn pause_menu_open() -> bool {
+    let base = match BASE.load(Ordering::Acquire) {
+        0 => WARP_BASE.load(Ordering::Acquire),
+        base => base,
+    };
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: both bases are set only for the known build and the RVA is in its data section.
+    unsafe {
+        hud_table(base)
+            .and_then(|(entries, count)| hud_comp(base, entries, count, HUD_PAUSE_MENU))
+            .is_some_and(HudComp::open)
+    }
 }
 
 /// What the title shows, for the in-game overlay: its pause menu, a loading
@@ -929,6 +971,28 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MotionSmoother, SmoothMode, parse_direct_camera, same_tick_blend};
+    use super::{HUD_PAUSE_MENU, HUD_STD_STATE_VFN, HudComp, hud_comp};
+
+    #[test]
+    fn a_pause_menu_under_the_settings_screen_is_open_but_not_visible() {
+        // Values read from the running game (1.0.2.1).
+        let base = 0x1_4000_0000usize;
+        let read = |covered: u16, state: u8| {
+            let mut vtbl = [0u64; 6];
+            vtbl[5] = (base + HUD_STD_STATE_VFN) as u64;
+            let mut comp = [0u64; 8];
+            comp[0] = vtbl.as_ptr() as u64;
+            comp[6] = 392 << 32;
+            comp[7] = u64::from(covered) | u64::from(state) << 16;
+            let entries = [u64::from(HUD_PAUSE_MENU), comp.as_ptr() as u64];
+            // SAFETY: a table of one entry, whose component and vtable outlive the call.
+            unsafe { hud_comp(base, entries.as_ptr() as u64, 1, HUD_PAUSE_MENU) }.unwrap()
+        };
+        let [playing, paused, settings] = [read(0, 1), read(0, 2), read(1, 2)];
+        assert_eq!(settings, HudComp { visibility: 392, covered: 1, state: 2 });
+        assert_eq!([playing, paused, settings].map(HudComp::visible), [false, true, false]);
+        assert_eq!([playing, paused, settings].map(HudComp::open), [false, true, true]);
+    }
 
     #[test]
     fn atomic_pair_accumulates_and_drains_signed_deltas_without_carry_leak() {
