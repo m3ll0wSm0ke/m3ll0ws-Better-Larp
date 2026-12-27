@@ -247,10 +247,13 @@ impl AppState {
             p.wrap(&list, left.x + 24., left.y + 80., 532., ty(17.), WHITE);
             let size = match offer.missing {
                 0 => "They are on this PC already, from an earlier game.".to_string(),
-                b => format!("{:.1} MB to download.", (b as f64 / 1048576.).max(0.1)),
+                b => {
+                    let rest = if b < offer.size { " You have the rest already." } else { "" };
+                    format!("{:.1} MB to download.{rest}", (b as f64 / 1048576.).max(0.1))
+                }
             };
             label(p, &size, left.x + 24., left.y + 176., 16., SUB);
-            let what = "They are used for this game only. Your own mods are set aside and come back when you close it. You are asked again only if your friend changes a mod.";
+            let what = "They are kept on this PC: next time you join without a question or a download. Your own mods are set aside and come back when you close the game.";
             p.wrap(what, left.x + 24., left.y + 206., 532., ty(15.), SUB);
             let care = "Mods are programs that run on your PC. Go on only if you trust this friend.";
             p.wrap(care, left.x + 24., left.y + 290., 532., ty(15.), AMBER);

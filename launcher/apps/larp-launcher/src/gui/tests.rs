@@ -1922,6 +1922,7 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
         files: 2,
         size: 25 << 20,
         missing,
+        new_programs: (missing > 0).then_some(1),
     });
     let found = |a: &AppState, set: &str, missing| -> Result<multiplayer::Found> {
         Ok(multiplayer::Found::new(a.multi.asked()?, visit(set, missing)))
@@ -1952,7 +1953,7 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     click(&mut a, multiplayer::JOIN)?;
     // Mods never seen before: asked first, and a no changes nothing.
     let set = "ab".repeat(32);
-    let f = found(&a, &set, 0)?;
+    let f = found(&a, &set, 9 << 20)?;
     assert_eq!(a.found(f)?, Action::None);
     frame(&mut a)?;
     shot(&a, "multiplayer_mods.png")?;
@@ -1965,6 +1966,20 @@ fn multiplayer_page_joins_with_an_invite() -> Result<()> {
     frame(&mut a)?;
     assert_eq!(click(&mut a, multiplayer::ACCEPT)?, Action::Play);
     assert_eq!(a.take_session().context("no session")?.mods, core::multiplayer::Mods::Host(set.clone()));
+    // The player has all of these already, though never said yes to them as a set: straight into the game.
+    let own = "ef".repeat(32);
+    let mut f = found(&a, &own, 0)?;
+    f.visit.shared.new_programs = Some(0);
+    assert_eq!(a.found(f)?, Action::Play);
+    assert_eq!(a.take_session().context("no session")?.mods, core::multiplayer::Mods::Host(own.clone()));
+    // Only settings are missing: fetched without a question.
+    let mut f = found(&a, &own, 1 << 10)?;
+    f.visit.shared.new_programs = Some(0);
+    assert_eq!(a.found(f)?, Action::None);
+    assert!(a.multi.offer.is_none() && a.multi.joining().is_some());
+    frame(&mut a)?;
+    click(&mut a, multiplayer::JOIN)?; // cancelled
+    assert!(!a.multi.prefs.trusted.contains(&own));
     // The same mods again: no question. Others: asked again.
     let f = found(&a, &"cd".repeat(32), 0)?;
     assert_eq!(a.found(f)?, Action::None);

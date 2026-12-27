@@ -221,7 +221,8 @@ impl AppState {
         if shared.set.is_empty() || matches!(found.request.mods, Mods::Own(_)) {
             return self.meet(found);
         }
-        if !self.multi.prefs.trusted.contains(&shared.set) {
+        // Mods the player has already are no question; only programs that are new to them are.
+        if shared.new_programs != Some(0) && !self.multi.prefs.trusted.contains(&shared.set) {
             self.multi.offer = Some(found);
             return Ok(Action::None);
         }
