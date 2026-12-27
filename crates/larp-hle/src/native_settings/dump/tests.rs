@@ -76,6 +76,9 @@ fn guarded_reads_reject_bad_addresses_and_copy_readable_bytes() {
     assert_eq!(read_at::<8>(1, 0), None);
     let sample = [1u8, 2, 3, 4, 5, 6, 7, 8];
     assert_eq!(read_at::<8>(sample.as_ptr() as usize, 0), Some(sample));
+    assert_eq!(copy_at::<8>(sample.as_ptr() as usize), Some(sample));
+    assert_eq!(copy_at::<8>(0), None);
+    assert_eq!(copy_at::<8>(usize::MAX - 3), None);
 }
 
 fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
