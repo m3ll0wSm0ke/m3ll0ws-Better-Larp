@@ -504,10 +504,8 @@ impl AppState {
         let mut p = Painter::new(&mut packet, &mut text);
         p.s = s;
         p.begin_slot(SLOT_MIDDLE);
-        // The holiday look (owner, 2026-12-23): lights behind the page, snow and fireworks over it; they move only
-        // while the launcher is in front.
+        // New Year (holiday.rs): the greeting on Home and the fireworks over the page move only while it is on screen.
         let (holiday_moving, holiday_now) = (self.shown && !self.reduced(), self.now());
-        self.holiday.behind(&mut p, w as f32 / s, h as f32 / s, holiday_now, holiday_moving);
         let slide = self.spring(900, 12., 0., SPRING_PAGE);
         if let Page::Setup(n) = self.page {
             self.setup(&mut p, x + slide, y, n)

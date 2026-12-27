@@ -612,7 +612,7 @@ pub struct AppState {
     springs: std::collections::HashMap<u32, Spring>,
     pub animate: bool,
     pub os_reduce: bool,
-    /// Snow, lights and New Year's fireworks by the date (holiday.rs); whether they move, for the next frame.
+    /// New Year's greeting and fireworks by the date (holiday.rs); whether they move, for the next frame.
     pub(crate) holiday: holiday::Holiday,
     pub holiday_live: bool,
     /// The music on Home (music.rs).
@@ -902,8 +902,7 @@ impl AppState {
         // The New Year whose show was seen: per Windows user, so an update or a second copy never plays it again.
         s.holiday.seen_file = if cfg!(test) { Some(s.root.join("new-year.txt")) } else { larp_launcher::state_dir().ok().map(|d| d.join("new-year.txt")) };
         let state = if cfg!(test) { Some(s.root.clone()) } else { larp_launcher::state_dir().ok() };
-        let christmas = s.holiday.clock.unwrap_or_else(holiday::Local::now).christmas();
-        s.music = music::Music::new(state.map(|d| d.join("music.json")), s.game.clone(), christmas);
+        s.music = music::Music::new(state.map(|d| d.join("music.json")), s.game.clone());
         s.check_game_owner();
         s.load_config();
         if s.writable() {

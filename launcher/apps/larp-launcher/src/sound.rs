@@ -1,13 +1,11 @@
-//! The launcher's sounds (owner, 2026-12-23): music you can turn on and off on the main screen and shuffle between
-//! tracks, and the New Year's firework sounds, which play with the fireworks and are no track of their own.
+//! The launcher's sounds (owner, 2026-12-23): music you can turn on and off on the main screen (with Shuffle once
+//! there are two tracks), and the New Year's firework sounds, which play with the fireworks and are no track of their own.
 //!
-//! Everything here is made while it plays, from code: a fire crackling in the hearth under carols that are old
-//! enough to belong to everyone (Jingle Bells, Silent Night, Deck the Halls, We Wish You a Merry Christmas), played
-//! on a music box, an electric piano, a soft bass, warm strings and sleigh bells; and fireworks that whoosh up, boom
+//! The music is the game's own, from this PC. The fireworks are made while they play, from code: they whoosh up, boom
 //! and crackle. No recording ships with the launcher.
 //!
 //! **Adding a track:** write a `fn(&Path) -> Result<Box<dyn Track>, String>` that makes it (the path is the game's
-//! folder, for tracks read from the player's own game), and add a line to [`TRACKS`] saying when it opens ([`First`]). That is all: the shuffle,
+//! folder, for tracks read from the player's own game), and add a line to [`TRACKS`]. That is all: the shuffle,
 //! the button and the saved choice take it from there.
 use std::f32::consts::TAU;
 use std::path::Path;
@@ -21,30 +19,16 @@ pub trait Track: Send {
     fn fill(&mut self, out: &mut [[f32; 2]]);
 }
 
-/// When a track is the one the launcher opens with (owner, 2026-12-23): the Christmas music in the holidays, the
-/// game's pause menu music the rest of the year. Shuffle still goes to any track.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum First {
-    /// December 23 through New Year's Eve.
-    Christmas,
-    /// The rest of the year.
-    OtherDays,
-    /// Only by Shuffle.
-    Never,
-}
-
 /// A track of the music shuffle.
 pub struct TrackInfo {
     pub name: &'static str,
-    pub first: First,
     /// Makes it, or says why it cannot play on this PC. `game` is the game's folder, if the launcher knows it.
     pub make: fn(game: Option<&Path>) -> Result<Box<dyn Track>, String>,
 }
 
-/// The music shuffle's tracks, in order. Add a line to add a track.
+/// The tracks, in order; the launcher opens with the first that can play. Add a line to add a track.
 pub const TRACKS: &[TrackInfo] = &[
-    TrackInfo { name: "Christmas by the fire", first: First::Christmas, make: |_| Ok(Box::new(Fireside::new(0x5eed))) },
-    TrackInfo { name: "The game's pause menu music", first: First::OtherDays, make: pause_menu },
+    TrackInfo { name: "The game's pause menu music", make: pause_menu },
 ];
 
 /// Where the engine keeps the game's pause menu music once this PC's game has played it (larp-hle `music_tap.rs`).
@@ -185,14 +169,6 @@ impl Biquad {
         let n = 1. + al;
         Biquad { b: [al / n, 0., -al / n], a: [-2. * c / n, (1. - al) / n], z: [0.; 2] }
     }
-    fn low(f: f32, q: f32) -> Self {
-        let w = TAU * f.min(RATE as f32 * 0.45) * DT;
-        let (s, c) = w.sin_cos();
-        let al = s / (2. * q);
-        let n = 1. + al;
-        let b = (1. - c) / 2. / n;
-        Biquad { b: [b, 2. * b, b], a: [-2. * c / n, (1. - al) / n], z: [0.; 2] }
-    }
     fn high(f: f32, q: f32) -> Self {
         let w = TAU * f.min(RATE as f32 * 0.45) * DT;
         let (s, c) = w.sin_cos();
@@ -284,511 +260,6 @@ fn pan(x: f32, p: f32) -> [f32; 2] {
     // Equal power, p in -1..1.
     let a = (p.clamp(-1., 1.) + 1.) * std::f32::consts::FRAC_PI_4;
     [x * a.cos(), x * a.sin()]
-}
-
-fn hz(midi: f32) -> f32 {
-    440. * 2f32.powf((midi - 69.) / 12.)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// The fire
-
-/// One crackle: a tiny burst of noise ringing through a narrow band.
-struct Crack {
-    left: u32,
-    decay: f32,
-    env: f32,
-    band: Biquad,
-    pan: f32,
-}
-
-/// A log fire in the hearth: the low roar of the flames swelling and settling, crackles that come in little runs,
-/// now and then a pop from a knot, and the hiss of sap.
-pub struct Fire {
-    rng: Rng,
-    brown: [f32; 2],
-    roar: [Biquad; 2],
-    clean: [Biquad; 2],
-    t: f32,
-    cracks: Vec<Crack>,
-    wait: f32,
-    run: u32,
-    hiss: f32,
-    hiss_target: f32,
-    hiss_band: [Biquad; 2],
-}
-impl Fire {
-    pub fn new(seed: u32) -> Self {
-        Fire {
-            rng: Rng::new(seed),
-            brown: [0.; 2],
-            roar: [Biquad::low(320., 0.7); 2],
-            clean: [Biquad::high(70., 0.7); 2],
-            t: 0.,
-            cracks: Vec::with_capacity(32),
-            wait: 0.,
-            run: 0,
-            hiss: 0.,
-            hiss_target: 0.,
-            hiss_band: [Biquad::band(4200., 1.2); 2],
-        }
-    }
-    fn crack(&mut self, big: bool) {
-        let r = &mut self.rng;
-        let (f, q, ms, amp) = if big {
-            (350. + r.next() * 900., 1.4, 6. + r.next() * 12., 0.45 + r.next() * 0.45)
-        } else {
-            // Most are small, a few loud (a power law, as real crackles are).
-            (1300. + r.next() * 5200., 1. + r.next() * 2.2, 0.4 + r.next() * 2.4, 0.06 + r.next().powi(3) * 0.6)
-        };
-        let len = (ms * 0.001 * 6. * RATE as f32) as u32;
-        if self.cracks.len() < 32 {
-            self.cracks.push(Crack {
-                left: len,
-                decay: (-1. / (ms * 0.001 * RATE as f32)).exp(),
-                env: amp * if big { 1.6 } else { 2.4 },
-                band: Biquad::band(f, q),
-                pan: r.noise() * 0.7,
-            });
-        }
-    }
-    fn sample(&mut self) -> [f32; 2] {
-        self.t += DT;
-        let t = self.t;
-        // The flames: brown noise, low-passed, swelling slowly.
-        let swell = 0.55 + 0.25 * (t * 0.31).sin() + 0.12 * (t * 0.77 + 1.).sin() + 0.08 * (t * 1.9 + 2.).sin();
-        let mut out = [0.; 2];
-        for c in 0..2 {
-            let w = self.rng.noise();
-            self.brown[c] = (self.brown[c] + w * 0.02) * 0.998;
-            // No rumble below 70 Hz: a fire's roar, not a hum.
-            out[c] = self.clean[c].run(self.roar[c].run(self.brown[c])) * 0.32 * swell;
-        }
-        // Crackles in little runs.
-        self.wait -= DT;
-        if self.wait <= 0. {
-            let big = self.rng.next() < 0.05;
-            self.crack(big);
-            if self.run > 0 {
-                self.run -= 1;
-                self.wait = 0.004 + self.rng.next() * 0.04;
-            } else {
-                // About five a second, more while the flames swell.
-                let rate = 3. + 5. * swell;
-                self.wait = -(1. - self.rng.next()).max(1e-4).ln() / rate;
-                if self.rng.next() < 0.3 {
-                    self.run = 1 + (self.rng.next() * 5.) as u32;
-                }
-            }
-        }
-        let mut i = 0;
-        while i < self.cracks.len() {
-            let c = &mut self.cracks[i];
-            let x = c.band.run(self.rng.noise() * c.env);
-            c.env *= c.decay;
-            let s = pan(x, c.pan);
-            out[0] += s[0];
-            out[1] += s[1];
-            c.left = c.left.saturating_sub(1);
-            if c.left == 0 {
-                self.cracks.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        // The sap's hiss, now and then.
-        if self.rng.next() < DT * 0.06 {
-            self.hiss_target = 0.012 + self.rng.next() * 0.02;
-        }
-        if self.hiss > self.hiss_target * 0.98 {
-            self.hiss_target *= 0.99997;
-        }
-        self.hiss += (self.hiss_target - self.hiss) * 0.0002;
-        for c in 0..2 {
-            out[c] += self.hiss_band[c].run(self.rng.noise()) * self.hiss;
-        }
-        out
-    }
-}
-
-impl Track for Fire {
-    fn fill(&mut self, out: &mut [[f32; 2]]) {
-        for o in out {
-            *o = self.sample();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// The carols
-
-#[derive(Clone, Copy, PartialEq)]
-enum Inst {
-    MusicBox,
-    Piano,
-    Bass,
-    Strings,
-    Bells,
-}
-
-struct Voice {
-    inst: Inst,
-    f: f32,
-    t: f32,
-    /// Seconds it is held; after that it fades.
-    hold: f32,
-    amp: f32,
-    pan: f32,
-    phase: [f32; 4],
-    rng: Rng,
-    band: Biquad,
-}
-
-impl Voice {
-    fn new(inst: Inst, midi: f32, hold: f32, amp: f32, pan: f32, seed: u32) -> Self {
-        let mut rng = Rng::new(seed);
-        let phase = [rng.next(), rng.next(), rng.next(), rng.next()];
-        Voice { inst, f: hz(midi), t: 0., hold, amp, pan, phase, rng, band: Biquad::high(5500., 0.8) }
-    }
-    /// The next sample, or None when it has died away.
-    fn sample(&mut self) -> Option<[f32; 2]> {
-        let t = self.t;
-        self.t += DT;
-        let f = self.f;
-        let release = |tau: f32| if t > self.hold { (-(t - self.hold) / tau).exp() } else { 1. };
-        let osc = |p: &mut f32, f: f32| {
-            *p = (*p + f * DT).fract();
-            (*p * TAU).sin()
-        };
-        let x = match self.inst {
-            Inst::MusicBox => {
-                // A tine: the note and its inharmonic partials, the high ones dying fast.
-                let tau = 1.5 * (523. / f).sqrt();
-                let a = (t / 0.002).min(1.) * (-t / tau).exp();
-                let [p0, p1, p2, p3] = &mut self.phase;
-                let s = osc(p0, f) + 0.22 * osc(p1, f * 2.) * (-t / (tau * 0.4)).exp()
-                    + 0.16 * osc(p2, f * 5.4) * (-t / 0.09).exp()
-                    + 0.05 * osc(p3, f * 8.9) * (-t / 0.03).exp();
-                if t > self.hold + 1.5 && a < 0.001 {
-                    return None;
-                }
-                s * a
-            }
-            Inst::Piano => {
-                // An electric piano: frequency modulation that softens as the note rings, and a bell-like strike.
-                let a = (t / 0.004).min(1.) * (-t / 2.2).exp() * release(0.35);
-                let index = 1.3 * (-t / 0.35).exp() + 0.25;
-                let [p0, p1, p2, _] = &mut self.phase;
-                let m = osc(p1, f);
-                *p0 = (*p0 + f * DT).fract();
-                let s = ((*p0 * TAU) + index * m).sin() + 0.12 * osc(p2, f * 7.1) * (-t / 0.03).exp();
-                if a < 0.0005 && t > self.hold {
-                    return None;
-                }
-                // A gentle tremolo across the two sides.
-                let trem = (t * 4.6 * TAU).sin() * 0.18;
-                let v = s * a * self.amp;
-                return Some(pan(v, self.pan + trem));
-            }
-            Inst::Bass => {
-                let a = (t / 0.006).min(1.) * (-t / 1.1).exp() * release(0.12);
-                let [p0, p1, ..] = &mut self.phase;
-                let s = osc(p0, f) + 0.3 * osc(p1, f * 2.) * (-t / 0.3).exp();
-                if a < 0.0005 && t > self.hold {
-                    return None;
-                }
-                s * a
-            }
-            Inst::Strings => {
-                // Three saws a little out of tune with each other, softened: a warm bed under it all.
-                let a = (t / 0.9).min(1.) * release(1.4);
-                let mut s = 0.;
-                for (k, d) in [0.996, 1., 1.0045].into_iter().enumerate() {
-                    let p = &mut self.phase[k];
-                    *p = (*p + f * d * DT).fract();
-                    s += *p * 2. - 1.;
-                }
-                if t > self.hold + 6. {
-                    return None;
-                }
-                self.band.run(0.) + s * a * 0.33
-            }
-            Inst::Bells => {
-                // Sleigh bells: a shake of noise and metal ringing high.
-                let a = (-t / 0.07).exp();
-                let n = self.rng.noise();
-                let [p0, p1, p2, p3] = &mut self.phase;
-                let ring = osc(p0, 5300.) + osc(p1, 6950.) * 0.8 + osc(p2, 8400.) * 0.6 + osc(p3, 10900.) * 0.4;
-                let s = self.band.run(n) * 0.9 + ring * 0.25 * (0.6 + 0.4 * n);
-                if t > 0.5 {
-                    return None;
-                }
-                s * a
-            }
-        };
-        Some(pan(x * self.amp, self.pan))
-    }
-}
-
-/// One carol: beats a minute, beats a bar, the tune (`<note><octave>:<beats>`, `r:<beats>` for a rest) and the
-/// chords, a bar each (two in a bar split it in halves), and whether it swings along with sleigh bells.
-struct Carol {
-    tempo: f32,
-    bar: f32,
-    tune: &'static str,
-    chords: &'static str,
-    bells: bool,
-}
-
-const CAROLS: &[Carol] = &[
-    // Jingle Bells (James Lord Pierpont, 1857): the verse, then the chorus.
-    Carol {
-        tempo: 112.,
-        bar: 4.,
-        tune: "G4:1 E5:1 D5:1 C5:1 G4:3 G4:.5 G4:.5 G4:1 E5:1 D5:1 C5:1 A4:4 A4:1 F5:1 E5:1 D5:1 B4:4 \
-               G5:1 G5:1 F5:1 D5:1 E5:4 G4:1 E5:1 D5:1 C5:1 G4:4 G4:1 E5:1 D5:1 C5:1 A4:3 A4:1 \
-               A4:1 F5:1 E5:1 D5:1 G5:1 G5:1 G5:1 G5:1 A5:1 G5:1 F5:1 D5:1 C5:2 r:2 \
-               E5:1 E5:1 E5:2 E5:1 E5:1 E5:2 E5:1 G5:1 C5:1.5 D5:.5 E5:4 F5:1 F5:1 F5:1.5 F5:.5 \
-               F5:1 E5:1 E5:1 E5:.5 E5:.5 E5:1 D5:1 D5:1 E5:1 D5:2 G5:2 \
-               E5:1 E5:1 E5:2 E5:1 E5:1 E5:2 E5:1 G5:1 C5:1.5 D5:.5 E5:4 F5:1 F5:1 F5:1 F5:1 \
-               F5:1 E5:1 E5:1 E5:.5 E5:.5 G5:1 G5:1 F5:1 D5:1 C5:4",
-        chords: "C C C F F G G7 C C C C F Dm G G7 C C C C C F C D7 G7 C C C C F C G7 C",
-        bells: true,
-    },
-    // Silent Night (Franz Xaver Gruber, 1818).
-    Carol {
-        tempo: 72.,
-        bar: 3.,
-        tune: "G4:1.5 A4:.5 G4:1 E4:3 G4:1.5 A4:.5 G4:1 E4:3 D5:2 D5:1 B4:3 C5:2 C5:1 G4:3 \
-               A4:2 A4:1 C5:1.5 B4:.5 A4:1 G4:1.5 A4:.5 G4:1 E4:3 A4:2 A4:1 C5:1.5 B4:.5 A4:1 \
-               G4:1.5 A4:.5 G4:1 E4:3 D5:2 D5:1 F5:1.5 D5:.5 B4:1 C5:3 E5:3 \
-               C5:1.5 G4:.5 E4:1 G4:1.5 F4:.5 D4:1 C4:3 r:3",
-        chords: "C C C C G7 G7 C C F F C C F F C C G7 G7 C C C G7 C C",
-        bells: false,
-    },
-    // Deck the Halls (a Welsh tune, 16th century).
-    Carol {
-        tempo: 104.,
-        bar: 4.,
-        tune: "G4:1.5 F4:.5 E4:1 D4:1 C4:1 D4:1 E4:1 C4:1 D4:.5 E4:.5 F4:.5 D4:.5 E4:1.5 D4:.5 C4:1 B3:1 C4:2 \
-               G4:1.5 F4:.5 E4:1 D4:1 C4:1 D4:1 E4:1 C4:1 D4:.5 E4:.5 F4:.5 D4:.5 E4:1.5 D4:.5 C4:1 B3:1 C4:2 \
-               D4:1.5 E4:.5 F4:1 D4:1 E4:1.5 F4:.5 G4:1 D4:1 E4:.5 F#4:.5 G4:1 A4:.5 B4:.5 C5:1 B4:1 A4:1 G4:2 \
-               G4:1.5 F4:.5 E4:1 D4:1 C4:1 D4:1 E4:1 C4:1 A4:.5 A4:.5 A4:.5 A4:.5 G4:1.5 F4:.5 E4:1 D4:1 C4:2",
-        chords: "C C G7|C G7|C C C G7|C G7|C G C|G G7|C D|G C C F|G G7|C",
-        bells: true,
-    },
-    // We Wish You a Merry Christmas (an English carol of the West Country).
-    Carol {
-        tempo: 116.,
-        bar: 3.,
-        tune: "r:2 G4:1 C5:1 C5:.5 D5:.5 C5:.5 B4:.5 A4:1 A4:1 A4:1 D5:1 D5:.5 E5:.5 D5:.5 C5:.5 B4:1 G4:1 G4:1 \
-               E5:1 E5:.5 F5:.5 E5:.5 D5:.5 C5:1 A4:1 G4:.5 G4:.5 A4:1 D5:1 B4:1 C5:3",
-        chords: "G C F D7 G E7 Am F|G C",
-        bells: true,
-    },
-];
-
-fn note(name: &str) -> Option<f32> {
-    let b = name.as_bytes();
-    let base = match b.first()? {
-        b'C' => 0,
-        b'D' => 2,
-        b'E' => 4,
-        b'F' => 5,
-        b'G' => 7,
-        b'A' => 9,
-        b'B' => 11,
-        _ => return None,
-    };
-    let (shift, rest) = match b.get(1) {
-        Some(b'#') => (1, &name[2..]),
-        Some(b'b') => (-1, &name[2..]),
-        _ => (0, &name[1..]),
-    };
-    let octave: i32 = rest.parse().ok()?;
-    Some(((octave + 1) * 12 + base + shift) as f32)
-}
-
-/// A chord's notes as steps above its root, and its root.
-fn chord(name: &str) -> (f32, &'static [f32]) {
-    let (root, rest) = if name.len() > 1 && (name.as_bytes()[1] == b'#' || name.as_bytes()[1] == b'b') {
-        name.split_at(2)
-    } else {
-        name.split_at(1)
-    };
-    let r = note(&format!("{root}3")).unwrap_or(48.);
-    let shape: &'static [f32] = match rest {
-        "m" => &[0., 3., 7.],
-        "7" => &[0., 4., 7., 10.],
-        "m7" => &[0., 3., 7., 10.],
-        "maj7" => &[0., 4., 7., 11.],
-        _ => &[0., 4., 7.],
-    };
-    (r, shape)
-}
-
-/// A note to play `at` seconds into the carol.
-struct Event {
-    at: f32,
-    inst: Inst,
-    midi: f32,
-    hold: f32,
-    amp: f32,
-    pan: f32,
-}
-
-/// A carol's notes, arranged: a bar of chords to begin, the tune on the music box with the piano, bass and strings
-/// under it, then once more with the piano singing the tune and the music box an octave above, sleigh bells on
-/// the bright ones; and a bar to breathe after.
-fn arrange(c: &Carol) -> (Vec<Event>, f32) {
-    let beat = 60. / c.tempo;
-    let mut ev = Vec::new();
-    let bars: Vec<Vec<&str>> = c.chords.split(' ').map(|b| b.split('|').collect()).collect();
-    let tune: Vec<(Option<f32>, f32)> = c
-        .tune
-        .split_whitespace()
-        .filter_map(|t| {
-            let (n, d) = t.split_once(':')?;
-            Some((note(n), d.parse().ok()?))
-        })
-        .collect();
-    let length: f32 = tune.iter().map(|(_, d)| d).sum();
-    let pass_len = (bars.len() as f32 * c.bar).max(length) * beat;
-    let mut at = c.bar * beat;
-    for pass in 0..2 {
-        let start = at;
-        // The tune.
-        let mut t = start;
-        for &(n, d) in &tune {
-            if let Some(m) = n {
-                if pass == 0 {
-                    ev.push(Event { at: t, inst: Inst::MusicBox, midi: m + 12., hold: d * beat, amp: 0.2, pan: 0.15 });
-                } else {
-                    ev.push(Event { at: t, inst: Inst::Piano, midi: m, hold: d * beat * 0.95, amp: 0.2, pan: -0.1 });
-                    ev.push(Event { at: t, inst: Inst::MusicBox, midi: m + 24., hold: d * beat, amp: 0.07, pan: 0.35 });
-                }
-            }
-            t += d * beat;
-        }
-        // The chords under it.
-        for (i, bar) in bars.iter().enumerate() {
-            let bar_at = start + i as f32 * c.bar * beat;
-            let part = c.bar / bar.len() as f32;
-            for (j, name) in bar.iter().enumerate() {
-                let (root, shape) = chord(name);
-                let ca = bar_at + j as f32 * part * beat;
-                let len = part * beat;
-                // Voiced round middle C.
-                for (k, s) in shape.iter().enumerate() {
-                    let mut m = root + s;
-                    while m < 55. {
-                        m += 12.;
-                    }
-                    while m > 67. {
-                        m -= 12.;
-                    }
-                    let roll = k as f32 * 0.018;
-                    if c.bar == 3. {
-                        // A waltz: the chord on two and three.
-                        for b in [1., 2.] {
-                            ev.push(Event { at: ca + b * beat + roll, inst: Inst::Piano, midi: m, hold: beat * 0.8, amp: 0.045, pan: 0.2 });
-                        }
-                    } else {
-                        ev.push(Event { at: ca + roll, inst: Inst::Piano, midi: m, hold: len * 0.9, amp: 0.05, pan: 0.2 });
-                    }
-                    ev.push(Event { at: ca, inst: Inst::Strings, midi: m, hold: len, amp: 0.018, pan: -0.3 + k as f32 * 0.2 });
-                }
-                // The bass: the root, and in four the fifth on three.
-                ev.push(Event { at: ca, inst: Inst::Bass, midi: root - 12., hold: if c.bar == 3. { beat } else { len * 0.5 }, amp: 0.17, pan: 0. });
-                if c.bar == 4. && part == 4. {
-                    ev.push(Event { at: ca + 2. * beat, inst: Inst::Bass, midi: root - 5., hold: beat * 1.5, amp: 0.13, pan: 0. });
-                }
-            }
-            if c.bells && pass == 1 {
-                for e in 0..(c.bar * 2.) as u32 {
-                    let accent = if e % 2 == 0 && (e / 2) % 2 == 1 { 1. } else { 0.5 };
-                    ev.push(Event { at: bar_at + e as f32 * beat * 0.5, inst: Inst::Bells, midi: 0., hold: 0., amp: 0.05 * accent, pan: 0.45 });
-                }
-            }
-        }
-        at = start + pass_len;
-    }
-    // The last chord rings, then a bar of fire alone.
-    ev.sort_by(|a, b| a.at.total_cmp(&b.at));
-    (ev, at + c.bar * beat * 2.)
-}
-
-/// Carols by the fire, one after another, round and round.
-pub struct Fireside {
-    fire: Fire,
-    carol: usize,
-    events: Vec<Event>,
-    next: usize,
-    length: f32,
-    t: f32,
-    voices: Vec<Voice>,
-    room: Reverb,
-    warm: [OnePole; 2],
-    seed: u32,
-}
-
-impl Fireside {
-    pub fn new(seed: u32) -> Self {
-        let (events, length) = arrange(&CAROLS[0]);
-        Fireside {
-            fire: Fire::new(seed ^ 0xf17e),
-            carol: 0,
-            events,
-            next: 0,
-            length,
-            t: 0.,
-            voices: Vec::with_capacity(64),
-            room: Reverb::new(0.6, 0.45),
-            warm: [OnePole::new(7500.); 2],
-            seed,
-        }
-    }
-}
-
-impl Track for Fireside {
-    fn fill(&mut self, out: &mut [[f32; 2]]) {
-        for o in out {
-            while let Some(e) = self.events.get(self.next).filter(|e| e.at <= self.t) {
-                self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                if self.voices.len() < 64 {
-                    self.voices.push(Voice::new(e.inst, e.midi, e.hold, e.amp, e.pan, self.seed));
-                }
-                self.next += 1;
-            }
-            self.t += DT;
-            if self.t >= self.length {
-                self.carol = (self.carol + 1) % CAROLS.len();
-                (self.events, self.length) = arrange(&CAROLS[self.carol]);
-                self.next = 0;
-                self.t = 0.;
-            }
-            let mut music = [0.; 2];
-            let mut i = 0;
-            while i < self.voices.len() {
-                match self.voices[i].sample() {
-                    Some(s) => {
-                        music[0] += s[0];
-                        music[1] += s[1];
-                        i += 1;
-                    }
-                    None => {
-                        self.voices.swap_remove(i);
-                    }
-                }
-            }
-            let wet = self.room.run(music);
-            let fire = self.fire.sample();
-            for c in 0..2 {
-                let m = self.warm[c].run(music[c] + wet[c] * 0.9);
-                o[c] = m * 0.85 + fire[c] * 0.95;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1223,22 +694,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_carol_reads() {
-        for c in CAROLS {
-            let bars = c.chords.split(' ').count() as f32;
-            let beats: f32 = c.tune.split_whitespace().map(|t| t.split_once(':').unwrap().1.parse::<f32>().unwrap()).sum();
-            for t in c.tune.split_whitespace() {
-                let n = t.split_once(':').unwrap().0;
-                assert!(n == "r" || note(n).is_some(), "{n}");
-            }
-            assert_eq!(beats, bars * c.bar, "the tune fills the chords' bars");
-        }
-    }
-
-    #[test]
-    fn a_track_sounds_and_never_clips() {
-        let mut f = Fireside::new(1);
-        let mut buf = vec![[0f32; 2]; RATE as usize * 6];
+    fn a_firework_sounds_and_never_clips() {
+        let boom = Cue { at: 0.1, what: Bang::Boom, pan: 0., near: 1. };
+        let mut f = ShowTrack(Show::new(vec![boom], 0.));
+        let mut buf = vec![[0f32; 2]; RATE as usize * 2];
         f.fill(&mut buf);
         let peak = buf.iter().flat_map(|s| s.iter()).fold(0f32, |a, b| a.max(b.abs()));
         let rms = (buf.iter().map(|s| s[0] * s[0]).sum::<f32>() / buf.len() as f32).sqrt();
@@ -1275,7 +734,7 @@ mod tests {
 
     #[test]
     fn tracks_are_listed_with_names() {
-        assert!(TRACKS.len() >= 2);
+        assert!(!TRACKS.is_empty());
         assert!(TRACKS.iter().all(|t| !t.name.is_empty()));
     }
 }

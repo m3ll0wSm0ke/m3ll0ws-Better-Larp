@@ -681,7 +681,14 @@ impl AppState {
                 self.focus = PRESET_LIST + i as u32;
             }
             BANNER_NEXT => self.banner_at += 1,
-            HOME_MUSIC => self.music.toggle(),
+            HOME_MUSIC => {
+                self.music.toggle();
+                if self.music.choice.on
+                    && let Some(why) = self.music.silent()
+                {
+                    self.toast(format!("{why}."), None);
+                }
+            }
             HOME_SHUFFLE => {
                 if !self.music.shuffle() {
                     let why = self.music.missing.first().map_or_else(|| "There is no other track yet".into(), |(_, w)| w.clone());

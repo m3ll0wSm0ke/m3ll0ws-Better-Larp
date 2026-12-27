@@ -3603,8 +3603,7 @@ fn a_controller_alone_opens_picks_and_closes_lists() -> Result<()> {
     Ok(())
 }
 
-/// The holiday look (owner, 2026-12-23): snow and lights on December 24, none in June; fireworks on New Year's night,
-/// only for a launcher that was open before twelve.
+/// New Year: the greeting on Home at the end of December, nothing at Christmas or in June; fireworks once a year.
 #[test]
 fn the_holiday_look_follows_the_date() -> Result<()> {
     use super::holiday::Local;
@@ -3615,26 +3614,28 @@ fn the_holiday_look_follows_the_date() -> Result<()> {
     assert!(!a.holiday_live, "June: nothing");
     let quads = a.packet.quads().len();
     a.holiday.clock = Some(Local { year: 2026, month: 12, day: 24, hour: 20, minute: 0, second: 0 });
+    frame(&mut a)?;
+    assert!(!a.holiday_live && a.packet.quads().len() < quads + 50, "Christmas: nothing");
+    a.holiday.clock = Some(Local { year: 2026, month: 12, day: 27, hour: 20, minute: 0, second: 0 });
     for _ in 0..3 {
         frame(&mut a)?;
     }
-    assert!(a.holiday_live, "December 24: snow and lights move");
-    assert!(a.packet.quads().len() > quads + 300, "snow and lights are drawn");
+    assert!(a.holiday_live, "Happy New Year on Home");
+    assert!(a.packet.quads().len() > quads + 50, "it is drawn");
     shot(&a, "holiday_home.png")?;
     click(&mut a, NAV + 9)?; // Multiplayer
     frame(&mut a)?;
-    shot(&a, "holiday_multiplayer.png")?;
+    assert!(!a.holiday_live, "the other pages are as always");
+    a.goto(Page::Home);
     // Behind another window: still moving (owner, 2026-12-24).
     a.in_front = false;
     frame(&mut a)?;
     assert!(a.holiday_live, "behind another window: still moving");
     a.in_front = true;
-    // Minimized: the snow and lights are still drawn, standing still.
+    // Minimized: standing still.
     a.shown = false;
-    let before = a.packet.quads().len();
     frame(&mut a)?;
     assert!(!a.holiday_live, "minimized: still");
-    assert!(a.packet.quads().len() + 50 >= before, "snow still drawn while still");
     a.shown = true;
     // New Year's Eve, then twelve: the fireworks.
     a.goto(Page::Home);
@@ -3654,14 +3655,16 @@ fn the_holiday_look_follows_the_date() -> Result<()> {
     again.smoke = false;
     again.holiday.clock = Some(Local { year: 2027, month: 1, day: 1, hour: 10, minute: 0, second: 0 });
     frame(&mut again)?;
-    assert!(!again.holiday_live, "already seen at twelve");
+    assert!(again.holiday.show_from(again.now()).is_none(), "already seen at twelve");
+    assert!(again.holiday_live, "the greeting is still there");
+    shot(&again, "holiday_january.png")?;
     // Not open at twelve: the first time it is opened after, the show is the first thing; then never again that year.
     let open = |day: u8, year: u16| -> Result<bool> {
         let mut b = app(&d.path().join("b"))?;
         b.smoke = false;
         b.holiday.clock = Some(Local { year, month: 1, day, hour: 15, minute: 0, second: 0 });
         frame(&mut b)?;
-        Ok(b.holiday_live)
+        Ok(b.holiday.show_from(b.now()).is_some())
     };
     assert!(open(3, 2027)?, "first open after New Year's");
     assert!(!open(4, 2027)?, "once a year");
@@ -3670,7 +3673,7 @@ fn the_holiday_look_follows_the_date() -> Result<()> {
 }
 
 #[test]
-fn the_music_button_turns_it_on_and_off_and_shuffle_says_why_not() -> Result<()> {
+fn the_music_button_turns_it_on_and_off_and_says_why_it_is_silent() -> Result<()> {
     let d = tempfile::tempdir()?;
     let mut a = app(d.path())?;
     frame(&mut a)?;
@@ -3681,16 +3684,10 @@ fn the_music_button_turns_it_on_and_off_and_shuffle_says_why_not() -> Result<()>
     assert!(!saved.on, "kept for next time");
     click(&mut a, HOME_MUSIC)?;
     assert!(a.music.choice.on);
-    // The pause menu music: once this PC's game has played it, Shuffle goes to it; until then it says how it comes.
-    let before = a.music.track;
-    click(&mut a, HOME_SHUFFLE)?;
-    let kept = larp_launcher::sound::pause_menu_file().is_some_and(|p| p.is_file());
-    if kept {
-        assert_ne!(a.music.track, before);
-    } else {
-        assert_eq!(a.music.track, before);
-        assert!(a.message.contains("pause menu"), "says why: {}", a.message);
-    }
+    // Until this PC's game has played the pause menu music, the button says how it comes.
+    let silent = a.music.silent().is_some();
+    assert_eq!(a.message.contains("pause menu"), silent, "{}", a.message);
+    assert!(parts(&a, HOME_SHUFFLE).is_empty(), "one track: nothing to shuffle");
     frame(&mut a)?;
     shot(&a, "home_music.png")?;
     Ok(())

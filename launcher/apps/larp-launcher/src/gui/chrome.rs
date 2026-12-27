@@ -578,7 +578,7 @@ impl AppState {
             return Some((text.into(), format!("{} {}", row.also(), row.help).trim().to_owned()));
         }
         if id == HOME_MUSIC || id == HOME_SHUFFLE {
-            let now = format!("Now playing: {}.", self.music.name());
+            let now = self.music.silent().map_or_else(|| format!("Now playing: {}.", self.music.name()), |why| format!("{why}."));
             let missing: Vec<String> = self.music.missing.iter().map(|(i, w)| format!("{}: {w}.", larp_launcher::sound::TRACKS[*i].name)).collect();
             return Some(if id == HOME_MUSIC {
                 (format!("Turns the launcher's music on or off. {now}"), "It goes quiet while the game runs.".into())

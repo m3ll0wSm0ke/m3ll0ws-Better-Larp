@@ -1,8 +1,8 @@
-//! The holiday look (owner, 2026-12-23): snow and Christmas lights round the window from December 23 through
-//! New Year's Eve, and fireworks when the clock strikes twelve on New Year's night if the launcher is open. No
-//! switch: the PC's own date turns it on, every year. Drawn over the page, never hit-tested, so nothing under it
-//! changes. It moves at 30 fps and only while the launcher is the window in front; with reduced motion the lights
-//! stay lit and nothing falls or bursts.
+//! New Year in the launcher: "Happy New Year 2027!!!" on the Home page from December 26 through January 7, and
+//! fireworks when the clock strikes twelve on New Year's night if the launcher is open, else the first time it is
+//! opened after. No switch: the PC's own date turns it on, every year, with that year's number. Drawn over the page,
+//! never hit-tested, so nothing under it changes. It moves at 30 fps and only while the launcher is on screen; with
+//! reduced motion the words stand still and nothing bursts.
 use super::*;
 
 /// The PC's local date and time (what the clock in the taskbar shows).
@@ -34,9 +34,13 @@ impl Local {
         #[cfg(not(windows))]
         Local { year: 2000, month: 6, day: 1, hour: 12, minute: 0, second: 0 }
     }
-    /// December 23 through December 31: snow and lights.
-    pub fn christmas(self) -> bool {
-        self.month == 12 && (23..=31).contains(&self.day)
+    /// The new year the Home page wishes a happy one: from December 26 through January 7.
+    fn greets(self) -> Option<u16> {
+        match (self.month, self.day) {
+            (12, 26..) => Some(self.year + 1),
+            (1, ..=7) => Some(self.year),
+            _ => None,
+        }
     }
     /// New Year's show time: from twelve on New Year's night through January (owner, 2026-12-23: at twelve if the
     /// launcher is open, else the first time it is opened after; once a year).
@@ -57,6 +61,8 @@ pub struct Holiday {
     /// The animation's time, kept while the launcher is not in front so nothing jumps.
     t: f64,
     last: Option<f64>,
+    /// The greeting is on this frame's page.
+    greeted: bool,
     /// Tests: the date to use instead of the PC's.
     pub clock: Option<Local>,
 }
@@ -65,7 +71,7 @@ impl Default for Holiday {
     fn default() -> Self {
         // Tests draw a June day unless they set one, so their pictures stay the same all year.
         let clock = cfg!(test).then_some(Local { year: 2027, month: 6, day: 1, hour: 12, minute: 0, second: 0 });
-        Holiday { seen_file: None, seen: None, show: None, t: 0., last: None, clock }
+        Holiday { seen_file: None, seen: None, show: None, t: 0., last: None, greeted: false, clock }
     }
 }
 
@@ -79,23 +85,18 @@ impl Holiday {
     pub fn begin_show(&mut self, from: f64, year: u16) {
         self.show = Some((from, year));
     }
-    /// The lights, behind the page: the logo, the menu bar and the cards stand in front of them, as things in front
-    /// of a string of lights do. Call before the page, then `paint` after it.
-    pub fn behind(&mut self, p: &mut Painter, w: f32, h: f32, now: f64, moving: bool) {
-        let local = self.clock.unwrap_or_else(Local::now);
-        let show = self.show.is_some_and(|(from, _)| now - from < SHOW);
-        if local.christmas() || show {
-            lights(p, w, h, if moving { self.t } else { 0. }, moving);
+    /// "Happy New Year 2027!!!" in the empty sky of the Home page. Not during the show, which has the words itself.
+    pub fn greeting(&mut self, p: &mut Painter, cx: f32, y: f32, now: f64) {
+        let year = self.clock.unwrap_or_else(Local::now).greets();
+        if let Some(year) = year.filter(|_| self.show_from(now).is_none()) {
+            festive(p, "\u{E000}", false, cx, y, 74., self.t as f32, 1., 30);
+            if let Some(year) = year_word(year) {
+                festive(p, &format!("{year}\u{E001}"), true, cx, y + 98., 90., self.t as f32 + 0.5, 1., 30);
+            }
+            self.greeted = true;
         }
     }
-    /// "Merry Christmas!" in the empty sky of the Home page, for as long as the snow and the lights are there.
-    pub fn greeting(&self, p: &mut Painter, cx: f32, y: f32) {
-        if self.clock.unwrap_or_else(Local::now).christmas() {
-            festive(p, "\u{E001}", false, cx, y, 74., self.t as f32, 1., 30);
-            festive(p, "\u{E002}", true, cx, y + 74., 74., self.t as f32 + 0.5, 1., 30);
-        }
-    }
-    /// Snow and fireworks over the page; whether it is moving (the caller asks for the next frame in 33 ms).
+    /// Fireworks over the page, and the greeting's time; whether it is moving (the caller asks for the next frame in 33 ms).
     pub fn paint(&mut self, p: &mut Painter, w: f32, h: f32, now: f64, moving: bool) -> bool {
         let local = self.clock.unwrap_or_else(Local::now);
         // Once a year: at twelve if the launcher is open, else the first time it is on screen after.
@@ -116,7 +117,8 @@ impl Holiday {
             }
         }
         let show = self.show.filter(|(from, _)| now - from < SHOW);
-        if !local.christmas() && show.is_none() {
+        let greeted = std::mem::take(&mut self.greeted);
+        if !greeted && show.is_none() {
             self.last = None;
             return false;
         }
@@ -125,9 +127,6 @@ impl Holiday {
             self.t += (now - last).clamp(0., 0.1);
         }
         self.last = Some(now);
-        let t = self.t;
-        // Still while minimized or with reduced motion, but always there.
-        snow(p, w, h, t);
         if let Some((from, year)) = show {
             fireworks(p, w, h, now - from, year, moving);
             return true;
@@ -136,12 +135,6 @@ impl Holiday {
     }
 }
 
-const RED: u32 = 0xff2d43;
-const GOLD: u32 = 0xffc23d;
-const GREEN: u32 = 0x2fd16f;
-const CYAN: u32 = 0x4fe8f0;
-const PINK: u32 = 0xff5fae;
-const BULBS: [u32; 5] = [RED, GOLD, GREEN, CYAN, PINK];
 const WHITE_HEX: u32 = 0xffffff;
 use std::f32::consts::{PI, TAU};
 
@@ -173,194 +166,14 @@ fn glow(p: &mut Painter, x: f32, y: f32, r: f32, color: Rgba, a: f32) {
     }
 }
 
-/// The wind's push so far (px): slow gusts, the sum of three swells.
-fn gusts(t: f32) -> f32 {
-    -(14. / 0.11) * (t * 0.11).cos() - (7. / 0.27) * (t * 0.27 + 1.3).cos() - (3. / 0.63) * (t * 0.63 + 2.1).cos()
-}
-
-/// A falling thing's place: wraps round the window so the snow never runs out.
-fn fall(i: u32, w: f32, h: f32, t: f32, speed: f32, depth: f32) -> (f32, f32) {
-    let span = h + 60.;
-    let y = (rand(i, 5) * span + t * speed).rem_euclid(span) - 30.;
-    let sway = (5. + rand(i, 6) * 13.) * (t * (0.25 + rand(i, 7) * 0.45) + rand(i, 8) * TAU).sin();
-    let x = (rand(i, 9) * (w + 80.) + gusts(t) * depth + sway).rem_euclid(w + 80.) - 40.;
-    (x, y)
-}
-
-/// Snow in three depths and a few flakes close to the eye:
-/// - far: fine powder, faint and slow;
-/// - middle: soft flakes with a little halo, a touch of blue in the white;
-/// - near: real ice crystals, six arms with side branches, turning and tumbling (one side drawn narrower as it
-///   turns away), a glint now and then when one faces the light;
-/// - closest: big out-of-focus discs drifting past, as a camera sees snow just in front of it.
-/// Every layer leans with the same slow gusts, the nearer the more. About 700 shapes in all, drawn by the card.
-fn snow(p: &mut Painter, w: f32, h: f32, t: f64) {
-    let t = t as f32;
-    let snow = Rgba::hex(0xf4f9ff);
-    for i in 0..110 {
-        let (x, y) = fall(i, w, h, t, 11. + rand(i, 4) * 9., 0.25);
-        dot(p, x, y, 0.75 + rand(i, 2) * 0.55, snow.alpha(0.22 + rand(i, 3) * 0.2));
-    }
-    for i in 200..250 {
-        let (x, y) = fall(i, w, h, t, 24. + rand(i, 4) * 14., 0.55);
-        let r = 1.3 + rand(i, 2) * 0.9;
-        glow(p, x, y, r * 2.8, snow, 0.12);
-        dot(p, x, y, r, snow.alpha(0.62 + rand(i, 3) * 0.25));
-    }
-    for i in 400..414 {
-        let (x, y) = fall(i, w, h, t, 30. + rand(i, 4) * 16., 0.8);
-        crystal(p, x, y, 5. + rand(i, 2) * 4.5, t, i);
-    }
-    for i in 600..606 {
-        let (x, y) = fall(i, w, h, t, 58. + rand(i, 4) * 20., 1.3);
-        glow(p, x, y, 10. + rand(i, 2) * 10., snow, 0.045);
-    }
-}
-
-/// One ice crystal (a stellar dendrite): six arms, two pairs of side branches each and small tips.
-fn crystal(p: &mut Painter, x: f32, y: f32, arm: f32, t: f32, i: u32) {
-    let turn = t * (0.25 + rand(i, 10) * 0.5) * if rand(i, 12) < 0.5 { -1. } else { 1. } + rand(i, 11) * TAU;
-    // Tumbling: the crystal's width shrinks as it turns edge-on.
-    let tumble = 0.55 + 0.45 * (t * (0.35 + rand(i, 13) * 0.4) + rand(i, 14) * TAU).cos().abs();
-    let ice = Rgba::hex(0xf2f8ff);
-    let at = |a: f32, d: f32| [x + a.cos() * d * tumble, y + a.sin() * d];
-    for k in 0..6 {
-        let a = turn + k as f32 * PI / 3.;
-        p.segment([x, y], at(a, arm), 1.15, ice.alpha(0.9));
-        for (along, len) in [(0.42, 0.36), (0.7, 0.24)] {
-            let root = [x + a.cos() * arm * along * tumble, y + a.sin() * arm * along];
-            for side in [-1., 1.] {
-                let b = a + side * PI / 3.;
-                let tip = [root[0] + b.cos() * arm * len * tumble, root[1] + b.sin() * arm * len];
-                p.segment(root, tip, 0.8, ice.alpha(0.78));
-            }
-        }
-    }
-    dot(p, x, y, 1.3, ice.alpha(0.95));
-    // A glint as a face turns to the light.
-    let glint = ((turn * 3.).sin() * 0.5 + 0.5).powi(24) * tumble;
-    if glint > 0.05 {
-        let r = 5. * glint;
-        glow(p, x, y, r * 2., Rgba::hex(WHITE_HEX), 0.4 * glint);
-        p.segment([x - r * 2., y], [x + r * 2., y], 0.9, Rgba::hex(WHITE_HEX).alpha(0.8 * glint));
-        p.segment([x, y - r * 2.], [x, y + r * 2.], 0.9, Rgba::hex(WHITE_HEX).alpha(0.8 * glint));
-    }
-}
-
-/// A string of C9 Christmas lights round the window. The wire is two twisted green strands hanging in scallops
-/// between clips; on it every ~60 px a glass bulb hangs inwards: a ribbed green socket, a tapered body lit from
-/// inside (a brighter core where the filament sits), a glass highlight, and a bloom of light round it. Each bulb
-/// twinkles at its own pace, and a soft wave of brightness runs along the string. About 1,300 shapes.
-fn lights(p: &mut Painter, w: f32, h: f32, t: f64, moving: bool) {
-    let t = t as f32;
-    let strands = [Rgba::hex(0x173524), Rgba::hex(0x2e5f3f)];
-    // The four edges, clockwise from the top left: start, end, the inward direction.
-    let edges = [
-        ([0., 2.], [w, 2.], [0., 1.]),
-        ([w - 2., 0.], [w - 2., h], [-1., 0.]),
-        ([w, h - 2.], [0., h - 2.], [0., -1.]),
-        ([2., h], [2., 0.], [1., 0.]),
-    ];
-    let mut bulb = 0u32;
-    for (a, b, inward) in edges {
-        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-        let hooks = (len / 180.).round().max(1.);
-        let across = [inward[1], -inward[0]];
-        let at = |u: f32| {
-            let sag = 7. * (PI * (u * hooks).fract()).sin();
-            [a[0] + (b[0] - a[0]) * u + inward[0] * sag, a[1] + (b[1] - a[1]) * u + inward[1] * sag]
-        };
-        // The two strands cross every ~16 px.
-        let steps = (len / 8.).ceil() as u32;
-        let twist = |s: u32, side: f32| {
-            let q = at(s as f32 / steps as f32);
-            let o = side * 0.8 * (s as f32 * PI / 2.).sin();
-            [q[0] + across[0] * o, q[1] + across[1] * o]
-        };
-        for (n, side) in [1., -1.].into_iter().enumerate() {
-            let mut prev = twist(0, side);
-            for s in 1..=steps {
-                let q = twist(s, side);
-                p.segment(prev, q, 1.1, strands[n]);
-                prev = q;
-            }
-        }
-        // Clips at the hooks.
-        for k in 0..=hooks as u32 {
-            let c = at(k as f32 / hooks);
-            p.rect(Rect::new(c[0] - 2., c[1] - 2., 4., 4.), Rgba::hex(0x0d1f14), 1.);
-        }
-        let count = (len / 60.).round() as u32;
-        for k in 0..count {
-            let u = (k as f32 + 0.5) / count as f32;
-            let c = at(u);
-            let color = Rgba::hex(BULBS[(bulb % BULBS.len() as u32) as usize]);
-            let lit = if moving {
-                let twinkle = 0.5 + 0.5 * (t * (0.9 + rand(bulb, 20) * 1.3) + rand(bulb, 21) * TAU).sin();
-                let wave = (0.5 + 0.5 * (t * 1.4 - bulb as f32 * 0.22).sin()).powi(6);
-                (0.62 + 0.28 * twinkle + 0.3 * wave).min(1.15)
-            } else {
-                0.9
-            };
-            bulb_c9(p, c, inward, color, lit);
-            bulb += 1;
-        }
-    }
-}
-
-fn bulb_c9(p: &mut Painter, wire: [f32; 2], inward: [f32; 2], color: Rgba, lit: f32) {
-    const SOCKET: f32 = 5.;
-    const BODY: f32 = 11.;
-    const WIDE: f32 = 7.;
-    let along = |d: f32| [wire[0] + inward[0] * d, wire[1] + inward[1] * d];
-    // A box `len` long from `d` inwards, `wide` across.
-    let boxed = |d: f32, len: f32, wide: f32| {
-        let (s, e) = (along(d), along(d + len));
-        let (x0, x1) = (s[0].min(e[0]), s[0].max(e[0]));
-        let (y0, y1) = (s[1].min(e[1]), s[1].max(e[1]));
-        if inward[1] != 0. {
-            Rect::new(x0 - wide / 2., y0, wide, y1 - y0)
-        } else {
-            Rect::new(x0, y0 - wide / 2., x1 - x0, wide)
-        }
-    };
-    let centre = along(SOCKET + BODY * 0.55);
-    let glow = lit.clamp(0., 1.2);
-    self::glow(p, centre[0], centre[1], 19. * glow.max(0.6), color, 0.13 * glow);
-    self::glow(p, centre[0], centre[1], 9., color, 0.28 * glow);
-    // The socket, ribbed.
-    let socket = boxed(0., SOCKET, 5.);
-    p.rect(socket, Rgba::hex(0x1f5a34), 1.2);
-    for d in [1.6, 3.2] {
-        let r = boxed(d, 0.7, 5.);
-        p.rect(r, Rgba::hex(0x0f3520), 0.);
-    }
-    // The glass body: narrow at the socket, round at the tip.
-    let (s, b) = (1.6, WIDE / 2.);
-    let radii = match (inward[0] as i32, inward[1] as i32) {
-        (0, 1) => [s, s, b, b],
-        (0, _) => [b, b, s, s],
-        (1, _) => [s, b, b, s],
-        _ => [b, s, s, b],
-    };
-    let body = boxed(SOCKET - 0.5, BODY, WIDE);
-    p.rect_corners(body, mix(mix(color, Rgba::hex(0), 0.45), color, glow.min(1.)).alpha(0.97), radii);
-    // The filament's light: a brighter, whiter core.
-    let core = boxed(SOCKET + BODY * 0.25, BODY * 0.55, WIDE * 0.5);
-    p.rect(core, mix(color, Rgba::hex(WHITE_HEX), 0.5 * glow.min(1.)).alpha(0.9 * glow.min(1.)), WIDE * 0.25);
-    // The glass's highlight on one side.
-    let mut hi = boxed(SOCKET + 1.5, BODY * 0.45, 1.3);
-    if inward[1] != 0. {
-        hi.x -= WIDE * 0.22;
-    } else {
-        hi.y -= WIDE * 0.22;
-    }
-    p.rect(hi, Rgba::hex(WHITE_HEX).alpha(0.6), 0.6);
-}
-
-/// Words for the holidays in the title's lettering and style (`lettering.rs`): a thick black edge, its shadow to the
+/// Words for New Year in the title's lettering and style (`lettering.rs`): a thick black edge, its shadow to the
 /// lower right, white or filled from gold to coral to pink with a gloss from above; then a shine sweeping across and
 /// sparkles twinkling round them. `size` is the em; a letter is 0.72 of it high.
+/// The year as one fixed word of the title's font, which has 2026 through 2050.
+fn year_word(year: u16) -> Option<char> {
+    year.checked_sub(2026).filter(|n| *n < 25).and_then(|n| char::from_u32(0xE100 + n as u32))
+}
+
 fn festive(p: &mut Painter, s: &str, colored: bool, cx: f32, base: f32, size: f32, t: f32, a: f32, spare: usize) {
     let black = Rgba::hex(0);
     let white = Rgba::hex(WHITE_HEX);
@@ -590,7 +403,7 @@ fn fireworks(p: &mut Painter, w: f32, h: f32, s: f64, year: u16, moving: bool) {
         // pink (BetterLarpTitle.ttf holds both as fixed words: tools/make-title-font.py --words).
         let base = h * 0.5;
         festive(p, "\u{E000}", false, w / 2., base, 62., s, text_in, 6);
-        if let Some(year) = year.checked_sub(2026).filter(|n| *n < 25).and_then(|n| char::from_u32(0xE100 + n as u32)) {
+        if let Some(year) = year_word(year) {
             festive(p, &year.to_string(), true, w / 2., base + 92., 96., s + 0.7, text_in, 6);
         }
     }
@@ -770,14 +583,14 @@ mod tests {
         Local { year: 2027, month, day, hour, minute, second: 0 }
     }
     #[test]
-    fn the_season_is_december_23_through_new_years_eve_every_year() {
-        assert!(!at(12, 22, 23, 59).christmas());
-        assert!(at(12, 23, 0, 0).christmas());
-        assert!(at(12, 25, 12, 0).christmas());
-        assert!(at(12, 31, 23, 59).christmas());
-        assert!(!at(1, 1, 0, 0).christmas());
-        assert!(!at(11, 30, 12, 0).christmas());
-        assert!(Local { year: 2031, ..at(12, 24, 9, 0) }.christmas());
+    fn the_greeting_is_for_the_year_that_comes_then_the_year_that_came() {
+        assert_eq!(at(12, 25, 23, 59).greets(), None);
+        assert_eq!(at(12, 26, 0, 0).greets(), Some(2028));
+        assert_eq!(at(12, 31, 23, 59).greets(), Some(2028));
+        assert_eq!(at(1, 1, 0, 0).greets(), Some(2027));
+        assert_eq!(at(1, 7, 23, 59).greets(), Some(2027));
+        assert_eq!(at(1, 8, 0, 0).greets(), None);
+        assert_eq!(at(11, 30, 12, 0).greets(), None);
     }
     #[test]
     fn the_new_years_show_is_due_in_january() {
@@ -795,10 +608,9 @@ mod tests {
         let Some(dir) = std::env::var_os("LMB_SHOT") else { return };
         let dir = std::path::PathBuf::from(dir);
         write_wav(&dir.join("fireworks.wav"), &mut ShowTrack(Show::new(cues, 0.)), SHOW as f32).unwrap();
-        write_wav(&dir.join("fireside.wav"), &mut Fireside::new(0x5eed), 80.).unwrap();
     }
     #[test]
-    fn flakes_and_bulbs_look_the_same_each_frame() {
+    fn sparks_look_the_same_each_frame() {
         assert_eq!(rand(7, 3), rand(7, 3));
         assert!((0..1000).all(|i| (0. ..1.).contains(&rand(i, 5))));
     }
