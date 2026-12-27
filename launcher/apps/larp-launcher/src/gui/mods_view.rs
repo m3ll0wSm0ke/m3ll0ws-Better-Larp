@@ -7,9 +7,10 @@ use super::{
     },
     *,
 };
-use larp_launcher::mods::{ConflictSeverity, ModKind, ViseStatus};
+use larp_launcher::mods::{ConflictSeverity, ModKind};
 
-pub(crate) const MODS_LIST_TOP: f32 = 340.;
+/// m3ll0w's Better Larp: the VISE card above the buttons is gone, so the page starts at `y + 92`.
+pub(crate) const MODS_LIST_TOP: f32 = 182.;
 pub(crate) const MODS_LIST_BOTTOM: f32 = 704.;
 pub(crate) const MODS_ROW_H: f32 = 64.;
 pub(crate) const MODS_ROW_STRIDE: f32 = 70.;
@@ -89,200 +90,14 @@ impl AppState {
 
     pub(crate) fn paint_mods(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.two_panes(p, x, y);
-        self.paint_vise_card(p, x, y);
         self.paint_mods_action_bar(p, x, y);
         self.paint_mods_filters(p, x, y);
         self.paint_mods_list(p, x, y);
         self.paint_mods_sidebar(p, x, y);
     }
 
-    fn paint_vise_card(&mut self, p: &mut Painter, x: f32, y: f32) {
-        let r = Rect::new(x + LIST_X, y + 92., LIST_W, 148.);
-        boxy(p, r, PANEL.with_alpha(238));
-
-        label(
-            p,
-            "VISE Mod Loader & Trainer",
-            r.x + 18.,
-            r.y + 32.,
-            20.,
-            WHITE,
-        );
-
-        let (badge_text, badge_color) = match &self.mod_inv.vise {
-            ViseStatus::NotInstalled => ("Not Installed".to_string(), AMBER),
-            ViseStatus::Active { version } => (format!("Active v{version}"), CYAN),
-            ViseStatus::Paused { version } => (format!("Paused v{version}"), SUB),
-            ViseStatus::ForeignProxy => ("Foreign Proxy".to_string(), PINK),
-        };
-        let bw = (p.measure(&badge_text, ty(16.5), false) + 24.).min(220.);
-        let br = Rect::new(r.right() - bw - 16., r.y + 12., bw, 28.);
-        p.rect(br, badge_color.alpha(0.22), 14.);
-        p.text_center(
-            &badge_text,
-            br.x + bw * 0.5,
-            br.y + 20.,
-            ty(16.5),
-            badge_color,
-        );
-
-        let has_needs_vise = self
-            .mod_inv
-            .conflicts
-            .iter()
-            .any(|c| c.kind == larp_launcher::mods::ConflictKind::NeedsVise);
-        let latest_newer = self.vise_latest.as_ref().and_then(|rel| {
-            let cur = self.mod_inv.vise.version()?;
-            (rel.version != cur).then(|| rel.version.clone())
-        });
-
-        let (sub_text, sub_color) = match &self.mod_inv.vise {
-            ViseStatus::NotInstalled if has_needs_vise => (
-                "Installed scripts or plugins need VISE — click Install VISE below.".to_string(),
-                AMBER,
-            ),
-            ViseStatus::NotInstalled => (
-                "Loads .luau scripts, .asi plugins (ViceHook / SHVI), and VFS stream overrides."
-                    .to_string(),
-                SUB,
-            ),
-            ViseStatus::Active { .. } => {
-                if let Some(new_ver) = &latest_newer {
-                    (
-                        format!(
-                            "Update available: v{new_ver} · Press F4 or Insert in-game for trainer"
-                        ),
-                        CYAN,
-                    )
-                } else {
-                    (
-                        "Loads bin\\scripts, bin\\plugins, and bin\\mods\\stream · F4 for trainer"
-                            .to_string(),
-                        SUB,
-                    )
-                }
-            }
-            ViseStatus::Paused { .. } => (
-                "VISE paused (xinput1_4.dll.off) — scripts and plugins will not load.".to_string(),
-                AMBER,
-            ),
-            ViseStatus::ForeignProxy => (
-                "Another bin\\xinput1_4.dll is present — Install VISE backs it up safely."
-                    .to_string(),
-                PINK,
-            ),
-        };
-        let sub_fit = fit(p, &sub_text, r.w - 36., 16.5);
-        label(p, &sub_fit, r.x + 18., r.y + 58., 16.5, sub_color);
-
-        // Row of primary VISE buttons (`y + 68..102`)
-        let btn_y = r.y + 68.;
-        let mut bx = r.x + 18.;
-        match &self.mod_inv.vise {
-            ViseStatus::NotInstalled | ViseStatus::ForeignProxy => {
-                self.button(
-                    p,
-                    MOD_VISE_INSTALL,
-                    Rect::new(bx, btn_y, 178., 34.),
-                    "Install VISE",
-                    true,
-                );
-                bx += 188.;
-                self.button(
-                    p,
-                    MOD_VISE_ZIP,
-                    Rect::new(bx, btn_y, 152., 34.),
-                    "Import ZIP…",
-                    false,
-                );
-            }
-            ViseStatus::Active { .. } | ViseStatus::Paused { .. } => {
-                let (upd_lbl, upd_hot) = match &latest_newer {
-                    Some(v) => (format!("Update v{v}"), true),
-                    None => ("Update / Check".to_string(), false),
-                };
-                self.button(
-                    p,
-                    MOD_VISE_INSTALL,
-                    Rect::new(bx, btn_y, 172., 34.),
-                    &upd_lbl,
-                    upd_hot,
-                );
-                bx += 182.;
-                if let Some(prev) = self.mod_inv.vise_rollback_version.clone() {
-                    let rb_lbl = format!("Rollback v{prev}");
-                    let rb_w = (p.measure(&rb_lbl, ty(16.5), false) + 28.).clamp(138., 190.);
-                    self.button(
-                        p,
-                        MOD_VISE_ROLLBACK,
-                        Rect::new(bx, btn_y, rb_w, 34.),
-                        &rb_lbl,
-                        false,
-                    );
-                    bx += rb_w + 10.;
-                }
-                self.button(
-                    p,
-                    MOD_VISE_ZIP,
-                    Rect::new(bx, btn_y, 146., 34.),
-                    "Import ZIP…",
-                    false,
-                );
-
-                // Row 4: Master VISE switch + VISE Trainer Menu (F4) switch (`y + 108..140`)
-                let sw_y = r.y + 108.;
-                let master_r = Rect::new(r.x + 18., sw_y, 228., 32.);
-                p.rect(master_r, BASE.with_alpha(190), 10.);
-                self.light(p, MOD_VISE_MASTER, master_r, 10.);
-                p.border(master_r, LINE, 1., 10., None);
-                label(
-                    p,
-                    "VISE Loader",
-                    master_r.x + 12.,
-                    master_r.y + 22.,
-                    16.5,
-                    WHITE,
-                );
-                let master_on = self.mod_inv.vise_active();
-                self.toggle(
-                    p,
-                    MOD_VISE_MASTER,
-                    master_r.right() - 62.,
-                    master_r.y + 1.,
-                    master_on,
-                );
-                p.hit(MOD_VISE_MASTER, Part::Toggle, master_r);
-                self.ring(p, MOD_VISE_MASTER, master_r, 14.);
-
-                if let Some(menu_on) = self.mod_inv.vise_menu_enabled {
-                    let menu_r = Rect::new(master_r.right() + 12., sw_y, 270., 32.);
-                    p.rect(menu_r, BASE.with_alpha(190), 10.);
-                    self.light(p, MOD_VISE_MENU, menu_r, 10.);
-                    p.border(menu_r, LINE, 1., 10., None);
-                    label(
-                        p,
-                        "Trainer Menu (F4)",
-                        menu_r.x + 12.,
-                        menu_r.y + 22.,
-                        16.5,
-                        WHITE,
-                    );
-                    self.toggle(
-                        p,
-                        MOD_VISE_MENU,
-                        menu_r.right() - 62.,
-                        menu_r.y + 1.,
-                        menu_on,
-                    );
-                    p.hit(MOD_VISE_MENU, Part::Toggle, menu_r);
-                    self.ring(p, MOD_VISE_MENU, menu_r, 14.);
-                }
-            }
-        }
-    }
-
     fn paint_mods_action_bar(&mut self, p: &mut Painter, x: f32, y: f32) {
-        let top = y + 250.;
+        let top = y + 92.;
         self.button(
             p,
             MOD_ADD,
@@ -304,7 +119,7 @@ impl AppState {
     }
 
     fn paint_mods_filters(&mut self, p: &mut Painter, x: f32, y: f32) {
-        let top = y + 298.;
+        let top = y + 140.;
         let widths = [78., 106., 106., 106., 106., 86.];
         let mut fx = x + LIST_X;
         for (i, (&filter, &w)) in ModFilter::ALL.iter().zip(widths.iter()).enumerate() {
@@ -532,7 +347,7 @@ impl AppState {
         let active_n = self.mod_inv.active_count();
         let conf_n = self.mod_inv.conflicts.len();
         let caption = if clean_on {
-            "Starts without VISE, mods or proxies."
+            "Starts with no mods or proxies."
         } else {
             "Turn on to start with no mods at all."
         };

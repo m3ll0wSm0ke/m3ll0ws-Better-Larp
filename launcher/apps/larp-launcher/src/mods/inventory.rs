@@ -726,7 +726,8 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
         });
     }
 
-    // 7. NeedsVise: scripts / plugins / stream assets installed while VISE is missing or paused
+    // 7. NeedsVise: scripts / plugins / stream assets installed while VISE is paused. m3ll0w's Better Larp: the launcher
+    // no longer offers VISE (its card is gone), so a missing VISE is not a warning.
     let has_vise_dependent = mods.iter().any(|m| {
         m.enabled
             && matches!(
@@ -735,24 +736,15 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
             )
             && m.display_dir.starts_with("bin\\")
     });
-    if has_vise_dependent && !vise_active {
-        let paused = matches!(vise_status, ViseStatus::Paused { .. });
+    if has_vise_dependent && !vise_active && matches!(vise_status, ViseStatus::Paused { .. }) {
         conflicts.push(ModConflict {
             id: "mods.needs_vise".into(),
             kind: ConflictKind::NeedsVise,
             severity: ConflictSeverity::Info,
-            title: if paused {
-                "VISE is paused — scripts & plugins won't load".into()
-            } else {
-                "Installed mods require VISE".into()
-            },
-            detail: if paused {
-                "Turn VISE back ON to load your installed scripts, plugins, and stream assets.".into()
-            } else {
-                "Install VISE (top card) to run these mods.".into()
-            },
-            fix_label: paused.then(|| "Enable VISE".into()),
-            fix: paused.then_some(ConflictFix::EnableVise),
+            title: "VISE is paused — scripts & plugins won't load".into(),
+            detail: "Turn VISE back ON to load your installed scripts, plugins, and stream assets.".into(),
+            fix_label: Some("Enable VISE".into()),
+            fix: Some(ConflictFix::EnableVise),
             related_mod_id: None,
         });
     }
