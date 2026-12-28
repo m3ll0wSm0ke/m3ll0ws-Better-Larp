@@ -1,0 +1,3 @@
+## 2.0.10
+! The check for the open Settings screen no longer keeps the processor busy: about 30% of one core is free again. Measured on one PC, where the frame rate stayed the same (by am-not-a-dog)
+~ The Mods page no longer shows the VISE card, so your list of mods has more room. If you have VISE installed, it keeps working as before (by am-not-a-dog)

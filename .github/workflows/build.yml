@@ -1,0 +1,130 @@
+# Builds the Windows zip on GitHub's machines. It publishes nothing: the zip is
+# an artifact of the run. The commands are those in CREDITS.md, "Reproducing a
+# release from source".
+name: Build Windows zip
+
+on:
+  push:
+    branches: [claude/code-run-bucuux]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION: 2.0.10
+  ID: 1.20.10
+  BASE_TAG: v1.20.9
+  BASE_ZIP: Better-Larp-2.0.9.zip
+  BASE_SHA256: cb0338f4409346ad4db177cf8661fda35cca4a1bc6f231afb3b25bc25d45a3c6
+  CARGO_TERM_COLOR: never
+  TARGET: x86_64-pc-windows-msvc
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  engine:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Build larp.exe
+        run: |
+          $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 --remap-path-prefix=$env:USERPROFILE\.cargo=cargo --remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          cargo build --profile dist --locked --target $env:TARGET -p larp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-exe
+          path: target/x86_64-pc-windows-msvc/dist/larp.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  launcher:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Build larp-launcher.exe
+        working-directory: launcher
+        run: |
+          # A flag from the environment would replace launcher/.cargo/config.toml's, so both are here.
+          $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE\.cargo=cargo --remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          cargo build --locked --release --target $env:TARGET -p larp-launcher
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-exe
+          path: launcher/target/x86_64-pc-windows-msvc/release/larp-launcher.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  tests:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: engine, dir: . }
+          - { name: launcher, dir: launcher }
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Test the ${{ matrix.name }}
+        working-directory: ${{ matrix.dir }}
+        run: |
+          cargo test --workspace --locked --no-fail-fast 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP\tests.txt
+          $code = $LASTEXITCODE
+          $passed = 0; $failed = 0
+          Select-String -Path $env:RUNNER_TEMP\tests.txt -Pattern '^test result: .*? (\d+) passed; (\d+) failed' | ForEach-Object {
+            $passed += [int]$_.Matches[0].Groups[1].Value; $failed += [int]$_.Matches[0].Groups[2].Value
+          }
+          Write-Output "::notice title=${{ matrix.name }} tests::$passed passed, $failed failed, exit code $code"
+          Select-String -Path $env:RUNNER_TEMP\tests.txt -Pattern '^test (.+) \.\.\. FAILED' | Select-Object -First 9 | ForEach-Object {
+            Write-Output "::warning title=${{ matrix.name }} test failed::$($_.Matches[0].Groups[1].Value)"
+          }
+          exit $code
+
+  pack:
+    needs: [engine, launcher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+          merge-multiple: true
+      - name: Get the previous release
+        run: |
+          curl -fsSL -o "$BASE_ZIP" "https://github.com/$GITHUB_REPOSITORY/releases/download/$BASE_TAG/$BASE_ZIP"
+          echo "$BASE_SHA256  $BASE_ZIP" | sha256sum -c
+      - name: Compare with the previous release
+        run: python3 -I .github/release/compare.py --base "$BASE_ZIP" --larp built/larp.exe --launcher built/larp-launcher.exe
+      - name: Pack
+        run: |
+          python3 -I .github/release/pack.py --base "$BASE_ZIP" --larp built/larp.exe --launcher built/larp-launcher.exe \
+            --changelog .github/release/changelog-entry.txt --version "$VERSION" --id "$ID" --commit "$GITHUB_SHA" \
+            --out "Better-Larp-$VERSION.zip" | tee packed.txt
+          echo "::notice title=zip::$(cat packed.txt)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Better-Larp-${{ env.VERSION }}
+          path: Better-Larp-${{ env.VERSION }}.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
