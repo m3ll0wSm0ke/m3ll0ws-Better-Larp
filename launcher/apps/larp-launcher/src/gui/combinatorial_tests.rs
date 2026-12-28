@@ -294,12 +294,12 @@ fn templates_apply_detect_custom_and_round_trip_portably() -> Result<()> {
         a.flush()?;
     }
     a.preset(0)?;
-    // Non-template-owned edits also update the label.
+    // Personal settings (Larp More Better 0.9.1) keep the preset's name: only quality settings make it Custom.
     a.set_row(key("boot_hint"), "off")?;
-    assert_eq!(a.subtitle(), "Custom");
+    assert_eq!(a.subtitle(), "PS5 Pro");
     a.flush()?;
     a.reload_cfg();
-    assert_eq!(a.subtitle(), "Custom");
+    assert_eq!(a.subtitle(), "PS5 Pro");
 
     a.save_now("Machine settings", |cfg| {
         cfg.meta.cache_dir = dir.path().join("my-cache").to_string_lossy().into_owned();

@@ -32,6 +32,8 @@ mod jobpool;
 mod letterbox;
 #[path = "native/loading_guard.rs"]
 mod loading_guard;
+// The multiplayer mod's menu settings; on the native route `larp_runtime.dll` exports them.
+mod menu_api;
 #[path = "native/mesh_producer.rs"]
 mod mesh_producer;
 #[path = "native/mips.rs"]

@@ -4591,17 +4591,25 @@ pub(crate) extern "system" fn rain_height_range_read() -> usize {
 
 pub(crate) static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static CAMERA_DISTANCES_AT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+pub(crate) static SECOND_DISTANCE_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// At the entry of the title's camera selector, on its camera thread: the
-/// view mode is held at first person or given back
+/// view mode is held at first person or given back, with the camera distances
 /// (`larp_hle::firstperson`).
 pub(crate) extern "C" fn first_person_selecting() {
     // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
     if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting_mode((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+        let at = |offset: &AtomicUsize| state + offset.load(Ordering::Acquire);
+        let view = larp_hle::firstperson::View {
+            mode: at(&FIRST_PERSON_MODE_AT) as *mut u32,
+            distances: [at(&CAMERA_DISTANCES_AT[0]) as *mut u32, at(&CAMERA_DISTANCES_AT[1]) as *mut u32],
+            second: at(&SECOND_DISTANCE_AT) as *const u8,
+        };
+        // SAFETY: the live object whose view mode and distances the title's own functions read.
+        unsafe { larp_hle::firstperson::selecting(view) };
     }
 }
 

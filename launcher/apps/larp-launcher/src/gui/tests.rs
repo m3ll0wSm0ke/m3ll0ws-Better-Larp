@@ -2225,7 +2225,7 @@ fn mods_tab_dnd_gamepad_home_pill_and_crash_clean_launch() -> Result<()> {
         d.path().join("logs/session.json"),
         r#"{"mods_active":true,"clean_launch":false,"exit_code":-1073741819}"#,
     )?;
-    a.crash = Some(preflight::decode_crash(0xC0000005u32 as i32, d.path()));
+    a.crash = Some(preflight::decode_crash(0xC0000005u32 as i32, d.path(), "nvidia"));
     a.goto(Page::Crash);
     frame(&mut a)?;
     assert_eq!(a.crash_fixes()[0], Fix::CleanLaunch);

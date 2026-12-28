@@ -1448,6 +1448,10 @@ fn engine(
         let p = field!(first_person);
         FIRST_PERSON_STATE.store(base + p.view_state, Release);
         FIRST_PERSON_MODE_AT.store(p.view_mode_at, Release);
+        for (to, at) in CAMERA_DISTANCES_AT.iter().zip(p.distances_at) {
+            to.store(at, Release);
+        }
+        SECOND_DISTANCE_AT.store(p.second_distance_at, Release);
         let mode = field!(upscaler_mode);
         UPSCALER_CAPS.store(base + mode.caps, Release);
         if upscale {
@@ -2363,9 +2367,28 @@ fn ui_callbacks(image: &LoadedImage, t: &mut Targets, o: &Originals, capture_ped
         ensure!(callback != 0, "missing baked class lookup");
         t.put(rva, callback);
     }
-    // Testing owns settings through F10. Unselected native menu rows
-    // retain the image's verified continuations.
+    // Better Larp: the game's own Settings screen with the PC rows (`larp_hle::native_settings`, off with
+    // LARP_NATIVE_SETTINGS=0). Its hooks take the image's baked rows below, so no title code is written; a row it
+    // does not take keeps its verified continuation.
+    native_settings(image, t, o);
     Ok(())
+}
+
+/// The baked rows of the game's Settings screen and the UI text it reads.
+const NATIVE_SETTINGS_ROWS: [u32; 12] = [
+    0x6aff40, 0x1b50880, 0x22470e0, 0x2350ee0, 0x2350ff0, 0x239d470, 0x23a3420, 0x23a5790, 0x23a59a0, 0x23a7a20,
+    0x37580d0, 0x375d280,
+];
+
+fn native_settings(image: &LoadedImage, t: &mut Targets, o: &Originals) {
+    let base = image.base();
+    let entries: Vec<_> = NATIVE_SETTINGS_ROWS.iter().map(|&rva| (base + rva as usize, o.get(rva))).collect();
+    // SAFETY: each continuation is the validated one of its row; the identified image is stopped.
+    let ((), given) = unsafe { larp_loader::baked_entries(&entries, || larp_hle::native_settings::install(image)) };
+    for (target, hook) in &given {
+        t.put((target - base) as u32, *hook);
+    }
+    tracing::info!(rows = given.len(), of = NATIVE_SETTINGS_ROWS.len(), "native settings: baked rows taken");
 }
 
 fn pad_data(image: &LoadedImage, t: &mut Targets) -> Result<()> {

@@ -358,6 +358,10 @@ pub fn lock(dir: &Path, name: &str) -> Result<fs::File> {
 pub mod achievements;
 pub mod art;
 pub mod discover;
+// Larp More Better 0.9's native route: Native Setup (convert, shaders, texture packs) and its checks.
+mod cpu_features;
+pub mod native_preflight;
+pub mod native_setup;
 pub mod large_pages;
 pub mod launch;
 pub mod mfg_unlocker;
@@ -370,6 +374,7 @@ pub mod preflight;
 pub mod preset_library;
 pub mod report;
 pub mod saves;
+pub mod sm86_fg;
 pub mod updater;
 pub mod extras;
 pub mod versions;

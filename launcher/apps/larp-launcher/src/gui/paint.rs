@@ -514,6 +514,8 @@ impl AppState {
         let slide = self.spring(900, 12., 0., SPRING_PAGE);
         if let Page::Setup(n) = self.page {
             self.setup(&mut p, x + slide, y, n)
+        } else if self.page == Page::NativeSetup {
+            self.paint_native_setup(&mut p, x + slide, y)
         } else {
             self.header(&mut p, x, y);
             match self.page {
@@ -539,7 +541,7 @@ impl AppState {
                 Page::Benchmark => self.benchmark_view(&mut p, x + slide, y),
                 Page::Launching => self.launching_view(&mut p, x, y),
                 Page::Crash => self.crash_view(&mut p, x + slide, y),
-                Page::Setup(_) => {}
+                Page::Setup(_) | Page::NativeSetup => {}
             }
             self.footer(&mut p, x, y);
         }

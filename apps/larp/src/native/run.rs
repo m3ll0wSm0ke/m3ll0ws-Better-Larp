@@ -248,6 +248,7 @@ pub(crate) struct DirectTitle {
 
 fn observe_frames(trace_jobs: bool) {
     fn on_present<const TRACE_JOBS: bool>(interval: u32, draws: u64) {
+        larp_hle::native_settings::dump::poll_frame();
         larp_hle::settings::inbox::poll_present();
         larp_gpu::qa_remote::set_inbox_seq(larp_hle::settings::inbox::last_inbox_seq());
         if TRACE_JOBS {
@@ -480,6 +481,7 @@ pub fn run(
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     drop(original);
+    larp_gpu::flip::start();
     larp_gpu::pieces::arm_eviction();
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -527,6 +529,9 @@ pub fn run(
     crate::phone_exposure::install(&rva_hash_hex, image.base());
     crate::frustum::install(&rva_hash_hex, image.base());
     crate::loading_guard::install(image.base());
+    // Room for every weapon (LARP_WEAPON_STORE=0 disables): five bytes of the title's code, compared first.
+    // SAFETY: mapped title image of its size; no title thread runs yet.
+    unsafe { larp_hle::weaponstore::install(image.base(), image.info().size_of_image as usize) };
     observe_frames(trace_jobs);
     larp_hle::modules::lifecycle::log_at_exit(larp_hle::hal_bridge::log_exit_summary);
     larp_hle::modules::lifecycle::log_at_exit(crate::subrender::log_a2_first_exit_summary);

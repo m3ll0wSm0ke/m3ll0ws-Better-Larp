@@ -1,8 +1,8 @@
 use super::*;
 use larp_settings_core::{
     pipeline::{
-        self, EffectivePipeline, FeatureStatus, FeatureTruth, FixPatch, NvidiaArch, PipelineIntent,
-        RawHardwareProbe, SystemCaps,
+        self, EffectivePipeline, FeatureStatus, FeatureTruth, FgMultiplier, FixPatch, LatencyMode,
+        MfgUnlocker, NvidiaArch, PipelineIntent, RawHardwareProbe, SystemCaps, Upscaler,
     },
     registry::{Backend, SettingDef, SettingId, setting},
     toml::LmbDoc,
@@ -19,7 +19,7 @@ pub fn override_names(def: &SettingDef) -> impl Iterator<Item = &str> {
         SyncInterval => &["LARP_SYNC_INTERVAL"],
         SoftShadows => &["LARP_SOFT_SHADOWS_LOW"],
         Monitor => &["LARP_MONITOR"],
-        Movies => &["LARP_MOVIES"],
+        Movies => &["LARP_SKIP_BINK", "LARP_SKIP_INTRO"],
         LowMemory => &["LARP_LOW_MEMORY"],
         PrewarmTier => &["LARP_PREWARM_TIER"],
         CompileSpeed => &["LARP_PIPELINE_WORKERS"],
@@ -109,7 +109,6 @@ pub fn system_caps(root: &Path, hw: &discover::Hardware, cfg: &LmbConfig) -> Sys
         nr_override.as_deref(),
         xess_override.as_deref(),
     );
-    // RTX 30 frame generation from a DLL named by hand (the launcher installs none).
     if let Some(dll) = override_path(root, &cfg.overrides, "LARP_SM86_FG_DLL") {
         dlls.has_sm86_fg_dll = dll.is_file();
     }
@@ -140,6 +139,49 @@ pub fn effective_pipeline(
     )
 }
 
+pub(super) fn bootstrap_sm86_fg(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    effective: &EffectivePipeline,
+    vars: &mut Map<String>,
+) -> Option<String> {
+    let intent = pipeline_intent(&cfg.document(), &cfg.overrides);
+    if cfg.mods.clean_launch
+        || hw.vendor != Some(0x10de)
+        || rtx_arch(hw).is_none()
+        || effective.sm86_fg.effective != "on"
+    {
+        return None;
+    }
+    vars.insert("LARP_SM86_FG".into(), "1".into());
+    vars.insert("LARP_MFG_UNLOCKER".into(), "0".into());
+    if override_for(setting(SettingId::FgBackend), &cfg.overrides).is_none() {
+        vars.insert("LARP_FG_BACKEND".into(), "streamline".into());
+    }
+    if environment(&cfg.overrides, "LARP_SM86_FG_DLL").is_some()
+        || !crate::sm86_fg::is_installed(root)
+    {
+        return None;
+    }
+    vars.insert(
+        "LARP_SM86_FG_DLL".into(),
+        crate::sm86_fg::proxy_path(root)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    crate::sm86_fg::write_config(
+        root,
+        &crate::sm86_fg::Sm86Config {
+            engine: intent.sm86_fg_engine,
+            multiplier: effective.fg_multiplier,
+            debug_hud: intent.sm86_fg_hud,
+        },
+    )
+    .err()
+    .map(|error| format!("SM86 frame generation is using its previous settings: {error:#}"))
+}
+
 pub(super) fn bootstrap_mfg_unlocker(
     root: &Path,
     cfg: &LmbConfig,
@@ -149,6 +191,7 @@ pub(super) fn bootstrap_mfg_unlocker(
 ) {
     // Supply the external proxy's startup flags on RTX cards that need it for 2x and up.
     if !cfg.mods.clean_launch
+        && !vars.contains_key("LARP_SM86_FG")
         && hw.vendor == Some(0x10de)
         && matches!(
             rtx_arch(hw),
@@ -157,20 +200,35 @@ pub(super) fn bootstrap_mfg_unlocker(
         && effective.fg_backend == pipeline::FgBackend::DlssStreamline
         && effective.mfg_unlocker.effective == "on"
         && environment(&cfg.overrides, "LARP_MFG_UNLOCKER_DLL").is_none()
-        && crate::mfg_unlocker::installed_mfg_unlockers(root)
-            .next()
-            .is_some()
+        && let Some(proxy) = crate::mfg_unlocker::installed_proxy(root)
     {
         vars.insert("LARP_MFG_UNLOCKER".into(), "1".into());
+        vars.insert(
+            "LARP_MFG_UNLOCKER_DLL".into(),
+            proxy.to_string_lossy().into_owned(),
+        );
         if override_for(setting(SettingId::FgBackend), &cfg.overrides).is_none() {
             vars.insert("LARP_FG_BACKEND".into(), "streamline".into());
         }
     }
 }
 
+pub(super) fn enforce_clean_launch(vars: &mut Map<String>) {
+    for key in ["LARP_SM86_FG_DLL", "LARP_MFG_UNLOCKER_DLL"] {
+        vars.remove(key);
+    }
+    for (key, value) in [
+        ("LARP_SM86_FG", "0"),
+        ("LARP_MFG_UNLOCKER", "0"),
+        ("LARP_NO_MODS", "1"),
+    ] {
+        vars.insert(key.into(), value.into());
+    }
+}
+
 pub fn pipeline_features(
     p: &EffectivePipeline,
-) -> [(&'static str, &'static str, &FeatureTruth); 8] {
+) -> [(&'static str, &'static str, &FeatureTruth); 9] {
     [
         ("upscaler", "Upscaler", &p.upscaler),
         (
@@ -180,6 +238,7 @@ pub fn pipeline_features(
         ),
         ("fg", "Frame generation", &p.frame_gen),
         ("mfg_unlocker", "MFG Unlocker", &p.mfg_unlocker),
+        ("sm86_fg", "SM86 frame generation", &p.sm86_fg),
         ("dlss_nr", "DLSS 5 Neural Rendering", &p.dlss5_nr),
         ("latency_mode", "Latency mode", &p.latency),
         ("frame_warp", "Frame Warp", &p.frame_warp),
@@ -215,7 +274,7 @@ pub(super) fn pipeline_guardrails(pipeline: &EffectivePipeline, cfg: &LmbConfig)
                     label: format!(
                         "Set {} to {}",
                         setting(fix_setting(patch)).label,
-                        fix_value(patch)
+                        fix_label(patch)
                     ),
                     action: GuardrailFixAction::Pipeline(patch),
                 })
@@ -247,24 +306,36 @@ fn fix_setting(patch: FixPatch) -> SettingId {
     }
 }
 
-fn fix_value(patch: FixPatch) -> &'static str {
+fn fix_label(patch: FixPatch) -> String {
+    let on_off = |on| if on { "On" } else { "Off" };
     match patch {
-        FixPatch::SetUpscaler(v) => v.as_str(),
-        FixPatch::SetFgBackend(v) => v.as_str(),
-        FixPatch::SetFgMultiplier(v) => v.as_str(),
-        FixPatch::SetMfgUnlocker(v) => v.as_str(),
-        FixPatch::SetLatencyMode(v) => v.as_str(),
-        FixPatch::SetRayReconstruction(v)
-        | FixPatch::SetSm86Fg(v)
-        | FixPatch::SetDlssNr(v)
-        | FixPatch::SetHdr(v) => {
-            if v {
-                "on"
-            } else {
-                "off"
-            }
-        }
+        FixPatch::SetUpscaler(value) => match value {
+            Upscaler::Off => "Off",
+            Upscaler::Dlss => "DLSS",
+            Upscaler::Fsr => "FSR",
+            Upscaler::DittoSr => "DittoSR",
+            Upscaler::Xess => "XeSS",
+        },
+        FixPatch::SetFgBackend(value) => value.label(),
+        FixPatch::SetFgMultiplier(FgMultiplier::Off) => "Off",
+        FixPatch::SetFgMultiplier(value) => return value.as_str().replace('x', "×"),
+        FixPatch::SetMfgUnlocker(value) => match value {
+            MfgUnlocker::Auto => "Auto",
+            MfgUnlocker::Off => "Off",
+            MfgUnlocker::On => "On",
+        },
+        FixPatch::SetLatencyMode(value) => match value {
+            LatencyMode::Off => "Off",
+            LatencyMode::Reflex => "Reflex",
+            LatencyMode::ReflexBoost => "Reflex Boost",
+            LatencyMode::FrameWarp => "Frame Warp",
+        },
+        FixPatch::SetRayReconstruction(on)
+        | FixPatch::SetSm86Fg(on)
+        | FixPatch::SetDlssNr(on)
+        | FixPatch::SetHdr(on) => on_off(on),
     }
+    .into()
 }
 
 /// Turns on what the setting `key`, just changed, needs beside it (`pipeline::needs`), and
@@ -326,10 +397,17 @@ mod tests {
             hags_enabled: true,
             ..SystemCaps::default()
         };
-        let cfg = |text: &str| LmbConfig::from_document(LmbDoc::parse(&format!("[graphics]\nupscaler = \"dlss\"\n{text}\n")));
+        let cfg = |text: &str| {
+            LmbConfig::from_document(LmbDoc::parse(&format!(
+                "[graphics]\nupscaler = \"dlss\"\n{text}\n"
+            )))
+        };
         let latency = |cfg: &LmbConfig| PipelineIntent::from_lmb(&cfg.document()).latency_mode;
         let mut fg = cfg("fg_backend = \"auto\"\nfg_multiplier = \"2x\"\nlatency_mode = \"off\"");
-        assert_eq!(bring_needs(&mut fg, &rtx, "fg_multiplier").as_deref(), Some("Also turned on: Reflex"));
+        assert_eq!(
+            bring_needs(&mut fg, &rtx, "fg_multiplier").as_deref(),
+            Some("Also turned on: Reflex")
+        );
         assert_eq!(latency(&fg), LatencyMode::Reflex);
         assert_eq!(bring_needs(&mut fg, &rtx, "fg_multiplier"), None, "once");
         // FSR's frame generation runs without Reflex; off needs nothing; a player's Boost stays.
@@ -345,6 +423,23 @@ mod tests {
         }
         let mut other = cfg("fg_multiplier = \"2x\"\nlatency_mode = \"off\"");
         assert_eq!(bring_needs(&mut other, &rtx, "sharpening"), None);
+    }
+
+    #[test]
+    fn fixes_name_the_choice_the_way_the_settings_page_does() {
+        for (patch, expected) in [
+            (FixPatch::SetUpscaler(Upscaler::Fsr), "FSR"),
+            (FixPatch::SetUpscaler(Upscaler::Dlss), "DLSS"),
+            (FixPatch::SetUpscaler(Upscaler::Xess), "XeSS"),
+            (FixPatch::SetFgMultiplier(FgMultiplier::X2), "2×"),
+            (
+                FixPatch::SetLatencyMode(LatencyMode::ReflexBoost),
+                "Reflex Boost",
+            ),
+            (FixPatch::SetHdr(false), "Off"),
+        ] {
+            assert_eq!(fix_label(patch), expected);
+        }
     }
 
     #[test]
@@ -383,9 +478,18 @@ mod tests {
             let with_dll = rtx(arch, true);
             let bare = rtx(arch, false);
             for multiplier in [FgMultiplier::X2, FgMultiplier::X3, FgMultiplier::X4] {
-                let automatic = ask(FgBackend::Auto, multiplier, MfgUnlocker::Auto, reflex, &with_dll);
+                let automatic = ask(
+                    FgBackend::Auto,
+                    multiplier,
+                    MfgUnlocker::Auto,
+                    reflex,
+                    &with_dll,
+                );
                 assert_eq!(automatic.fg_backend, FgBackend::Fsr, "{arch:?}");
-                assert_eq!(automatic.mfg_unlocker.effective, "off", "{arch:?} {multiplier:?}");
+                assert_eq!(
+                    automatic.mfg_unlocker.effective, "off",
+                    "{arch:?} {multiplier:?}"
+                );
 
                 for (backend, unlocker) in [
                     (FgBackend::Auto, MfgUnlocker::On),
@@ -468,6 +572,54 @@ mod tests {
     }
 
     #[test]
+    fn clean_launch_outranks_every_proxy_override() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        crate::sm86_fg::fake_install(root);
+        let requested = [
+            ("LARP_SM86_FG", "1"),
+            ("LARP_SM86_FG_DLL", "custom/version.dll"),
+            ("LARP_MFG_UNLOCKER", "1"),
+            ("LARP_MFG_UNLOCKER_DLL", "custom/winmm.dll"),
+            ("LARP_NO_MODS", "0"),
+        ];
+        let host = Host {
+            gpu: discover::Hardware {
+                vendor: Some(0x10de),
+                gpu: Some("GeForce RTX 3080".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolve = |clean, spell: fn(&str) -> String, blank: bool| -> Result<_> {
+            let mut cfg = LmbConfig::default();
+            cfg.mods.clean_launch = clean;
+            cfg.overrides = requested
+                .iter()
+                .map(|(key, value)| {
+                    let value = if blank { "" } else { value };
+                    (spell(key), value.to_owned())
+                })
+                .collect();
+            let (vars, _) = v07_env(root, &cfg, &host)?;
+            Ok(requested.map(|(key, _)| vars.get(key).cloned()))
+        };
+        let on = Some("1".to_owned());
+        let off = Some("0".to_owned());
+        let modded = requested.map(|(_, value)| Some(value.to_owned()));
+        assert_eq!(resolve(false, str::to_owned, false)?, modded);
+        let clean = [off.clone(), None, off, None, on];
+        for spell in [str::to_owned, |key: &str| {
+            format!(" {} ", key.to_lowercase())
+        }] {
+            for blank in [false, true] {
+                assert_eq!(resolve(true, spell, blank)?, clean);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unknown_hags_uses_the_windows_build_default() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cfg = LmbConfig::default();
@@ -496,6 +648,8 @@ mod tests {
             "bin/mfg/winmm.dll",
             "bin/mfg/MFGUnlocker.dll",
             "bin/MFGUnlocker.dll",
+            "bin/winmm.dll",
+            "mods/MFGUnlocker.dll",
         ] {
             let file = dir.path().join(relative);
             fs::create_dir_all(file.parent().unwrap())?;
@@ -622,8 +776,6 @@ mod tests {
         assert_eq!(caps.gpu_vendor, GpuVendor::Nvidia);
         assert_eq!(caps.nvidia_arch, NvidiaArch::Turing20);
 
-        assert!(rtx_capable(&rtx20));
-
         for gpu in [
             "NVIDIA GeForce GTX 1650",
             "NVIDIA GeForce GTX 1660 Ti",
@@ -637,7 +789,6 @@ mod tests {
             let caps = system_caps(root, &gtx16, &cfg);
             assert_eq!(caps.gpu_vendor, GpuVendor::Nvidia, "{gpu}");
             assert_eq!(caps.nvidia_arch, NvidiaArch::Older, "{gpu}");
-            assert!(!rtx_capable(&gtx16), "{gpu}");
             let mut wants_rr = LmbConfig::default();
             wants_rr.edit_document(|doc| {
                 doc.set("graphics", "upscaler", "dlss");
