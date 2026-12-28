@@ -101,7 +101,7 @@ fn seek(a: &mut AppState, id: u32) -> Result<()> {
     }
     let on = match id {
         _ if (NAV + 1..=NAV + 6).contains(&id) => Page::Graphics,
-        GAME | STEAM | HOME_DLC_EDITION | HOME_DLC_PACK if a.page == Page::Home => Page::Tools,
+        GAME | STEAM if a.page == Page::Home => Page::Tools,
         BEER_RR | PRESET_USE if a.page == Page::Home => Page::Presets,
         _ if (PRESET_LIST..PRESET_LIST + 100).contains(&id) => Page::Presets,
         LOOK_PAGE | RAW_PAGE => Page::Graphics,

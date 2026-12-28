@@ -74,7 +74,6 @@ pub(crate) static ROWS: LazyLock<Vec<Row>> = LazyLock::new(|| {
         .chain(RAW_BLOCK_REGISTRY.iter().map(SearchHit::RawBlock))
         .map(Row::new)
         .collect();
-    place_after(&mut rows, "rr_raw", "ray_reconstruction");
     place_after(&mut rows, "fg_camera", "fg_multiplier");
     rows
 });
@@ -102,11 +101,25 @@ fn about(key: &str) -> &'static str {
         "ray_reconstruction" => {
             "DLSS Ray Reconstruction cleans up ray-traced lighting and reflections with NVIDIA's AI denoiser. Needs an RTX GPU and DLSS as the upscaler."
         }
-        "rr_raw" => {
-            "Sharper, cleaner ray-traced reflections: raw reflection rays go straight to DLSS Ray Reconstruction. Needs an NVIDIA RTX GPU; on AMD, Intel and GTX cards it stays inactive, also inside the PS5 Pro and High-End PC presets that ship with it. One click also turns on DLSS and Ray Reconstruction, and switches the legacy RR blend off."
+        "path_tracing" => {
+            "Experimental path-traced lighting. Lite traces indirect light with the stock sun shadows; Full adds bounced light and path-traced sun shadows. Needs DLSS Ray Reconstruction."
+        }
+        "standalone_rtao" => "Traces ambient occlusion without the rest of Path Tracing. Works with DLSS, DLAA, FSR and XeSS.",
+        "rt_distant_full" => "Traces far shadows at every pixel instead of every fourth one. Switches live.",
+        "sun_shadow_sharpness" => {
+            "Sharpness of sun shadow edges in percent (100 = stock; higher keeps palm and far shadows crisp; best with Sun shadow quality on Ultra)."
+        }
+        "compile_speed" => {
+            "Max uses all CPU cores. Max and High override low-RAM and Intel thread limits. Auto lets the engine choose."
+        }
+        "legacy_audio_clamp" => {
+            "Leave this off. If sound cuts out or crackles, turn it on to go back to the stock clamped 2-slot audio buffer on the next launch."
+        }
+        "overlay_style" => {
+            "Classic restores the original F10 settings menu with all parameters and multi-language support. Press M in it to open the compact panel. Modern is the current F10 menu."
         }
         "fg_camera" => {
-            "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
+            "Camera data sent to DLSS Frame Generation. Real is the default. Projection uses projection-only camera data."
         }
         "ds_ps5_feel" => {
             "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
@@ -135,7 +148,6 @@ impl Row {
                 let section = match def.tab {
                     Tab::Graphics if def.id == SettingId::StreamBudget => Section::PreLaunch,
                     Tab::Graphics => Section::Core,
-                    Tab::Experimental if def.id == SettingId::RrRaw => Section::Core,
                     Tab::DisplayHdr => Section::Display,
                     Tab::Controls => Section::Controls,
                     Tab::OverlayHud => Section::Overlay,
@@ -197,7 +209,7 @@ impl Row {
         match self.section {
             Section::Core => match k {
                 "profile" => ("Everything at once", 0),
-                "ray_reconstruction" | "rr_mode" | "rt_ultra" | "rr_raw" => ("Ray tracing", 2),
+                "ray_reconstruction" | "rr_mode" | "rt_ultra" => ("Ray tracing", 2),
                 "motion_blur" | "motion_blur_scale" | "motion_blur_limit" | "depth_of_field" | "vignette" | "aim_vignette" | "heatwave" => ("Camera", 5),
                 "soft_shadows" | "directional_shadow_quality" | "local_shadow_quality" | "volumetrics_quality" | "reflection_quality" => ("Shadows and light", 4),
                 "card_budget" | "scaling_mode" | "taa" | "gamma" => ("Engine", 6),
@@ -230,23 +242,16 @@ impl Row {
     /// What else turning it on turns on (`frontier::bring_needs`, `beer_rr::enable`).
     pub(crate) fn also(self) -> &'static str {
         match self.key {
-            "rr_raw" => "Also turns on DLSS and Ray Reconstruction.",
             "ray_reconstruction" | "dlss_nr" => "Also turns on DLSS.",
             "fg_multiplier" => "DLSS frame generation also turns on Reflex.",
             _ => "",
         }
     }
 
+    /// RTX 30 frame generation (Larp More Better 0.9) needs its own download, which this launcher
+    /// does not install yet: its rows stay out of the list.
     pub(crate) fn listed(self) -> bool {
-        self.key != "rr_rt_blend"
-    }
-
-    pub(crate) fn grants_addon(self) -> bool {
-        matches!(
-            self.source,
-            SearchHit::Setting(def)
-                if matches!(def.id, SettingId::ExtraEdition | SettingId::ExtraPack)
-        )
+        !matches!(self.key, "rr_rt_blend" | "sm86_fg" | "sm86_fg_engine" | "sm86_fg_hud")
     }
 
     pub(crate) fn location(self) -> (&'static str, &'static str) {
@@ -293,7 +298,6 @@ impl Row {
 
     pub(crate) fn accepts(self, raw: &str) -> bool {
         match self.source {
-            SearchHit::Setting(def) if def.id == SettingId::ExtraIds => valid_extra_ids(raw),
             SearchHit::Setting(def) => def.accepts(raw),
             SearchHit::RawBlock(raw_def) => raw == "default" || raw_def.accepts(raw),
         }
@@ -311,13 +315,6 @@ impl Row {
         let (section, key) = self.location();
         cfg.edit_document(|doc| {
             let value = match self.source {
-                SearchHit::Setting(def) if def.id == SettingId::ExtraIds => LmbValue::Array(
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .map(LmbValue::from)
-                        .collect(),
-                ),
                 SearchHit::RawBlock(_) if raw == "default" => {
                     doc.remove(section, key);
                     return;
@@ -376,9 +373,8 @@ impl Row {
         }
         match raw {
             "vanilla" | "game" if self.key == "hdr_tonemap" => "Vanilla (Game)".into(),
-            "projection" if self.key == "fg_camera" => "Projection (Default)".into(),
-            "synced" if self.key == "fg_camera" => "Synced (GPU)".into(),
-            "real" if self.key == "fg_camera" => "Real (CPU)".into(),
+            "projection" if self.key == "fg_camera" => "Projection".into(),
+            "real" if self.key == "fg_camera" => "Real (Default)".into(),
             "renodrt" => "RenoDRT".into(),
             "renodx" => "RenoDX".into(),
             "psychov" => "PsychoV".into(),
@@ -407,14 +403,6 @@ impl Row {
                 .join(" "),
         }
     }
-}
-
-pub(crate) fn valid_extra_ids(text: &str) -> bool {
-    text.trim().is_empty()
-        || text.split(',').all(|id| {
-            let id = id.trim();
-            (4..=20).contains(&id.len()) && id.bytes().all(|ch| ch.is_ascii_alphanumeric())
-        })
 }
 
 pub(crate) fn index(key: &str) -> usize {

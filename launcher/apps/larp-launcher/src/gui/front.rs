@@ -302,7 +302,7 @@ impl AppState {
         let own = beer_rr::in_preset(&self.presets[i]);
         say(p, if own { "Part of it" } else { "Also turned on" }, r.x + 20., line, 15.5, SUB);
         let mut left = r.x + 146.;
-        for t in ["DLSS", "Ray Reconstruction", "Raw reflections"] {
+        for t in ["DLSS", "Ray Reconstruction"] {
             icon(p, Icon::Check, left, line - 5., GREEN);
             strong(p, t, left + 14., line, 15.5, WHITE);
             left += 14. + p.measure(t, tx(15.5, true), false) + 26.;

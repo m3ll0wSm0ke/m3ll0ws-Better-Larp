@@ -37,7 +37,8 @@ pub enum ToastKind {
     AlsoOn(SettingId),
     Undone,
     SettingSaved(SettingId, When),
-    BeerRrEnabled,
+    FgCameraWarning,
+    StorageWarning,
     ApplyFailed(SettingId),
     SaveFailed(SettingId),
     BundleCapturing,
@@ -66,6 +67,7 @@ pub enum LockReason {
     Override,
     Benchmark,
     Launch,
+    Unavailable,
 }
 
 impl LockReason {
@@ -74,6 +76,7 @@ impl LockReason {
             Self::Override => "Overridden by [overrides]",
             Self::Benchmark => "Locked by benchmark",
             Self::Launch => "Locked by launch flag",
+            Self::Unavailable => "Not available on this PC",
         }
     }
 }
@@ -153,6 +156,16 @@ pub trait OverlayHost {
 
     /// How the bundle last asked for ended, once it has; `None` while it is still being made.
     fn poll_bundle_toast(&mut self) -> Option<BundleNotice> {
+        None
+    }
+
+    /// Why the saved choice of `id` is not what runs right now.
+    fn held_reason(&self, _id: SettingId) -> Option<&'static str> {
+        None
+    }
+
+    /// The ray-tracing structure tier the title runs with right now, where it can be read back.
+    fn running_bvh_tier(&self) -> Option<&'static str> {
         None
     }
 

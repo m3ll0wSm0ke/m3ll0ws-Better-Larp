@@ -20,9 +20,9 @@ pub fn override_names(def: &SettingDef) -> impl Iterator<Item = &str> {
         SoftShadows => &["LARP_SOFT_SHADOWS_LOW"],
         Monitor => &["LARP_MONITOR"],
         Movies => &["LARP_MOVIES"],
-        ExtraEdition | ExtraPack | ExtraIds => &["LARP_OWNED"],
         LowMemory => &["LARP_LOW_MEMORY"],
         PrewarmTier => &["LARP_PREWARM_TIER"],
+        CompileSpeed => &["LARP_PIPELINE_WORKERS"],
         VramLimit => &["LARP_VRAM_LIMIT"],
         ShaderReplace => &["LARP_SHADER_REPLACE"],
         UiHalf => &["LARP_UI_HALF"],
@@ -101,12 +101,18 @@ pub fn system_caps(root: &Path, hw: &discover::Hardware, cfg: &LmbConfig) -> Sys
             crate::nvidia::open_nr(root)
                 .filter(|file| hw.arch_name() != "blackwell" && crate::nvidia::is_open_nr(file))
         });
-    let dlls = pipeline::probe_install_dlls_with_overrides(
+    let xess_override = override_path(root, &cfg.overrides, "LARP_XESS_PATH");
+    let mut dlls = pipeline::probe_install_dlls_with_overrides(
         &root.join("bin"),
         streamline_override.as_deref(),
         dlss_override.as_deref(),
         nr_override.as_deref(),
+        xess_override.as_deref(),
     );
+    // RTX 30 frame generation from a DLL named by hand (the launcher installs none).
+    if let Some(dll) = override_path(root, &cfg.overrides, "LARP_SM86_FG_DLL") {
+        dlls.has_sm86_fg_dll = dll.is_file();
+    }
     pipeline::normalize_caps(&RawHardwareProbe {
         vendor_id: hw.vendor,
         nvidia_arch: rtx_arch(hw),
@@ -160,19 +166,6 @@ pub(super) fn bootstrap_mfg_unlocker(
             vars.insert("LARP_FG_BACKEND".into(), "streamline".into());
         }
     }
-}
-
-pub fn beer_rr_requested(doc: &LmbDoc) -> bool {
-    doc.get("graphics", "rr_raw")
-        .and_then(|value| value.as_bool())
-        == Some(true)
-}
-
-/// True when Beer RR is requested and DLSS Ray Reconstruction resolved on for this hardware.
-pub fn beer_rr_active(doc: &LmbDoc, effective: &EffectivePipeline) -> bool {
-    beer_rr_requested(doc)
-        && effective.upscaler.effective == "dlss"
-        && effective.ray_reconstruction.effective == "on"
 }
 
 pub fn pipeline_features(
@@ -247,6 +240,7 @@ fn fix_setting(patch: FixPatch) -> SettingId {
         FixPatch::SetFgBackend(_) => FgBackend,
         FixPatch::SetFgMultiplier(_) => FgMultiplier,
         FixPatch::SetMfgUnlocker(_) => MfgUnlocker,
+        FixPatch::SetSm86Fg(_) => Sm86Fg,
         FixPatch::SetLatencyMode(_) => LatencyMode,
         FixPatch::SetDlssNr(_) => DlssNr,
         FixPatch::SetHdr(_) => Hdr,
@@ -260,7 +254,10 @@ fn fix_value(patch: FixPatch) -> &'static str {
         FixPatch::SetFgMultiplier(v) => v.as_str(),
         FixPatch::SetMfgUnlocker(v) => v.as_str(),
         FixPatch::SetLatencyMode(v) => v.as_str(),
-        FixPatch::SetRayReconstruction(v) | FixPatch::SetDlssNr(v) | FixPatch::SetHdr(v) => {
+        FixPatch::SetRayReconstruction(v)
+        | FixPatch::SetSm86Fg(v)
+        | FixPatch::SetDlssNr(v)
+        | FixPatch::SetHdr(v) => {
             if v {
                 "on"
             } else {
@@ -301,6 +298,7 @@ pub(super) fn apply_pipeline_fix(cfg: &mut LmbConfig, patch: FixPatch) {
             FixPatch::SetFgBackend(_) => intent.fg_backend.as_str(),
             FixPatch::SetFgMultiplier(_) => intent.fg_multiplier.as_str(),
             FixPatch::SetMfgUnlocker(_) => intent.mfg_unlocker.as_str(),
+            FixPatch::SetSm86Fg(_) => switch(intent.sm86_fg),
             FixPatch::SetLatencyMode(_) => intent.latency_mode.as_str(),
             FixPatch::SetDlssNr(_) => switch(intent.dlss_nr),
             FixPatch::SetHdr(_) => switch(intent.hdr),
@@ -360,6 +358,7 @@ mod tests {
             has_streamline_dll: true,
             has_dlssg_dll: true,
             has_mfg_unlocker_dll,
+            has_sm86_fg_dll: false,
             has_xess_fg_dll: true,
             has_dlss5_fp8: true,
             has_dlss5_fp16: true,
@@ -383,14 +382,21 @@ mod tests {
         for arch in [NvidiaArch::Ampere30, NvidiaArch::Turing20] {
             let with_dll = rtx(arch, true);
             let bare = rtx(arch, false);
-            for backend in [FgBackend::Auto, FgBackend::DlssStreamline] {
-                for multiplier in [FgMultiplier::X2, FgMultiplier::X3, FgMultiplier::X4] {
-                    let on = ask(backend, multiplier, MfgUnlocker::Auto, reflex, &with_dll);
+            for multiplier in [FgMultiplier::X2, FgMultiplier::X3, FgMultiplier::X4] {
+                let automatic = ask(FgBackend::Auto, multiplier, MfgUnlocker::Auto, reflex, &with_dll);
+                assert_eq!(automatic.fg_backend, FgBackend::Fsr, "{arch:?}");
+                assert_eq!(automatic.mfg_unlocker.effective, "off", "{arch:?} {multiplier:?}");
+
+                for (backend, unlocker) in [
+                    (FgBackend::Auto, MfgUnlocker::On),
+                    (FgBackend::DlssStreamline, MfgUnlocker::Auto),
+                ] {
+                    let on = ask(backend, multiplier, unlocker, reflex, &with_dll);
                     assert_eq!(on.fg_backend, FgBackend::DlssStreamline, "{arch:?}");
                     assert_eq!(on.fg_multiplier, multiplier, "{arch:?}");
                     assert_eq!(
                         on.mfg_unlocker.effective, "on",
-                        "{arch:?} {backend:?} {multiplier:?}"
+                        "{arch:?} {backend:?} {unlocker:?} {multiplier:?}"
                     );
                 }
             }
@@ -636,12 +642,10 @@ mod tests {
             wants_rr.edit_document(|doc| {
                 doc.set("graphics", "upscaler", "dlss");
                 doc.set("graphics", "ray_reconstruction", LmbValue::Bool(true));
-                doc.set("graphics", "rr_raw", LmbValue::Bool(true));
             });
             let effective = effective_pipeline(root, &wants_rr, &gtx16);
             assert_ne!(effective.upscaler.effective, "dlss", "{gpu}");
             assert_ne!(effective.ray_reconstruction.effective, "on", "{gpu}");
-            assert!(!beer_rr_active(&wants_rr.document(), &effective), "{gpu}");
         }
 
         // Non-NVIDIA zeroes nvidia_arch to None.

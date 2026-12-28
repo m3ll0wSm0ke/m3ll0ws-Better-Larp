@@ -1638,7 +1638,7 @@ pub(crate) fn verify_for_launch_with_options(root: &Path, force_v3: bool) -> Res
     };
     let compat = legacy::check_engine_version(&version_info.version);
     let is_v07 = match compat {
-        EngineCompat::V08(_) | EngineCompat::V07(_) => true,
+        EngineCompat::V09(_) | EngineCompat::V08(_) | EngineCompat::V07(_) => true,
         EngineCompat::V06Legacy(_) => false,
         EngineCompat::Unsupported(_) if allow_custom => {
             custom_binary_bypass = true;
@@ -1696,7 +1696,7 @@ pub fn verify_signed(root: &Path, pin: &[u8; 32]) -> Result<Release> {
         &["run-v1"],
     )?;
     let is_v07 = match legacy::check_engine_version(&m.release) {
-        EngineCompat::V08(_) | EngineCompat::V07(_) => true,
+        EngineCompat::V09(_) | EngineCompat::V08(_) | EngineCompat::V07(_) => true,
         EngineCompat::V06Legacy(_) => false,
         EngineCompat::Unsupported(_) => bail!("{}", legacy::REQUIREMENT),
     };
@@ -2060,7 +2060,7 @@ mod tests {
             );
             assert!(verify_for_launch_with_options(d.path(), false)?.is_v07);
         }
-        for version in ["v0.9.0", "v0.10.0", "v0.5.0"] {
+        for version in ["v0.10.0", "v0.5.0"] {
             let d = tempfile::tempdir()?;
             fs::create_dir(d.path().join("bin"))?;
             fs::write(

@@ -3,7 +3,7 @@
 use super::*;
 use larp_settings::{
     lmb_config::{
-        ADDON_EXTRA_EDITION, ADDON_EXTRA_PACK, CANONICAL_GAME_KEYS, LmbConfig, TomlValue,
+        CANONICAL_GAME_KEYS, LmbConfig, TomlValue, is_retired_ownership_override,
     },
     store::Ini,
 };
@@ -86,11 +86,9 @@ pub fn is_dead_option_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     DEAD_OPTION_KEYS.contains(&lower.as_str())
         || lower == "_console"
-        || (lower.starts_with("dlc_")
-            && !matches!(
-                lower.as_str(),
-                "dlc_ultimate_edition" | "dlc_vice_city_pack"
-            ))
+        // Add-on ownership is retired (Larp More Better 0.9): its old switches are dropped.
+        || lower.starts_with("dlc_")
+        || lower == "owned_addons"
         || (lower.starts_with("launcher_")
             && !matches!(
                 lower.as_str(),
@@ -617,11 +615,12 @@ fn migrate_from_legacy_locked(
                         if m == "off" {
                             report.movies_off_warning = true;
                             report.warnings.push(
-                                "Migrated movies = off from options.ini; note this breaks in-game TVs (recommend movies = intro)."
+                                "Migrated movies = off from options.ini; it now skips only the startup intro."
                                     .into(),
                             );
                         }
-                        cfg.graphics.movies = m;
+                        // Larp More Better 0.9.1: Off skips only the intro, so intro is saved as off.
+                        cfg.graphics.movies = if m == "intro" { "off".into() } else { m };
                         report.migrated_keys.push("graphics.movies".into());
                     }
                 }
@@ -788,21 +787,6 @@ fn migrate_from_legacy_locked(
                         report.migrated_keys.push("controls.ds_lightbar".into());
                     }
                 }
-                "owned_addons" => {
-                    frontier::grant_addons(&mut cfg, v);
-                    report.migrated_keys.push("addons".into());
-                }
-                "dlc_ultimate_edition" | "dlc_vice_city_pack" => {
-                    if parse_bool_str(v) == Some(true) {
-                        let addon = if k == "dlc_ultimate_edition" {
-                            ADDON_EXTRA_EDITION
-                        } else {
-                            ADDON_EXTRA_PACK
-                        };
-                        frontier::grant_addons(&mut cfg, addon);
-                        report.migrated_keys.push("addons".into());
-                    }
-                }
                 "frame_rate" => {
                     if let Ok(n) = v.parse::<u32>() {
                         cfg.display.frame_rate = n;
@@ -835,9 +819,8 @@ fn migrate_from_legacy_locked(
             if k == "LARP_CACHE_DIR" && !v.is_empty() {
                 cfg.meta.cache_dir = v;
                 report.migrated_keys.push("meta.cache_dir".into());
-            } else if k == frontier::OWNED_OVERRIDE {
-                frontier::grant_addons(&mut cfg, &v);
-                report.migrated_keys.push("addons".into());
+            } else if is_retired_ownership_override(&k) {
+                report.dropped_dead_keys += 1;
             } else {
                 cfg.overrides.insert(k.clone(), v);
                 report.migrated_keys.push(format!("overrides.{k}"));
@@ -1313,83 +1296,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_dlc_switches_and_env_owned_ids_migrate_into_addons() -> Result<()> {
-        for live in ["dlc_ultimate_edition", "DLC_Vice_City_Pack"] {
-            assert!(!is_dead_option_key(live), "{live}");
-        }
-        for dead in ["dlc_old", "dlc_", "dlc_vice_city_pack_2"] {
+    fn legacy_dlc_switches_and_env_owned_ids_are_dropped() -> Result<()> {
+        for dead in ["dlc_ultimate_edition", "DLC_Vice_City_Pack", "dlc_old", "dlc_", "owned_addons"] {
             assert!(is_dead_option_key(dead), "{dead}");
         }
-        for (options, env, edition, pack, extras) in [
-            (
-                "owned_addons = none\ndlc_vice_city_pack = on\n",
-                "LARP_CUSTOM_FLAG = hello\n",
-                false,
-                true,
-                vec![],
-            ),
-            (
-                "owned_addons = none\ndlc_ultimate_edition = on\ndlc_vice_city_pack = off\n",
-                "",
-                true,
-                false,
-                vec![],
-            ),
-            (
-                "dlc_vice_city_pack = on\n",
-                "LARP_OWNED = 9pn4llbr8rch, custom77\nLARP_CUSTOM_FLAG = hello\n",
-                true,
-                true,
-                vec!["CUSTOM77"],
-            ),
-            (
-                "owned_addons = 9PLVSSH8849X\n",
-                "LARP_OWNED =\n",
-                false,
-                true,
-                vec![],
-            ),
-            (
-                "dlc_ultimate_edition = off\ndlc_vice_city_pack = 0\n",
-                "larp_owned = \"9PLVSSH8849X\"\n",
-                false,
-                true,
-                vec![],
-            ),
+        for (options, env) in [
+            ("owned_addons = none\ndlc_vice_city_pack = on\n", "LARP_CUSTOM_FLAG = hello\n"),
+            ("dlc_vice_city_pack = on\n", "LARP_OWNED = 9pn4llbr8rch, custom77\nLARP_CUSTOM_FLAG = hello\n"),
+            ("owned_addons = 9PLVSSH8849X\n", "larp_owned = \"9PLVSSH8849X\"\n"),
         ] {
             let d = tempfile::tempdir()?;
             let root = d.path();
             fs::write(root.join("options.ini"), options)?;
-            if !env.is_empty() {
-                fs::write(root.join("env.ini"), env)?;
-            }
+            fs::write(root.join("env.ini"), env)?;
             let (cfg, report) = migrate_from_legacy(root, false)?;
             let case = format!("options={options:?} env={env:?}");
-            assert_eq!(cfg.addons.extra_edition, edition, "{case}");
-            assert_eq!(cfg.addons.extra_pack, pack, "{case}");
-            assert_eq!(cfg.addons.extra_ids, extras, "{case}");
-            assert!(frontier::owned_override(&cfg).is_none(), "{case}");
-            assert!(
-                !cfg.overrides
-                    .keys()
-                    .any(|key| key.eq_ignore_ascii_case("LARP_OWNED")),
-                "{case}"
-            );
+            assert!(!cfg.overrides.keys().any(|key| key.eq_ignore_ascii_case("LARP_OWNED")), "{case}");
+            assert!(!report.migrated_keys.iter().any(|k| k == "addons"), "{case}");
             assert_eq!(
                 cfg.overrides.get("LARP_CUSTOM_FLAG").map(String::as_str),
                 env.contains("LARP_CUSTOM_FLAG").then_some("hello"),
                 "{case}"
             );
-            assert!(report.migrated_keys.iter().any(|k| k == "addons"), "{case}");
-            let mut owned = Vec::new();
-            if edition {
-                owned.push(ADDON_EXTRA_EDITION.to_owned());
-            }
-            if pack {
-                owned.push(ADDON_EXTRA_PACK.to_owned());
-            }
-            owned.extend(extras.iter().map(|id| id.to_string()));
-            assert_eq!(cfg.owned_addon_ids(), owned, "{case}");
         }
         Ok(())
     }
@@ -1485,8 +1413,6 @@ dlc_old = 1
         assert!(!cfg.controls.ds_police_radio);
         assert!(cfg.controls.keyboard_driving);
         assert_eq!(cfg.controls.bindings["Y"], "F");
-        assert!(cfg.addons.extra_edition);
-        assert_eq!(cfg.addons.extra_ids, vec!["CUSTOM99"]);
         assert_eq!(cfg.overrides["LARP_CUSTOM_FLAG"], "hello");
 
         // Saves must be 100% untouched!

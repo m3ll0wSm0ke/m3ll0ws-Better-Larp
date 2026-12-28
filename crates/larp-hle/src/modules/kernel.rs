@@ -240,6 +240,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     super::gameinput::shutdown();
     larp_gpu::nr::closing();
     let _ = larp_gpu::shader_cache::flush_timeout(larp_gpu::shader_cache::EXIT_FLUSH_TIMEOUT);
+    #[cfg(feature = "runtime-shader-compiler")]
     larp_gpu::nvtex_store::shutdown();
     super::lifecycle::report_exit();
     larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
@@ -331,6 +332,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
         super::xgamesave::drain_on_exit();
+        #[cfg(feature = "runtime-shader-compiler")]
         larp_gpu::nvtex_store::shutdown();
         super::lifecycle::report_exit();
         larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);

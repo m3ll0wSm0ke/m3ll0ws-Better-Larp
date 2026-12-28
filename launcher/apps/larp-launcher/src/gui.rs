@@ -7,7 +7,7 @@ use larp_launcher::{
 };
 use larp_settings::{
     legacy,
-    lmb_config::{ADDON_EXTRA_EDITION, ADDON_EXTRA_PACK, LmbConfig},
+    lmb_config::LmbConfig,
 };
 use larp_settings_core::{
     pipeline::EffectivePipeline,
@@ -183,8 +183,6 @@ const PRESET_IMPORT: u32 = 2046;
 const PRESET_EXPORT: u32 = 2047;
 const ALLOW_CUSTOM_EXE: u32 = 2048;
 const CACHE_PORTABLE: u32 = 2049;
-const HOME_DLC_EDITION: u32 = 2050;
-const HOME_DLC_PACK: u32 = 2051;
 const LARGE_PAGES: u32 = 2052;
 const POWER_SETTINGS: u32 = 2054;
 const BEER_RR: u32 = 2055;
@@ -1678,7 +1676,6 @@ impl AppState {
         match key {
             "fg_backend" => &["fg"],
             "latency_mode" => &["latency_mode", "frame_warp"],
-            "movies" => &["movies.off"],
             "shader_replace" => &["shader_replace.missing"],
             "tree_tessellation" => &["graphics.tree_tessellation"],
             "rt_gi_ultra" => &["rt_gi_ultra"],
@@ -1705,8 +1702,6 @@ impl AppState {
     fn row_badge(&self, i: usize) -> Option<&'static str> {
         if self.overridden(i) {
             Some("Overridden by [overrides]")
-        } else if ROWS[i].key == "rr_raw" && self.beer_rr_inactive() {
-            Some(beer_rr::INACTIVE)
         } else {
             None
         }
@@ -1733,50 +1728,11 @@ impl AppState {
         }
         Ok(())
     }
-    pub(crate) fn home_dlc_owned(&self, chip: u32) -> bool {
-        let addon = if chip == HOME_DLC_EDITION {
-            ADDON_EXTRA_EDITION
-        } else {
-            ADDON_EXTRA_PACK
-        };
-        frontier::addon_owned(&self.cfg, addon)
-    }
-    fn toggle_home_dlc(&mut self, chip: u32) -> Result<()> {
-        let next = !self.home_dlc_owned(chip);
-        let name = if chip == HOME_DLC_EDITION {
-            "Extra edition"
-        } else {
-            "Extra pack"
-        };
-        let state = if next { "enabled" } else { "disabled" };
-        let overridden = frontier::owned_override(&self.cfg).is_some();
-        let note = if overridden {
-            format!(
-                "{name} DLC {state} · removed the {} override that was blocking your DLC choices",
-                frontier::OWNED_OVERRIDE
-            )
-        } else {
-            format!("{name} DLC {state}")
-        };
-        self.save_now(&note, |c| {
-            frontier::reconcile_addons(c);
-            if chip == HOME_DLC_EDITION {
-                c.addons.extra_edition = next;
-            } else {
-                c.addons.extra_pack = next;
-            }
-            Ok(())
-        })
-    }
-    fn beer_rr_inactive(&self) -> bool {
-        frontier::beer_rr_requested(&self.settings)
-            && !frontier::beer_rr_active(&self.settings, &self.pipeline)
-    }
     fn beer_rr_offered(&self) -> bool {
         frontier::rtx_capable(&self.hw)
     }
     fn enable_beer_rr(&mut self) -> Result<()> {
-        ensure!(self.enabled(rows::index("rr_raw")), "Setting unavailable");
+        ensure!(self.enabled(rows::index("ray_reconstruction")), "Setting unavailable");
         ensure!(
             self.hw.vendor.is_none() || self.beer_rr_offered(),
             beer_rr::NEEDS_RTX
@@ -1801,7 +1757,7 @@ impl AppState {
                 let preset = self.presets[i].clone();
                 self.edit("Better ray tracing off", |cfg| cfg.edit_document(|doc| beer_rr::as_preset(doc, &preset)))
             }
-            None => self.set_row(rows::index("rr_raw"), "off"),
+            None => self.set_row(rows::index("ray_reconstruction"), "off"),
         }
     }
     pub(crate) fn items(&self) -> Vec<Item> {
@@ -1912,14 +1868,8 @@ impl AppState {
     fn set_row(&mut self, i: usize, v: &str) -> Result<()> {
         let row = ROWS[i];
         ensure!(self.enabled(i) && row.accepts(v), "Setting unavailable");
-        if row.key == "rr_raw" && v == "on" {
-            return self.enable_beer_rr();
-        }
         let note = format!("{} · {}", row.title, row.label(v));
         self.edit(&note, |cfg| {
-            if row.grants_addon() {
-                frontier::canonicalize_addons(cfg);
-            }
             row.set(cfg, v)
         })?;
         let caps = frontier::system_caps(&self.root, &self.hw, &self.cfg);
@@ -3833,9 +3783,6 @@ impl AppState {
                 self.switch_version(entry)?;
             }
             OVERLAY_PAGE => self.goto(Overlay),
-            HOME_DLC_EDITION | HOME_DLC_PACK if self.writable() => {
-                self.toggle_home_dlc(id)?
-            }
             MFG_DOWNLOAD => self.download_mfg_unlocker(Arc::new(updater::WinHttpClient), |net| mfg_unlocker::RELEASE.download(net))?,
             MFG_INSTALL => {
                 ensure!(!self.busy(), "Wait for the current operation");

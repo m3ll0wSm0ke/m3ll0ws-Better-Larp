@@ -7,13 +7,13 @@ use larp_settings::{
     Value,
     conflicts::solve_mode,
     legacy::{self, Legacy},
-    lmb_config::{ADDON_EXTRA_EDITION, ADDON_EXTRA_PACK, LmbConfig},
+    lmb_config::LmbConfig,
     resolve::{Layers, resolve},
     store::Ini,
 };
 pub use pipeline::bring_needs;
 pub use pipeline::{
-    beer_rr_active, beer_rr_requested, effective_pipeline, override_for, pipeline_features,
+    effective_pipeline, override_for, pipeline_features,
     pipeline_intent, rtx_capable, system_caps,
 };
 use std::{
@@ -869,7 +869,6 @@ pub enum GuardrailSeverity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuardrailFixAction {
     Pipeline(larp_settings_core::pipeline::FixPatch),
-    SetMovies(String),
     SetShaderReplace(String),
     DisableTreeTessellation,
     DisableRtGiUltra,
@@ -894,9 +893,6 @@ pub struct Guardrail {
 pub fn apply_guardrail_fix(cfg: &mut LmbConfig, action: &GuardrailFixAction) {
     match action {
         GuardrailFixAction::Pipeline(patch) => pipeline::apply_pipeline_fix(cfg, *patch),
-        GuardrailFixAction::SetMovies(v) => {
-            cfg.graphics.movies = v.clone();
-        }
         GuardrailFixAction::SetShaderReplace(v) => {
             cfg.graphics.shader_replace = v.clone();
         }
@@ -989,20 +985,6 @@ pub fn guardrails_for_pipeline(
         });
     }
 
-    // movies = off warning (breaks in-game TVs)
-    if cfg.graphics.movies == "off" {
-        out.push(Guardrail {
-            id: "movies.off".into(),
-            severity: GuardrailSeverity::Warning,
-            title: "Movies = Off breaks in-game TVs".into(),
-            detail: "Turning off all movies causes black or silent in-game television screens. Use 'intro' to skip only startup logos.".into(),
-            fixes: vec![GuardrailFix {
-                label: "Set Movies to Skip Intro Only".into(),
-                action: GuardrailFixAction::SetMovies("intro".into()),
-            }],
-        });
-    }
-
     // 6. shader_replace = on with missing/empty bin/shader-replace
     if cfg.graphics.shader_replace == "on" && !holds_dxil(&root.join("bin/shader-replace")) {
         out.push(Guardrail {
@@ -1068,62 +1050,6 @@ pub fn guardrails_for_pipeline(
     }
 
     out
-}
-
-pub const OWNED_OVERRIDE: &str = "LARP_OWNED";
-
-fn addon_ids(list: &str) -> impl Iterator<Item = String> + '_ {
-    list.split(',')
-        .map(|id| id.trim().to_ascii_uppercase())
-        .filter(|id| !id.is_empty() && id != "NONE")
-}
-
-pub fn grant_addons(cfg: &mut LmbConfig, list: &str) {
-    for id in addon_ids(list) {
-        if id == ADDON_EXTRA_EDITION {
-            cfg.addons.extra_edition = true;
-        } else if id == ADDON_EXTRA_PACK {
-            cfg.addons.extra_pack = true;
-        } else if !cfg.addons.extra_ids.contains(&id) {
-            cfg.addons.extra_ids.push(id);
-        }
-    }
-}
-
-fn names_owned_override(key: &str) -> bool {
-    key.trim().eq_ignore_ascii_case(OWNED_OVERRIDE)
-}
-
-pub fn owned_override(cfg: &LmbConfig) -> Option<&str> {
-    cfg.overrides
-        .iter()
-        .filter(|(key, _)| names_owned_override(key))
-        .last()
-        .map(|(_, list)| list.as_str())
-}
-
-pub fn addon_owned(cfg: &LmbConfig, addon: &str) -> bool {
-    match owned_override(cfg) {
-        Some(list) => addon_ids(list).any(|id| id == addon),
-        None => cfg.owned_addon_ids().iter().any(|id| id == addon),
-    }
-}
-
-pub fn canonicalize_addons(cfg: &mut LmbConfig) {
-    for listed in std::mem::take(&mut cfg.addons.extra_ids) {
-        grant_addons(cfg, &listed);
-    }
-}
-
-pub fn reconcile_addons(cfg: &mut LmbConfig) {
-    canonicalize_addons(cfg);
-    let Some(list) = owned_override(cfg).map(str::to_owned) else {
-        return;
-    };
-    cfg.addons.extra_edition = false;
-    cfg.addons.extra_pack = false;
-    grant_addons(cfg, &list);
-    cfg.overrides.retain(|key, _| !names_owned_override(key));
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,14 +1877,7 @@ pub fn v07_env(root: &Path, cfg: &LmbConfig, host: &Host) -> Result<(Map<String>
             "1".into(),
         );
     }
-    let doc = cfg.document();
     let effective = effective_pipeline(root, cfg, &host.gpu);
-    if beer_rr_requested(&doc) {
-        out.insert("LARP_RR_RT_BLEND".into(), "off".into());
-        if !beer_rr_active(&doc, &effective) {
-            out.insert("LARP_RR_RAW".into(), "0".into());
-        }
-    }
     // DLSS 5 Neural Rendering: warnings only (never sets locking LARP_DLSS_NR)
     let mut nr_warnings: Vec<String> = Vec::new();
     if cfg.graphics.dlss_nr {
@@ -2217,16 +2136,6 @@ pub fn scoped_env(
     {
         out.entry("LARP_RT_GI_ULTRA".into())
             .or_insert_with(|| "1".into());
-    }
-    let mut ids = vec![];
-    for id in val("owned_addons").split(',') {
-        let id = id.trim().to_ascii_uppercase();
-        if !id.is_empty() && id != "NONE" && !ids.contains(&id) {
-            ids.push(id)
-        }
-    }
-    if !ids.is_empty() {
-        out.entry("LARP_OWNED".into()).or_insert(ids.join(","));
     }
     for (k, v) in env {
         if !l.catalog.settings.iter().any(|s| s.env.as_ref() == Some(k)) {
@@ -3788,39 +3697,6 @@ mod tests {
     }
 
     #[test]
-    fn reconciling_addons_moves_built_in_ids_out_of_extra_ids() {
-        let mut cfg = LmbConfig::default();
-        cfg.addons.extra_ids = vec![
-            "9plvssh8849x, custom77".into(),
-            "CUSTOM77".into(),
-            "none".into(),
-            "9PN4LLBR8RCH".into(),
-        ];
-        canonicalize_addons(&mut cfg);
-        assert!(cfg.addons.extra_edition && cfg.addons.extra_pack);
-        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
-
-        let mut cfg = LmbConfig::default();
-        cfg.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
-        cfg.overrides
-            .insert("larp_owned".into(), "9PN4LLBR8RCH".into());
-        cfg.overrides.insert("LARP_KEEP".into(), "1".into());
-        assert!(!addon_owned(&cfg, ADDON_EXTRA_PACK));
-        reconcile_addons(&mut cfg);
-        assert!(cfg.addons.extra_edition && !cfg.addons.extra_pack);
-        assert!(!addon_owned(&cfg, ADDON_EXTRA_PACK));
-        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
-        assert_eq!(cfg.overrides.keys().collect::<Vec<_>>(), ["LARP_KEEP"]);
-
-        let mut cfg = LmbConfig::default();
-        cfg.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
-        reconcile_addons(&mut cfg);
-        assert!(cfg.addons.extra_pack && !cfg.addons.extra_edition);
-        assert_eq!(cfg.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
-        assert_eq!(cfg.addons.extra_ids, ["CUSTOM77"]);
-    }
-
-    #[test]
     fn a_custom_cache_folder_gets_no_catalog_copied_beside_it() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
@@ -3977,7 +3853,7 @@ fn v07_keeps_xess_fg_and_dlss_nr_in_the_config() -> Result<()> {
 }
 
 #[test]
-fn v07_env_exports_bootstrap_paths_beer_rr_guards_and_explicit_overrides_only() -> Result<()> {
+fn v07_env_exports_bootstrap_paths_and_explicit_overrides_only() -> Result<()> {
     use larp_settings_core::{
         registry::{Kind, REGISTRY},
         toml::LmbDoc,
@@ -3999,22 +3875,10 @@ fn v07_env_exports_bootstrap_paths_beer_rr_guards_and_explicit_overrides_only() 
         doc.set(def.section, def.key, value);
     }
     doc.set("display", "monitor", "2");
-    doc.set("addons", "extra_ids", "ABCD1234");
     let mut cfg = LmbConfig::from_document(doc);
     let mut host = Host::default();
     host.gpu.refresh = Some(144);
     host.inherited.insert("LARP_HDR".into(), "1".into());
-    let (vars, _) = v07_env(root, &cfg, &host)?;
-    assert_eq!(
-        vars.keys().map(String::as_str).collect::<Vec<_>>(),
-        [
-            "LARP_CACHE_DIR",
-            "LARP_DATA_DIR",
-            "LARP_RR_RAW",
-            "LARP_RR_RT_BLEND"
-        ]
-    );
-    cfg.edit_document(|doc| doc.set("graphics", "rr_raw", "off"));
     let (vars, _) = v07_env(root, &cfg, &host)?;
     assert_eq!(
         vars.keys().map(String::as_str).collect::<Vec<_>>(),
