@@ -35,11 +35,18 @@ jobs:
       - name: Keep line endings as they are
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+      - name: Leave clang out, as in 2.0.9
+        run: |
+          # With clang-cl on the path the engine takes the C audio decoder. 2.0.9 has the Rust one.
+          $kept = $env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'clang-cl.exe')) }
+          "PATH=$($kept -join ';')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Build larp.exe
         run: |
           $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 --remap-path-prefix=$env:USERPROFILE\.cargo=cargo --remap-path-prefix=$env:GITHUB_WORKSPACE=."
+          if (Get-Command clang-cl -ErrorAction SilentlyContinue) { throw "clang-cl is still on the path" }
           cargo build --profile dist --locked --target $env:TARGET -p larp
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Select-String -Path target/$env:TARGET/dist/larp.exe -Pattern 'Opus backend selected' -SimpleMatch -Quiet) { throw "built with the C audio decoder, unlike 2.0.9" }
       - uses: actions/upload-artifact@v4
         with:
           name: larp-exe
@@ -81,6 +88,11 @@ jobs:
       - name: Keep line endings as they are
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+      - name: Leave clang out, as in 2.0.9
+        run: |
+          # With clang-cl on the path the engine takes the C audio decoder. 2.0.9 has the Rust one.
+          $kept = $env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'clang-cl.exe')) }
+          "PATH=$($kept -join ';')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Test the ${{ matrix.name }}
         working-directory: ${{ matrix.dir }}
         run: |
