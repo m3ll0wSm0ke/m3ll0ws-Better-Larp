@@ -367,6 +367,20 @@ fn is_game_process(name: &std::ffi::OsStr) -> bool {
 
 /// Build v0.7.0 engine CLI arguments with `--config <root>\lmb.toml` and
 /// `--progress-file <root>\logs\prewarm-progress.json`.
+/// On the native route the runtime loads `mods\ViceHook.dll` itself, after it has checked the converted game's code.
+/// The multiplayer program also puts ViceHook's early loader (`xinput1_4.dll`) beside the game, which Windows loads
+/// first: ViceHook then patches the game before that check and the runtime refuses to start (seen 2026-12-28).
+/// The loader goes only when it is the multiplayer package's own, byte for byte.
+fn drop_early_loader(root: &Path) -> Result<()> {
+    let placed = root.join("xinput1_4.dll");
+    let ours = root.join("multiplayer").join("loader").join("xinput1_4.dll");
+    if placed.is_file() && ours.is_file() && fs::read(&placed)? == fs::read(&ours)? {
+        fs::remove_file(&placed).context("Cannot remove the multiplayer client's early loader")?;
+        launcher_log(root, "native route: ViceHook's early loader left out; the runtime loads mods\\ViceHook.dll");
+    }
+    Ok(())
+}
+
 /// The game the multiplayer session program is told about: the hosted start names it after `run`; the native one
 /// starts the converted game, made from the source folder Native Setup recorded.
 fn game_title(root: &Path, argv: &[String]) -> Result<PathBuf> {
@@ -1938,9 +1952,6 @@ pub(crate) fn play_session(
             use_v07,
             "Multiplayer needs a newer version of m3ll0w's Better Larp"
         );
-        // The multiplayer client patches the game's code from a proxy DLL before the runtime starts; the native runtime
-        // refuses patched code, so the game would not start (seen 2026-12-28).
-        ensure!(!native_route, "Multiplayer does not run on the native route yet");
         let (req, tunnel) = crate::multiplayer::reach(root, req)?;
         _tunnel = tunnel;
         let title = game_title(root, &argv)?;
@@ -1969,8 +1980,6 @@ pub(crate) fn play_session(
     } else if let Some(problem) = crate::multiplayer::recover(root) {
         launcher_log(root, &problem);
         warnings.push(problem);
-    } else if native_route && crate::multiplayer::installed(root) {
-        launcher_log(root, "story play: the multiplayer client is left out on the native route");
     } else if use_v07 && crate::multiplayer::installed(root) {
         // Story play with the one menu: the multiplayer client offline for this game only (VIMP_SOLO). The story
         // starts as before when it cannot be had.
@@ -1987,6 +1996,9 @@ pub(crate) fn play_session(
                 warnings.push(problem);
             }
         }
+    }
+    if native_route {
+        drop_early_loader(root)?;
     }
     let _slot = claim_cache_slot(root, slot)?;
     if !use_v07 && r.legacy {
@@ -2815,6 +2827,21 @@ mod native_tests {
 
     fn found<const N: usize>(vars: &Map<String>, keys: [&str; N]) -> [Option<String>; N] {
         keys.map(|key| vars.get(key).cloned())
+    }
+
+    #[test]
+    fn the_multiplayer_early_loader_goes_on_native_and_a_foreign_xinput_stays() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("multiplayer/loader"))?;
+        fs::write(root.join("multiplayer/loader/xinput1_4.dll"), b"vicehook loader")?;
+        fs::write(root.join("xinput1_4.dll"), b"vicehook loader")?;
+        drop_early_loader(root)?;
+        assert!(!root.join("xinput1_4.dll").exists());
+        fs::write(root.join("xinput1_4.dll"), b"someone else's proxy")?;
+        drop_early_loader(root)?;
+        assert!(root.join("xinput1_4.dll").is_file());
+        Ok(())
     }
 
     #[test]

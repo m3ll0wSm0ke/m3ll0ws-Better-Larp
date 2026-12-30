@@ -1026,15 +1026,21 @@ fn close_game(game: &mut std::process::Child, hwnd: u64) {
     let _ = game.wait();
 }
 
-/// The game's own process (larp.exe), started by the child launcher: the status block is named by its id.
+/// The game's own process, started by the child launcher: the status block is named by its id.
 fn game_pid(root: &Path) -> Option<u32> {
     let mut s = sysinfo::System::new();
     s.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let want = root.join("bin").join("larp.exe");
+    let wanted = game_exes(root);
     s.processes()
         .values()
-        .find(|p| p.exe().is_some_and(|e| e.eq_ignore_ascii_case(&want) || e == want))
+        .find(|p| p.exe().is_some_and(|e| wanted.iter().any(|w| e.eq_ignore_ascii_case(w) || e == w)))
         .map(|p| p.pid().as_u32())
+}
+
+/// Where the game runs from: `bin\larp.exe` on the hosted route, the converted `larp.exe` in the
+/// install's own folder on the native route.
+fn game_exes(root: &Path) -> [PathBuf; 2] {
+    [root.join("bin").join("larp.exe"), root.join("larp.exe")]
 }
 
 trait EqIgnore {
@@ -1229,6 +1235,14 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_game_is_looked_for_in_bin_and_beside_the_launcher_for_the_native_route() {
+        let root = Path::new(r"C:\Games\Better-Larp");
+        let [hosted, native] = game_exes(root);
+        assert_eq!(hosted, root.join("bin").join("larp.exe"));
+        assert_eq!(native, root.join("larp.exe"));
+    }
 
     #[test]
     fn the_frame_log_is_read_back_to_each_frames_end() {

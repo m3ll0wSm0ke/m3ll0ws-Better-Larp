@@ -23899,6 +23899,7 @@ impl Meter {
         crate::list::thin_frame(std::time::Instant::now());
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::drawcount::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -30059,6 +30060,7 @@ impl MeterReport {
         }
         crate::reflex::line();
         crate::cardzones::report();
+        crate::drawcount::report();
         crate::shadow::memory_line();
         crate::descriptor::log_read_record_stats(false);
         crate::draw::pc_pass::log_pc_counts();

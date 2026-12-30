@@ -151,6 +151,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub(crate) mod drawcount;
 mod fillclose;
 mod formatviews;
 mod hags;

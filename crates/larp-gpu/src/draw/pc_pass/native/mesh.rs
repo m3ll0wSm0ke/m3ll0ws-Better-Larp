@@ -284,6 +284,9 @@ impl Run<'_> {
         pass: &Pass<'_>, stats: &mut MeshRunStats, emit: &mut impl FnMut(&mut State, Range<usize>, RunRecords) -> Result<(), PackError>,
     ) -> Result<(), PackError> {
         let Some(mut packet) = self.first.take() else { return Ok(()) };
+        if crate::drawcount::on() {
+            crate::drawcount::run(end - self.start);
+        }
         if !self.words.is_empty() {
             debug_assert_eq!(self.bytes() as usize, (end - self.start) * self.stride as usize);
             packet.pass_block = if self.parts.is_empty() {
@@ -348,8 +351,16 @@ impl State {
         let mut was_legacy = false;
         let mut without_b3 = WithoutB3::default();
         STORES.set(meta.access_summary.writes_uav);
+        let counting = crate::drawcount::on();
+        let batch_from = if counting { crate::drawcount::ticks() } else { 0 };
         let result = (|| {
             for (i, item) in batch.items.iter().enumerate() {
+                if counting {
+                    use crate::drawcount::{C, add, producer_draw};
+                    add(C::draws, 1);
+                    let tables = std::array::from_fn(|t| u64::from(item.tables[t]) | u64::from(item.table_rows[t]) << 32);
+                    producer_draw(std::ptr::from_ref(pipeline) as usize, tables);
+                }
                 let source = Producer { batch, item };
                 source.install(self);
                 let packed = if let Some(reason) = blocked {
@@ -365,6 +376,9 @@ impl State {
                 let packet = match packed {
                     Ok(packet) => packet,
                     Err(why) => {
+                        if counting && run.first.is_some() {
+                            crate::drawcount::add(crate::drawcount::C::end_legacy, 1);
+                        }
                         run.finish(i, self, &mut native, &mut rec, &pass, stats, &mut emit)?;
                         native.tally.fell(why.reason);
                         native.tally.add(Count::LegacyPacks, 1);
@@ -385,6 +399,20 @@ impl State {
                         note(mask);
                     }
                     if mask != 0 && run.first.is_some() {
+                        if counting {
+                            use crate::drawcount::{C, add};
+                            for (bits, c) in [
+                                (LEGACY, C::end_legacy), (UNBATCHABLE, C::end_unbatchable), (BANKS, C::end_bank),
+                                (MATERIAL, C::end_material), (INLINE | INLINE_T0, C::end_inline), (LAYER, C::end_layer),
+                            ] {
+                                if mask & bits != 0 {
+                                    add(c, 1);
+                                }
+                            }
+                            if is_crowded {
+                                add(C::end_crowded, 1);
+                            }
+                        }
                         run.finish(i, self, &mut native, &mut rec, &pass, stats, &mut emit)?;
                     }
                 }
@@ -401,6 +429,9 @@ impl State {
                     }
                 }
                 if legacy || !batchable {
+                    if counting {
+                        crate::drawcount::add(if legacy { crate::drawcount::C::end_legacy } else { crate::drawcount::C::end_unbatchable }, 1);
+                    }
                     if note.is_some() {
                         forced = Some(packet);
                     }
@@ -409,8 +440,17 @@ impl State {
                 was_legacy = legacy;
                 rec.counts[0] += 1;
             }
+            if counting && run.first.is_some() {
+                crate::drawcount::add(crate::drawcount::C::end_batch, 1);
+            }
             run.finish(batch.items.len(), self, &mut native, &mut rec, &pass, stats, &mut emit)
         })();
+        if counting {
+            use crate::drawcount::{C, add};
+            add(C::batches, 1);
+            add(C::ticks_batch, crate::drawcount::ticks().wrapping_sub(batch_from));
+            crate::drawcount::flush();
+        }
         stats.without_b3 = without_b3.runs;
         STORES.set(true);
         point.outcome = Outcome::Nothing;

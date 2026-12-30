@@ -442,6 +442,7 @@ dependencies = [
  "blake3",
  "cc",
  "larp-core",
+ "larp-deflate",
  "larp-formats",
  "larp-ingame-ui",
  "larp-pipeline",

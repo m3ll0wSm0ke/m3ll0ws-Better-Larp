@@ -189,12 +189,30 @@ impl State {
                 scissors(list, rects);
                 viewports(list, views);
             });
+            let send_from = if crate::drawcount::on() { crate::drawcount::ticks() } else { 0 };
             let emitted = run.iter().enumerate().try_for_each(|(nth, item)| unsafe {
+                if send_from != 0 {
+                    use crate::drawcount::{C, add};
+                    match item.indirect_stride() {
+                        Some(_) => add(C::indirect, 1),
+                        None => {
+                            add(C::direct, 1);
+                            add(C::direct_empty, u64::from(item.groups().contains(&0)));
+                        }
+                    }
+                }
                 state.sent.emit_set(list, false, PcRootOrdinal::PassIdBlockCbv.as_u32(), Arg::Cbv, records.at(nth));
+                crate::cardzones::note_draw(list, match item.indirect_stride() {
+                    Some(_) => crate::cardzones::Drawn::Indirect(1, false),
+                    None => crate::cardzones::Drawn::Mesh(item.groups().iter().map(|&g| u64::from(g)).product()),
+                });
                 signatures.dispatch_one(list.list7(), item, rings)?;
                 progress.has_drawn = true;
                 Ok::<_, anyhow::Error>(())
             });
+            if send_from != 0 {
+                crate::drawcount::add(crate::drawcount::C::ticks_send, crate::drawcount::ticks().wrapping_sub(send_from));
+            }
             if is_halved {
                 scissors(list, &state.scissors);
                 viewports(list, &state.viewports);

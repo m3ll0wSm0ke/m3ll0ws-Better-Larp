@@ -8,7 +8,7 @@ use larp_gpu::{dlss, ffx, mfg, nr, sampler, sharpen};
 
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: u32 = 620;
+pub static D3D12SDKVersion: u32 = 621; // the D3D12\D3D12Core.dll the game ships (1.621): the loader wants the same version
 
 #[unsafe(no_mangle)]
 #[used]

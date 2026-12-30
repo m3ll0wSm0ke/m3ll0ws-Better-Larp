@@ -447,6 +447,15 @@ struct Global {
     groups: u8,
 }
 
+/// For `LARP_DRAW_COUNT`: a table's identity per table, the producer's start and rows or else
+/// the table's epoch.
+fn count_tables(producer: Option<&Producer<'_>>, epochs: &[u64; TABLES]) -> [u64; 4] {
+    std::array::from_fn(|t| match producer {
+        Some(p) => u64::from(p.item.tables[t]) | u64::from(p.item.table_rows[t]) << 32,
+        None => epochs.get(t).copied().unwrap_or(0),
+    })
+}
+
 #[repr(C, align(64))]
 struct Point {
     block: Vec<u32>,
@@ -1537,6 +1546,8 @@ impl State {
             link: pass.meta.link_hash,
             routing: pass.meta.routing_digest,
         };
+        let counting = crate::drawcount::on();
+        let point_from = if counting { crate::drawcount::ticks() } else { 0 };
         let (epochs, other, viewed) = self.frozen.as_deref().map_or(([0; TABLES], 0, 0), |frozen| {
             (frozen.table_epochs[ci], frozen.other_epoch[ci], frozen.viewed[ci])
         });
@@ -1645,11 +1656,21 @@ impl State {
                 Count::LooseRoots
             };
             native.tally.add(miss, 1);
+            if counting {
+                use crate::drawcount::{C, add, pipeline_miss};
+                add(C::points_cold, u64::from(matches!(miss, Count::ColdList)));
+                if matches!(miss, Count::ColdList | Count::PipelineKey) {
+                    pipeline_miss(key.pipeline, count_tables(producer.as_ref(), &epochs), link.reads_tables_mask);
+                }
+            }
             native.tally.add(Count::Restages, u64::from(same && !stands));
             point.key = key;
             (point.revision, point.arrivals, point.views) = now;
+            let tables_from = if counting { crate::drawcount::ticks() } else { 0 };
             if partial && stands
-                && self.plan_tables(native, point, rec, pass, dirty).is_ok()
+                && (self.plan_tables(native, point, rec, pass, dirty).is_ok(), counting.then(|| {
+                    crate::drawcount::add(crate::drawcount::C::ticks_plan_tables, crate::drawcount::ticks().wrapping_sub(tables_from));
+                })).0
                 && (!loose || self.plan_loose(point, rec, pass).is_ok())
             {
                 fresh_groups = dirty | (u8::from(loose) << LOOSE);
@@ -1663,7 +1684,11 @@ impl State {
                     native.tally.add(reason, 1);
                 }
                 fresh_groups = u8::MAX;
+                let whole_from = if counting { crate::drawcount::ticks() } else { 0 };
                 planned = self.plan_whole(native, point, rec, pass, producer);
+                if counting {
+                    crate::drawcount::add(crate::drawcount::C::ticks_plan_whole, crate::drawcount::ticks().wrapping_sub(whole_from));
+                }
             }
         }
         native.inline_cards.clear();
@@ -1671,9 +1696,19 @@ impl State {
             native.inline_cards.reserve(pass.meta.plan.inline_sources.len());
             planned = self.inline_rows(rec, pass, &point.heads, &mut point.block, &mut native.inline_cards);
         }
+        let admit_from = if counting { crate::drawcount::ticks() } else { 0 };
         let written = planned
             .and_then(|()| self.admit_native(native, point, rec, pass, fresh_groups))
             .and_then(|()| self.write_native(native, point, rec, pass, !clean, producer.is_some()));
+        if counting {
+            use crate::drawcount::{C, add, packed, ticks};
+            let now = ticks();
+            add(C::ticks_admit_write, now.wrapping_sub(admit_from));
+            add(C::ticks_point, now.wrapping_sub(point_from));
+            add(C::points, 1);
+            add(C::points_clean, u64::from(clean));
+            packed(key.pipeline, count_tables(producer.as_ref(), &epochs));
+        }
         match written {
             Ok(()) => {
                 point.outcome = if producer.is_some() { Outcome::Nothing } else { Outcome::Packet };

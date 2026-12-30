@@ -145,13 +145,27 @@ fn dispatch(queue: &Com<CustomQueue1>, tx: Sender<CustomRequest>, event: usize) 
 
 struct Decoder {
     state: zlib_rs::Inflate,
+    /// libdeflate 1.27, what the hosted route inflates with; None: zlib_rs
+    /// (`LARP_INFLATE=zlib`, or no decompressor could be made).
+    fast: Option<larp_deflate::Decompressor>,
     scratch: Vec<MaybeUninit<u8>>,
+}
+
+/// `LARP_INFLATE=zlib` keeps zlib_rs; anything else (unset by default) uses libdeflate.
+fn libdeflate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(std::env::var("LARP_INFLATE").as_deref().map(str::trim), Ok("zlib" | "zlib_rs" | "0"));
+        tracing::info!(libdeflate = on, "pc dstorage: CPU inflate (LARP_INFLATE)");
+        on
+    })
 }
 
 impl Decoder {
     fn new() -> Self {
         Self {
             state: zlib_rs::Inflate::new(true, 15),
+            fast: if libdeflate_on() { larp_deflate::Decompressor::new() } else { None },
             scratch: Vec::new(),
         }
     }
@@ -182,7 +196,7 @@ impl Decoder {
         let len = r.dst_size as usize;
         if r.flags & DEST_IN_UPLOAD_HEAP == 0 {
             let dest = unsafe { std::slice::from_raw_parts_mut(r.dst.cast(), len) };
-            return inflate_exact(&mut self.state, source, dest);
+            return inflate(&mut self.state, &mut self.fast, source, dest);
         }
         let mut large = Vec::new();
         let scratch = if len <= SCRATCH_LIMIT {
@@ -194,11 +208,27 @@ impl Decoder {
         scratch.try_reserve(len).map_err(|_| OUT_OF_MEMORY)?;
         // SAFETY: `MaybeUninit<u8>` requires no initialization and capacity >= len.
         unsafe { scratch.set_len(len) };
-        inflate_exact(&mut self.state, source, scratch)?;
+        inflate(&mut self.state, &mut self.fast, source, scratch)?;
         unsafe { std::ptr::copy_nonoverlapping(scratch.as_ptr().cast::<u8>(), r.dst, len) };
         #[cfg(test)]
         UPLOAD_COPIES.fetch_add(1, Relaxed);
         Ok(())
+    }
+}
+
+/// Fills `dest` exactly from the zlib stream at the start of `source`.
+fn inflate(
+    state: &mut zlib_rs::Inflate,
+    fast: &mut Option<larp_deflate::Decompressor>,
+    source: &[u8],
+    dest: &mut [MaybeUninit<u8>],
+) -> Result<(), i32> {
+    match fast.as_mut() {
+        Some(d) => match d.zlib_uninit(source, dest) {
+            Ok(n) if n == dest.len() => Ok(()),
+            _ => Err(INVALID_DATA),
+        },
+        None => inflate_exact(state, source, dest),
     }
 }
 
@@ -260,4 +290,26 @@ fn upload_heap_decode_leaves_destination_untouched_on_error() {
         0
     );
     assert_eq!(dst, [0x41; 4096]);
+}
+
+#[test]
+fn libdeflate_and_zlib_rs_agree_on_exact_short_and_long_destinations() {
+    let data = [
+        120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 160,
+        115, 3, 255, 173, 16, 61,
+    ];
+    let mut state = zlib_rs::Inflate::new(true, 15);
+    let mut fast = larp_deflate::Decompressor::new();
+    assert!(fast.is_some());
+    for (src, len) in [(&data[..], 4096), (&data[..], 4095), (&data[..], 4097), (&data[..data.len() - 4], 4096)] {
+        let mut a = vec![MaybeUninit::new(0u8); len];
+        let mut b = vec![MaybeUninit::new(0u8); len];
+        let ra = inflate(&mut state, &mut None, src, &mut a);
+        let rb = inflate(&mut state, &mut fast, src, &mut b);
+        assert_eq!(ra, rb, "len {len} src {}", src.len());
+        if ra.is_ok() {
+            let (a, b): (Vec<u8>, Vec<u8>) = unsafe { (a.iter().map(|x| x.assume_init()).collect(), b.iter().map(|x| x.assume_init()).collect()) };
+            assert_eq!(a, b);
+        }
+    }
 }

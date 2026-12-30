@@ -39,7 +39,7 @@ impl MeshBatchItem {
         self.groups_z_or_ring.into()
     }
 
-    fn indirect_stride(&self) -> Option<u32> {
+    pub(crate) fn indirect_stride(&self) -> Option<u32> {
         match self.kind() {
             1 => Some(SLOT32),
             2 => Some(SLOT16),
@@ -47,7 +47,7 @@ impl MeshBatchItem {
         }
     }
 
-    fn groups(&self) -> [u32; 3] {
+    pub(crate) fn groups(&self) -> [u32; 3] {
         [
             self.arg_offset_or_groups_x,
             self.groups_y_or_stride.into(),

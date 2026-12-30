@@ -9051,6 +9051,7 @@ impl State {
                 _ => None,
             });
         }
+        crate::cardzones::note_draw(list, crate::cardzones::Drawn::Dispatch([x, y, z]));
         if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
             // More than the host runs in one dimension: in parts.
             // SAFETY: an open list with everything set; the parameter
@@ -10036,6 +10037,7 @@ impl State {
                 // SAFETY: an open list with everything set; list7 inherits ID3D12GraphicsCommandList6.
                 #[cfg(test)]
                 note_root_event(|| RootEvent::Mesh);
+                crate::cardzones::note_draw(list, crate::cardzones::Drawn::Mesh(u64::from(x) * u64::from(y) * u64::from(z)));
                 unsafe { list.list7().DispatchMesh(x, y, z) };
             });
             if crate::mini_pix::draws_noted() {
@@ -13615,6 +13617,7 @@ impl State {
                     None
                 };
                 // SAFETY: an open list with everything set.
+                crate::cardzones::note_draw(list, crate::cardzones::Drawn::Direct(u64::from(count) * u64::from(instances)));
                 let draw = || unsafe { list.list().DrawInstanced(count, instances, from, first_instance) };
                 self.run_uber(list, pipeline, false, draw);
                 if let Some(replay) = replay.take() {
@@ -13723,6 +13726,7 @@ impl State {
                 // SAFETY: an open list with `rect_draw_param` bound in the graphics root.
                 unsafe {
                     self.sent.constants(list, false, rect_draw_param, &consts);
+                    crate::cardzones::note_draw(list, crate::cardzones::Drawn::Mesh(u64::from(gx) * u64::from(inst_n)));
                     list.list7().DispatchMesh(gx, inst_n, 1);
                 }
                 rect_off += rect_n;
@@ -14140,6 +14144,7 @@ impl State {
             } else {
                 None
             };
+            crate::cardzones::note_draw(list, crate::cardzones::Drawn::Direct(u64::from(indices) * u64::from(instances)));
             // SAFETY: an open list with everything set.
             self.run_uber(list, pipeline, false, || unsafe {
                 list.list().DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -14739,6 +14744,7 @@ impl State {
         if kind == DISPATCH && let Some(stage) = p.stages.first() {
             self.capture_resolve_camera(list, stage.shader.hash.as_str(), crate::rrhit::ResolveDispatch::Indirect { max, counted: count.is_some() });
         }
+        crate::cardzones::note_draw(list, crate::cardzones::Drawn::Indirect(u64::from(max), counter.is_some()));
         let count_resource = counter.as_ref().map(|(s, _)| &s.buffer);
         let count_offset = counter.as_ref().map_or(0, |(s, at)| s.offset(*at));
         // SAFETY: an open list with everything set; the scratch buffer and
@@ -16971,7 +16977,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     #[used]
-    pub static D3D12SDKVersion: u32 = 620;
+    pub static D3D12SDKVersion: u32 = 621; // the D3D12\D3D12Core.dll the game ships (1.621): the loader wants the same version
 
     #[unsafe(no_mangle)]
     #[used]
