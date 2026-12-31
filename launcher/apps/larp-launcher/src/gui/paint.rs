@@ -514,6 +514,8 @@ impl AppState {
         let slide = self.spring(900, 12., 0., SPRING_PAGE);
         if let Page::Setup(n) = self.page {
             self.setup(&mut p, x + slide, y, n)
+        } else if self.page == Page::NativeSetup {
+            self.paint_native_setup(&mut p, x + slide, y)
         } else {
             self.header(&mut p, x, y);
             match self.page {
@@ -539,7 +541,7 @@ impl AppState {
                 Page::Benchmark => self.benchmark_view(&mut p, x + slide, y),
                 Page::Launching => self.launching_view(&mut p, x, y),
                 Page::Crash => self.crash_view(&mut p, x + slide, y),
-                Page::Setup(_) => {}
+                Page::Setup(_) | Page::NativeSetup => {}
             }
             self.footer(&mut p, x, y);
         }
@@ -1165,21 +1167,18 @@ impl AppState {
             p.hit(id, Part::Toggle, t);
             a.ring(p, id, t, 14.);
         };
-        let (edition, pack) = (self.home_dlc_owned(HOME_DLC_EDITION), self.home_dlc_owned(HOME_DLC_PACK));
-        switch(self, p, HOME_DLC_EDITION, 0, 0, "Extra edition", edition);
-        switch(self, p, HOME_DLC_PACK, 0, 1, "Extra pack", pack);
-        switch(self, p, CONSENT, 1, 0, "Close Steam for me", self.close_steam);
-        switch(self, p, INCLUDE_SAVE, 2, 0, "Include newest save", self.include_save);
+        switch(self, p, CONSENT, 0, 0, "Close Steam for me", self.close_steam);
+        switch(self, p, INCLUDE_SAVE, 1, 0, "Include newest save", self.include_save);
         let bypass = self.cfg.launcher.allow_custom_binary;
-        switch(self, p, ALLOW_CUSTOM_EXE, 3, 0, "Allow custom larp.exe", bypass);
+        switch(self, p, ALLOW_CUSTOM_EXE, 2, 0, "Allow custom larp.exe", bypass);
         if self.steam.len() > 1 {
             let name = format!("Steam account {} of {}", self.account + 1, self.steam.len());
-            self.button(p, ACCOUNT, Rect::new(r.x + 20. + w + 14., r.y + 358., w, 46.), &name, false);
+            self.button(p, ACCOUNT, Rect::new(r.x + 20., r.y + 358., w, 46.), &name, false);
         }
         let ach = &self.achievements.summary;
         let ach = format!("Achievements {} of {}", ach.base_unlocked, ach.base_total);
-        self.button(p, TOOLS_ACHIEVEMENTS, Rect::new(r.x + 20. + 2. * (w + 14.), r.y + 358., w, 46.), &ach, false);
-        let lp = Rect::new(r.x + 20. + 3. * (w + 14.), r.y + 358., w, 46.);
+        self.button(p, TOOLS_ACHIEVEMENTS, Rect::new(r.x + 20. + w + 14., r.y + 358., w, 46.), &ach, false);
+        let lp = Rect::new(r.x + 20. + 2. * (w + 14.), r.y + 358., w, 46.);
         self.large_pages_chip(p, lp);
 
         // The last rows: presets as files, updates, the frame generation unlocker, the last report, an old cache.

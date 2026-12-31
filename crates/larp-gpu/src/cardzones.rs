@@ -199,6 +199,156 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    /// The draws recorded under this mark ([`note_draw`]), for a stretch too slow ([`slow_ms`]).
+    detail: Detail,
+}
+
+/// What was drawn under one mark: told of a stretch over [`slow_ms`].
+#[derive(Default, Clone, Copy, Debug)]
+struct Detail {
+    /// Draws with their sizes known: vertices or indices times instances.
+    direct: u32,
+    direct_largest: u64,
+    direct_total: u64,
+    /// Indirect executions and the commands they may run at most (the card reads the counts).
+    indirect: u32,
+    indirect_max_total: u64,
+    indirect_counted: u32,
+    /// Mesh dispatches with their groups known.
+    mesh: u32,
+    mesh_largest_groups: u64,
+    mesh_total_groups: u64,
+    /// Compute dispatches with their groups known, and the largest one's groups by axis.
+    dispatch: u32,
+    dispatch_largest: [u32; 3],
+    dispatch_total_groups: u64,
+}
+
+/// What a recorded draw was, for [`note_draw`].
+#[derive(Clone, Copy)]
+pub(crate) enum Drawn {
+    /// Vertices or indices times instances.
+    Direct(u64),
+    /// Commands at most, and whether a count buffer limits them.
+    Indirect(u64, bool),
+    /// Thread groups.
+    Mesh(u64),
+    /// A compute dispatch's thread groups by axis.
+    Dispatch([u32; 3]),
+}
+
+/// With the sums on: adds a draw recorded into `list` to its last mark.
+#[inline(always)]
+pub(crate) fn note_draw(list: &HostList, drawn: Drawn) {
+    if !times() {
+        return;
+    }
+    let mut m = list.zones.marks();
+    let Some(last) = m.marks.last_mut() else {
+        return;
+    };
+    last.detail.add(drawn);
+}
+
+impl Detail {
+    fn add(&mut self, drawn: Drawn) {
+        let d = self;
+        match drawn {
+        Drawn::Direct(n) => {
+            d.direct += 1;
+            d.direct_largest = d.direct_largest.max(n);
+            d.direct_total += n;
+        }
+        Drawn::Indirect(n, counted) => {
+            d.indirect += 1;
+            d.indirect_max_total += n;
+            d.indirect_counted += u32::from(counted);
+        }
+        Drawn::Mesh(n) => {
+            d.mesh += 1;
+            d.mesh_largest_groups = d.mesh_largest_groups.max(n);
+            d.mesh_total_groups += n;
+        }
+        Drawn::Dispatch(g) => {
+            let n = g.iter().map(|&v| u64::from(v)).product::<u64>();
+            d.dispatch += 1;
+            if n > d.dispatch_largest.iter().map(|&v| u64::from(v)).product::<u64>() {
+                d.dispatch_largest = g;
+            }
+            d.dispatch_total_groups += n;
+        }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_marks_detail_counts_each_kind_of_draw_and_keeps_the_largest() {
+    let mut d = Detail::default();
+    for drawn in [Drawn::Direct(30), Drawn::Direct(900), Drawn::Indirect(64, true), Drawn::Indirect(1, false), Drawn::Mesh(8), Drawn::Mesh(2)] {
+        d.add(drawn);
+    }
+    assert_eq!((d.direct, d.direct_largest, d.direct_total), (2, 900, 930));
+    assert_eq!((d.indirect, d.indirect_max_total, d.indirect_counted), (2, 65, 1));
+    assert_eq!((d.mesh, d.mesh_largest_groups, d.mesh_total_groups), (2, 8, 10));
+    d.add(Drawn::Dispatch([4, 4, 1]));
+    d.add(Drawn::Dispatch([64, 2, 1]));
+    d.add(Drawn::Dispatch([3, 3, 3]));
+    assert_eq!((d.dispatch, d.dispatch_largest, d.dispatch_total_groups), (3, [64, 2, 1], 16 + 128 + 27));
+}
+
+/// A stretch longer than this is told with what was drawn in it
+/// (`LARP_SLOW_DRAW_MS`, default 100; 0: never). Only with the sums on.
+fn slow_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_SLOW_DRAW_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(100)
+    })
+}
+
+/// Slow stretches told so far: at most [`SLOW_TOLD_MAX`] a run.
+static SLOW_TOLD: AtomicU64 = AtomicU64::new(0);
+const SLOW_TOLD_MAX: u64 = 400;
+
+/// Tells a stretch over [`slow_ms`]: its mark, what was drawn under it, and the marks around it.
+fn tell_slow(queue: usize, marks: &[Mark], t: &[u64], k: usize, ms: f64) {
+    if SLOW_TOLD.fetch_add(1, Ordering::Relaxed) >= SLOW_TOLD_MAX {
+        return;
+    }
+    let mark = &marks[k];
+    let d = mark.detail;
+    let before = k.checked_sub(1).map_or("", |j| marks[j].name.as_ref());
+    let after = marks.get(k + 1).map_or("", |m| m.name.as_ref());
+    tracing::warn!(
+        queue,
+        ms = format_args!("{ms:.1}"),
+        what = %mark.name,
+        phase = mark.scope.unwrap_or(""),
+        at = k,
+        of = marks.len(),
+        list_ms = format_args!("{:.1}", ms_of(queue, t[t.len() - 1].saturating_sub(t[0])).unwrap_or(0.0)),
+        direct = d.direct,
+        direct_largest = d.direct_largest,
+        direct_total = d.direct_total,
+        indirect = d.indirect,
+        indirect_max_total = d.indirect_max_total,
+        indirect_counted = d.indirect_counted,
+        mesh = d.mesh,
+        mesh_largest_groups = d.mesh_largest_groups,
+        mesh_total_groups = d.mesh_total_groups,
+        dispatch = d.dispatch,
+        dispatch_largest = ?d.dispatch_largest,
+        dispatch_total_groups = d.dispatch_total_groups,
+        before,
+        after,
+        "slow draw: one stretch of the card's work took over LARP_SLOW_DRAW_MS"
+    );
+}
+
+/// Ticks of a host queue's clock as ms.
+fn ms_of(queue: usize, ticks: u64) -> Option<f64> {
+    let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0)?;
+    Some(ticks as f64 * 1e3 / hz as f64)
 }
 
 #[derive(Default)]
@@ -291,8 +441,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+    if list.zones.key.load(Ordering::Relaxed) != key
+        && marked(list.list(), &list.zones, key, scope, name())
+    {
+        list.note_recorded_stamps();
     }
 }
 
@@ -309,7 +461,7 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
-) {
+) -> bool {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
@@ -320,18 +472,20 @@ fn marked(
         }
     }
     if !m.on {
-        return;
+        return false;
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
     let at = m.marks.len() as u32;
-    if let Some(stamps) = &m.stamps {
+    let stamped = m.stamps.as_ref().is_some_and(|stamps| {
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-    }
-    m.marks.push(Mark { scope, name });
+        true
+    });
+    m.marks.push(Mark { scope, name, detail: Detail::default() });
+    stamped
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -340,7 +494,7 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    close_on(list.list(), &list.zones);
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
@@ -759,6 +913,19 @@ static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    let slow = slow_ms();
+    if slow != 0 {
+        let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        if let Some(hz) = hz {
+            let bound = hz.saturating_mul(slow) / 1000;
+            for k in 0..marks.len() {
+                let ticks = t[k + 1].saturating_sub(t[k]);
+                if ticks > bound {
+                    tell_slow(queue, marks, t, k, ticks as f64 * 1e3 / hz as f64);
+                }
+            }
+        }
+    }
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {

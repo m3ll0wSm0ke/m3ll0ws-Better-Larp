@@ -38,8 +38,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/replace_build_flags.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        if std::env::var_os("CARGO_FEATURE_RUNTIME_SHADER_COMPILER").is_some() {
+            println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+            println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+        }
         // The settings for the multiplayer mod's menu (`src/menu_api.rs`).
         for name in ["LarpMenuVersion", "LarpMenuClaim", "LarpMenuAsked", "LarpSettingLine", "LarpSettingChange", "LarpNeuralStatus", "LarpOpenAchievements", "LarpMenuHoldInput", "LarpMenuWheel", "LarpPadKind", "LarpPadState", "LarpMenuHoldPadNav"] {
             println!("cargo:rustc-link-arg-bins=/EXPORT:{name}");
@@ -53,8 +55,10 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:xinput1_4.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
-        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        println!("cargo:rustc-link-arg=/DELAYLOAD:d3d12.dll");
+        println!("cargo:rustc-link-arg=delayimp.lib");
+        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:winmm.dll");
+        println!("cargo:rustc-link-arg-cdylib=/DELAYLOAD:xinput1_4.dll");
     }
     replacements();
     source_commit();

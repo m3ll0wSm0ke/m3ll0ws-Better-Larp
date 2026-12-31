@@ -435,6 +435,34 @@ pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     Some(va.cmp(&vb))
 }
 
+/// A stop signal for a running download (Larp More Better 0.9's, for the SM86 frame generation install).
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelToken {
+    pub fn cancel(&self) -> bool {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseHead {
+    pub status: u32,
+    pub content_length: Option<u64>,
+    pub content_range: Option<String>,
+}
+
+/// Receives a response as it arrives. An error from either method stops the transfer.
+pub trait ResponseSink {
+    fn head(&mut self, head: &ResponseHead) -> Result<()>;
+    fn chunk(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
 pub trait HttpClient {
     fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>>;
 
@@ -445,6 +473,25 @@ pub trait HttpClient {
         _headers: &[(&str, &str)],
     ) -> Result<Vec<u8>> {
         self.get_bytes(url, max_bytes)
+    }
+
+    /// The whole response, then handed on in pieces (our transport reads it at once).
+    fn stream(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        headers: &[(&str, &str)],
+        sink: &mut dyn ResponseSink,
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        ensure!(!cancel.is_canceled(), "Download canceled");
+        let bytes = self.get_bytes_with_headers(url, max_bytes, headers)?;
+        sink.head(&ResponseHead {
+            status: 200,
+            content_length: Some(bytes.len() as u64),
+            content_range: None,
+        })?;
+        bytes.chunks(1 << 20).try_for_each(|chunk| sink.chunk(chunk))
     }
 
     fn get_bytes_with_progress(
@@ -1330,16 +1377,98 @@ pub fn run_cli_check(
 }
 
 fn map_idle_error(err: anyhow::Error) -> anyhow::Error {
-    let msg = format!("{err:#}");
-    if msg.contains("game already running") {
+    if err.is::<crate::launch::GameRunning>() {
         anyhow::anyhow!("Close the game before applying the update")
     } else {
         err
     }
 }
 
-/// Refuse to update while `larp.exe` / `larp-znver5.exe` / `larp-alderlake.exe` is running.
+/// A persistent file whose OS lock is held by setup and update jobs.
+pub const NATIVE_SETUP_LOCK: &str = "moonshot-setup.lock";
+
+pub(crate) fn lock_native_setup_for_update(root: &Path) -> Result<fs::File> {
+    lock(root, NATIVE_SETUP_LOCK)
+        .context("Wait for game setup to finish before updating or rolling back")
+}
+
+pub(crate) fn is_hosted_game_exe(name: &std::ffi::OsStr) -> bool {
+    if crate::native_setup::is_package_tool(name) {
+        return false;
+    }
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    name.starts_with("larp")
+        && name.ends_with(".exe")
+        && !name.starts_with("larp-launcher")
+        && !name.starts_with("larp_launcher")
+}
+
+fn is_update_game_exe(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(crate::native_setup::LEGACY.exe) || is_hosted_game_exe(name)
+}
+
+fn ensure_game_process_idle(
+    name: &std::ffi::OsStr,
+    first_arg: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let read_only_query = is_hosted_game_exe(name)
+        && first_arg.is_some_and(|arg| arg == "nv-profile" || arg == "cpu-variant");
+    ensure!(
+        !is_update_game_exe(name) || read_only_query,
+        "Close {} before updating or rolling back",
+        name.to_string_lossy()
+    );
+    Ok(())
+}
+
 pub fn ensure_idle_for_update(root: &Path) -> Result<()> {
+    let setup = lock_native_setup_for_update(root)?;
+    let result = ensure_game_and_setup_marker_idle(root);
+    let _ = setup.unlock();
+    result
+}
+
+pub(crate) fn ensure_no_legacy_setup_marker(root: &Path) -> Result<()> {
+    let path = inside(root, Path::new(NATIVE_SETUP_LOCK))?;
+    match fs::metadata(path) {
+        Ok(metadata) => ensure!(
+            metadata.len() == 0,
+            "Wait for game setup to finish before updating or rolling back"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_game_and_setup_marker_idle(root: &Path) -> Result<()> {
+    ensure_no_legacy_setup_marker(root)?;
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let candidates: Vec<_> = system
+        .processes()
+        .values()
+        .filter(|process| {
+            process.pid().as_u32() != std::process::id() && is_update_game_exe(process.name())
+        })
+        .map(|process| process.pid())
+        .collect();
+    if !candidates.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&candidates),
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+    }
+    for pid in candidates {
+        if let Some(process) = system.process(pid) {
+            ensure_game_process_idle(
+                process.name(),
+                process.cmd().get(1).map(|arg| arg.as_os_str()),
+            )?;
+        }
+    }
     crate::launch::ensure_idle(root).map_err(map_idle_error)
 }
 
@@ -3683,9 +3812,7 @@ mod helper_tests {
 
     #[test]
     fn running_game_error_maps_to_clear_close_the_game_message() {
-        let mapped = map_idle_error(anyhow::anyhow!(
-            "game already running at this installation since 12345"
-        ));
+        let mapped = map_idle_error(crate::launch::GameRunning { since: Some(12345) }.into());
         assert_eq!(
             format!("{mapped:#}"),
             "Close the game before applying the update"

@@ -453,7 +453,8 @@ fn verified(image: &LoadedImage, rva: u32, bytes: &[u8]) -> Result<usize, String
     let address = image.code_address(rva).map_err(|error| error.to_string())?;
     // The stopped, identified title image is mapped at this code address.
     let found = unsafe { std::slice::from_raw_parts(address as *const u8, bytes.len()) };
-    if found != bytes {
+    // A converted (native) image's entry is the converter's: the baked continuation keeps the bytes checked here.
+    if found != bytes && !larp_loader::is_baked_entry(address) {
         return Err(format!("unexpected code at RVA {rva:#x}"));
     }
     Ok(address)

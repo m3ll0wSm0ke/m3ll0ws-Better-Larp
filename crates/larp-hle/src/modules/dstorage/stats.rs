@@ -6,9 +6,8 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing, but for each phase's time while
-//! `LARP_MIP_WAITS=1` measures (`super::loads`).
+//! refusals. A release build keeps
+//! the same calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -17,13 +16,12 @@ pub(super) enum Phase {
     Read,
     Inflate,
     /// BCPack.
+    #[cfg_attr(not(feature = "bcpack"), allow(dead_code))]
     Unpack,
     /// Writing the destination: everything in `into_destination` outside
     /// the decode it runs (page arrays, views, a buffer's copy).
     Write,
-    /// Looking up and reading the decoded-result store, and copying a
-    /// decoded result for it.
-    Store,
+
 }
 
 /// How a request was served.
@@ -33,59 +31,9 @@ pub(super) enum Served {
     Plain,
     /// Inflated and/or unpacked.
     Decoded,
-    /// Its decoded bytes came from the store.
-    Stored,
+    /// Served by a prebaked texture or the native queue.
+    Bridged,
     Failed,
-}
-
-/// Each phase's own time on this thread, that of the phases inside it left out.
-pub(super) mod exclusive {
-    use super::Phase;
-    use std::cell::Cell;
-    use std::time::Instant;
-
-    thread_local! {
-        static OWN: [Cell<u64>; 5] = const { [const { Cell::new(0) }; 5] };
-        /// Nanoseconds of the phases inside the one under way.
-        static INSIDE: Cell<u64> = const { Cell::new(0) };
-    }
-
-    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    pub(super) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-        let outer = INSIDE.replace(0);
-        let began = Instant::now();
-        let out = f();
-        let all = began.elapsed().as_nanos() as u64;
-        let inside = INSIDE.replace(outer + all);
-        OWN.with(|own| own[phase as usize].set(own[phase as usize].get() + all.saturating_sub(inside)));
-        out
-    }
-
-    /// The times since the last call, in the order of [`Phase`].
-    pub(in super::super) fn take() -> [u64; 5] {
-        OWN.with(|own| own.each_ref().map(|c| c.replace(0)))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn a_phase_inside_another_is_not_counted_twice() {
-            let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-            take();
-            timed(Phase::Write, || {
-                nap(5);
-                timed(Phase::Inflate, || nap(30));
-            });
-            timed(Phase::Read, || nap(10));
-            let [read, inflate, unpack, write, store] = take().map(|ns| ns / 1_000_000);
-            assert!((10..25).contains(&read) && (30..50).contains(&inflate), "{read} {inflate}");
-            assert!((5..25).contains(&write), "{write}");
-            assert_eq!((unpack, store), (0, 0));
-            assert_eq!(take(), [0; 5]);
-        }
-    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -108,11 +56,8 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-        if !larp_gpu::mipwait::on() {
-            return f();
-        }
-        super::exclusive::timed(phase, f)
+    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
+        f()
     }
     pub(crate) fn started(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
@@ -128,7 +73,7 @@ mod on {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
+    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
     use super::{Phase, Served};
 
     /// When a request or status entry was submitted.
@@ -141,8 +86,8 @@ mod on {
         }
     }
 
-    const PHASES: usize = 5;
-    /// Plain, decoded, stored (failed requests are counted, not timed).
+    const PHASES: usize = 4;
+    /// Plain, decoded, bridged (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
     /// BCPack (18 + format).
@@ -230,7 +175,7 @@ mod on {
         let served = match served {
             Served::Plain => 0,
             Served::Decoded => 1,
-            Served::Stored => 2,
+            Served::Bridged => 2,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;
@@ -325,7 +270,7 @@ mod on {
             sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
         );
         let mut busy = 0;
-        let served: Vec<String> = ["plain", "decoded", "from the store"]
+        let served: Vec<String> = ["plain", "decoded", "bridged"]
             .iter()
             .enumerate()
             .map(|(s, what)| {
@@ -335,14 +280,13 @@ mod on {
                 busy += ns.iter().sum::<u64>();
                 let per = |p: usize| ns[p] as f64 / 1e6 / n.max(1) as f64;
                 format!(
-                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2} \
+                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2} \
                      ({:.1} s in all)",
                     mb(b),
                     per(0),
                     per(1),
                     per(2),
                     per(3),
-                    per(4),
                     ns.iter().sum::<u64>() as f64 / 1e9
                 )
             })
@@ -361,6 +305,5 @@ mod on {
             take(&DEPTH),
             take(&REFUSED)
         );
-        store::report();
     }
 }

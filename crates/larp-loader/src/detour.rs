@@ -37,7 +37,7 @@ const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
 const JUMP_LEN: usize = JUMP.len() + 8;
 /// The most bytes a detour displaces: a five-byte jump can end inside an
 /// instruction of up to fifteen.
-const MAX_DISPLACED: usize = 19;
+pub const MAX_DISPLACED: usize = 19;
 /// One detour's room in a page: the relay, the copy and the jump back.
 const SLOT: usize = (JUMP_LEN + MAX_DISPLACED + JUMP_LEN).next_multiple_of(16);
 const PAGE: usize = 0x1000;
@@ -66,6 +66,77 @@ pub enum DetourError {
     Protect(usize),
 }
 
+// A direct image supplies the continuation in its validated HAL table.
+// Capture the installer's callback on this thread without touching title code.
+thread_local! {
+    static BAKED: std::cell::Cell<Option<(usize, usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run a single entry installer against an already baked entry.
+///
+/// # Safety
+/// The continuation belongs to this target and has the original ABI.
+pub unsafe fn baked_entry<T>(target: usize, continuation: usize, install: impl FnOnce() -> T) -> (T, usize) {
+    assert_ne!(continuation, 0);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { BAKED.set(None); }
+    }
+    assert!(BAKED.get().is_none());
+    let _reset = Reset;
+    BAKED.set(Some((target, continuation, 0)));
+    let result = install();
+    (result, BAKED.get().unwrap().2)
+}
+
+// Several baked entries at once: (target, continuation, hook given), for an installer that hooks more than one.
+thread_local! {
+    static BAKED_MANY: std::cell::RefCell<Option<Vec<(usize, usize, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run an installer whose hooks all land on already baked entries: each `(target, continuation)` of `entries`
+/// takes the hook the installer gives it, and any other target is refused, so no title code is written. Returns
+/// the installer's result and each `(target, hook)` it gave, in `entries`' order.
+///
+/// # Safety
+/// Each continuation belongs to its target and has the original ABI.
+pub unsafe fn baked_entries<T>(entries: &[(usize, usize)], install: impl FnOnce() -> T) -> (T, Vec<(usize, usize)>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BAKED_MANY.with_borrow_mut(|b| *b = None);
+        }
+    }
+    assert!(BAKED.get().is_none() && BAKED_MANY.with_borrow(Option::is_none));
+    assert!(entries.iter().all(|&(_, continuation)| continuation != 0));
+    let _reset = Reset;
+    BAKED_MANY.with_borrow_mut(|b| *b = Some(entries.iter().map(|&(t, c)| (t, c, 0)).collect()));
+    let result = install();
+    let given = BAKED_MANY.with_borrow(|b| {
+        b.as_ref().map_or_else(Vec::new, |rows| rows.iter().filter(|r| r.2 != 0).map(|r| (r.0, r.2)).collect())
+    });
+    (result, given)
+}
+
+/// Whether `target` is one of the entries a running [`baked_entries`] installer may hook.
+pub fn is_baked_entry(target: usize) -> bool {
+    BAKED_MANY.with_borrow(|b| b.as_ref().is_some_and(|rows| rows.iter().any(|r| r.0 == target)))
+}
+
+/// Under [`baked_entries`]: the continuation for `target`, after taking `hook` for it.
+fn take_baked(target: usize, hook: usize) -> Option<Result<usize, DetourError>> {
+    BAKED_MANY.with_borrow_mut(|b| {
+        let rows = b.as_mut()?;
+        Some(match rows.iter_mut().find(|r| r.0 == target && r.2 == 0) {
+            Some(row) => {
+                row.2 = hook;
+                Ok(row.1)
+            }
+            None => Err(DetourError::OtherCode(target)),
+        })
+    })
+}
+
 /// Puts `hook` in place of the function at `target`, whose first bytes are
 /// `displaced`, and stores in `original` what to call for the function as
 /// it was (same signature), before the first call can reach the hook.
@@ -86,6 +157,18 @@ pub unsafe fn detour(
     hook: usize,
     original: &AtomicUsize,
 ) -> Result<(), DetourError> {
+    if let Some((entry, continuation, installed)) = BAKED.get() {
+        if target != entry || installed != 0 {
+            return Err(DetourError::OtherCode(target));
+        }
+        original.store(continuation, Ordering::Release);
+        BAKED.set(Some((entry, continuation, hook)));
+        return Ok(());
+    }
+    if let Some(taken) = take_baked(target, hook) {
+        original.store(taken?, Ordering::Release);
+        return Ok(());
+    }
     // SAFETY: forwarded from `detour`'s safety contract.
     unsafe { detour_in(&PAGES, target, displaced, rip_relative, hook, original) }
 }
@@ -435,6 +518,30 @@ mod tests {
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
     };
+
+    #[test]
+    fn baked_entries_take_their_hooks_refuse_others_and_write_no_code() {
+        let code = [0xccu8; 32];
+        let (a, b, other) = (code.as_ptr() as usize, code.as_ptr() as usize + 8, code.as_ptr() as usize + 16);
+        let (orig_a, orig_b, orig_other) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let ((ra, rb, rother, seen), given) = unsafe {
+            baked_entries(&[(a, 0x1111), (b, 0x2222)], || {
+                let seen = is_baked_entry(a) && !is_baked_entry(other);
+                (
+                    detour(a, &[0x90; 5], &[], 0xaaaa, &orig_a).is_ok(),
+                    detour(b, &[0x90; 5], &[], 0xbbbb, &orig_b).is_ok(),
+                    detour(other, &[0xcc; 5], &[], 0xcccc, &orig_other).is_err(),
+                    seen,
+                )
+            })
+        };
+        assert!(ra && rb && rother && seen);
+        assert_eq!((orig_a.load(Ordering::Acquire), orig_b.load(Ordering::Acquire)), (0x1111, 0x2222));
+        assert_eq!(orig_other.load(Ordering::Acquire), 0);
+        assert_eq!(given, vec![(a, 0xaaaa), (b, 0xbbbb)]);
+        assert_eq!(code, [0xcc; 32]);
+        assert!(!is_baked_entry(a));
+    }
 
     #[test]
     fn detour_failed_target_protect_leaves_original_and_pages_unchanged() {

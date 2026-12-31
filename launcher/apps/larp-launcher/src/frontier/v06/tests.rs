@@ -179,6 +179,40 @@ fn compare(l: &Legacy, c: &Case) -> Result<()> {
 }
 
 #[test]
+fn startup_movies_never_disable_in_game_video() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let l = legacy::load()?;
+    for (value, intro, bink) in [
+        ("intro", Some("1"), None),
+        ("off", Some("1"), None),
+        ("all", None, None),
+        ("once", None, Some("1")),
+    ] {
+        let mut options = l.plan.shipped.clone();
+        options.insert("movies".into(), value.into());
+        let (env, _) = scoped_env(
+            d.path(),
+            &l,
+            &options,
+            &Map::new(),
+            &Map::new(),
+            &Host::default(),
+        )?;
+        assert_eq!(
+            env.get("LARP_SKIP_INTRO").map(String::as_str),
+            intro,
+            "{value}"
+        );
+        assert_eq!(
+            env.get("LARP_SKIP_BINK").map(String::as_str),
+            bink,
+            "{value}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn frontier_v06_parity() -> Result<()> {
     let l = legacy::load()?;
     let cases: Vec<Case> =
@@ -393,7 +427,7 @@ fn v06_pins_are_version_and_leaf_specific() -> Result<()> {
             assert_eq!(legacy::load_for(tag)?.index.release, legacy::V06);
         }
         for other in [
-            "v0.5.3", "v0.5.1", "v0.60", "v0.9.0", "v0.6.1.0", "v0.6.2.0", "v0.6.3.0",
+            "v0.5.3", "v0.5.1", "v0.60", "v0.10.0", "v0.6.1.0", "v0.6.2.0", "v0.6.3.0",
         ] {
             assert_eq!(legacy::identify(other, leaf, sha), None);
         }
@@ -486,7 +520,13 @@ fn cinematic_to_ps5_resets_interval() -> Result<()> {
 #[test]
 fn runtime_keyset_and_nullable_tune() -> Result<()> {
     let l = legacy::load_for(legacy::V06)?;
-    assert_eq!(l.plan.inherit.len(), 107);
+    assert_eq!(l.plan.inherit.len(), 106);
+    assert!(
+        !l.plan
+            .inherit
+            .iter()
+            .any(|key| { larp_settings::lmb_config::is_retired_ownership_override(key) })
+    );
     assert!(l.plan.inherit.iter().any(|k| k == SHADER_REPLACE));
     assert!(!l.plan.paths.contains_key(SHADER_REPLACE));
     assert_eq!(l.plan.options["shader_replace"][0], "auto");

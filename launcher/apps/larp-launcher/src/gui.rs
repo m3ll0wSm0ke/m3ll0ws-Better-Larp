@@ -7,7 +7,7 @@ use larp_launcher::{
 };
 use larp_settings::{
     legacy,
-    lmb_config::{ADDON_EXTRA_EDITION, ADDON_EXTRA_PACK, LmbConfig},
+    lmb_config::LmbConfig,
 };
 use larp_settings_core::{
     pipeline::EffectivePipeline,
@@ -53,6 +53,10 @@ mod multiplayer;
 mod mod_updates;
 pub(crate) mod characters_view;
 mod mods_view;
+// Larp More Better 0.9's Native Setup page and its worker, drawn with our palette.
+mod native_kit;
+mod native_setup_backend;
+pub(crate) mod native_setup_view;
 mod paint;
 mod options;
 mod rows;
@@ -65,6 +69,10 @@ use achievements_view::AchievementFilter;
 pub(crate) use launching::GameProcess;
 use launching::{Fix, Launch, Outcome};
 use mods_view::ModFilter;
+pub(crate) use native_setup_view::{
+    CapabilityBadge, NATIVE_SETUP_BROWSE_SOURCE, NATIVE_SETUP_MOVE_INSTALL, NativeSetupViewState,
+    SetupUiAction,
+};
 use rows::{Kind, ROWS, Section};
 
 /// The pages the ids from `NAV` open. The top bar shows some of them (`chrome::TOP`), the list in Settings others.
@@ -183,8 +191,6 @@ const PRESET_IMPORT: u32 = 2046;
 const PRESET_EXPORT: u32 = 2047;
 const ALLOW_CUSTOM_EXE: u32 = 2048;
 const CACHE_PORTABLE: u32 = 2049;
-const HOME_DLC_EDITION: u32 = 2050;
-const HOME_DLC_PACK: u32 = 2051;
 const LARGE_PAGES: u32 = 2052;
 const POWER_SETTINGS: u32 = 2054;
 const BEER_RR: u32 = 2055;
@@ -194,6 +200,7 @@ const MFG_INSTALL: u32 = 2058;
 const MFG_REMOVE: u32 = 2059;
 const HEALTH_ROW: u32 = 2060;
 const MFG_DOWNLOAD: u32 = 2080;
+const OPEN_NATIVE_SETUP: u32 = 2083;
 const ACH_ITEM_BASE: u32 = 2100;
 const TOP_PRESETS: u32 = 5300;
 const TOP_SETTINGS: u32 = 5301;
@@ -276,6 +283,8 @@ pub(crate) enum Page {
     Presets,
     Health,
     Look,
+    /// Native Setup: the converted game, its shaders and texture packs (Larp More Better 0.9).
+    NativeSetup,
 }
 impl Page {
     /// Which tab of the top bar is lit.
@@ -328,6 +337,8 @@ pub enum Action {
     PickPresetImport,
     PickCharacter,
     PickMfgUnlocker,
+    PickNativeSource,
+    PickNativeInstall,
     Reveal(PathBuf),
     Open(PathBuf),
     Draft(String),
@@ -398,6 +409,8 @@ enum Job {
     MfgDownloaded(mfg_unlocker::DownloadedUnlocker),
     AchievementsImported(achievements::ImportResult),
     CharacterMade(larp_launcher::characters::Report),
+    /// Native Setup copied the launcher to a new install folder: restart from there.
+    InstallMoved(PathBuf),
 }
 struct Task {
     worker: std::thread::JoinHandle<Result<Job>>,
@@ -529,6 +542,10 @@ pub struct AppState {
     large_pages: large_pages::LargePageStatus,
     large_pages_note: Option<LargePageNotice>,
     probe: Option<std::thread::JoinHandle<Result<HeapReading>>>,
+    native_setup: NativeSetupViewState,
+    native_backend: Option<native_setup_backend::NativeSetupBackend>,
+    native_shader_mode: Option<core::native_setup::ShaderMode>,
+    native_setup_actions: Vec<SetupUiAction>,
     snapshots: Vec<store::SnapshotInfo>,
     save_sources: Vec<saves::SaveSource>,
     backups: Vec<PathBuf>,
@@ -698,15 +715,22 @@ impl AppState {
             None => scenery::slide_files(&root),
         };
         let last_slide = fs::read_to_string(root.join(scenery::LAST)).ok();
+        // A native install not set up yet has no game to verify: Native Setup opens instead of a read-only banner.
+        let native_install = discover::launch_target(&root) == discover::LaunchTarget::NativeDirect;
         #[cfg(windows)]
         let (verified, probe) = match nv_heap::open(&root) {
-            Ok((release, probe)) => (Ok(release), probe),
+            Ok((release, probe)) => (Ok(Some(release)), probe),
+            Err(_) if native_install => (Ok(None), None),
             Err(e) => (Err(e), None),
         };
         #[cfg(not(windows))]
-        let verified = discover::verify(&root);
+        let verified = match discover::verify(&root) {
+            Ok(release) => Ok(Some(release)),
+            Err(_) if native_install => Ok(None),
+            Err(e) => Err(e),
+        };
         let (release, banner) = match verified {
-            Ok(r) => (Some(r), None),
+            Ok(r) => (r, None),
             Err(e) => (None, Some(format!("Read only · {e:#}"))),
         };
         let version = release
@@ -735,6 +759,9 @@ impl AppState {
         let presets = preset_library::discover(&root);
         let cfg = LmbConfig::default();
         let pipeline = frontier::effective_pipeline(&root, &cfg, &hw);
+        let native_setup = NativeSetupViewState::new(Some(root.to_path_buf()));
+        let native_backend =
+            (native_install || discover::has_native_setup_payload(&root)).then(Default::default);
         let mut s = Self {
             local_app_data: if smoke {
                 Some(root.join("fixture-local"))
@@ -825,6 +852,10 @@ impl AppState {
             large_pages: large_pages::detect_status(),
             large_pages_note: None,
             probe: None,
+            native_setup,
+            native_backend,
+            native_shader_mode: None,
+            native_setup_actions: Vec::new(),
             snapshots: vec![],
             save_sources: vec![],
             backups: vec![],
@@ -951,14 +982,25 @@ impl AppState {
                     driver,
                     leaf,
                     target,
-                    value: v,
+                    value: v.configured,
                 })
             }) {
                 Ok(p) => s.probe = Some(p),
                 Err(e) => s.heap_status = format!("Cannot start NVIDIA profile check · {e}"),
             }
         }
-        if !smoke && s.probe.is_none() {
+        if native_install {
+            s.native_setup.texture_packs_total = 0;
+            s.native_setup.shader_baker_available = core::native_setup::has_shader_baker(&s.root);
+            s.native_setup.ready_to_play = s.recorded_setup_is_ready();
+            if s.native_setup.ready_to_play {
+                s.game = core::native_setup::recorded_source(&s.root)
+                    .and_then(|source| discover::resolve_executable(&source));
+            } else {
+                s.goto(Page::NativeSetup);
+            }
+            s.start_native_scan()?;
+        } else if !smoke && s.probe.is_none() {
             s.start_health();
         }
         Ok(s)
@@ -1017,7 +1059,9 @@ impl AppState {
             self.game = Some(exe);
         }
         self.recheck();
-        let setup = self.writable() && (!self.cfg.meta.setup_done || self.game.is_none());
+        let setup = self.writable()
+            && !self.native_install()
+            && (!self.cfg.meta.setup_done || self.game.is_none());
         self.goto(if setup { Page::Setup(1) } else { Page::Home });
     }
 
@@ -1391,6 +1435,27 @@ impl AppState {
     pub fn live(&self) -> bool {
         self.release.is_some()
     }
+    /// The install holds a verified hosted game (the translation route), not a converted one.
+    fn has_hosted_release(&self) -> bool {
+        self.release
+            .as_ref()
+            .is_some_and(|release| release.launch_target() == discover::LaunchTarget::Hosted)
+    }
+    /// After a first Native Setup Larp More Better picks a preset for the PC. Better Larp keeps the
+    /// player's own settings (the ones carried over from their install), so this only marks setup done.
+    fn apply_native_recommendation(&mut self) -> Result<()> {
+        if self.writable() && !self.cfg.meta.setup_done {
+            self.save_now("Setup complete", |c| {
+                c.meta.setup_done = true;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+    /// The install plays the converted game directly (Larp More Better 0.9's native route).
+    fn native_install(&self) -> bool {
+        discover::launch_target(&self.root) == discover::LaunchTarget::NativeDirect
+    }
     fn writable(&self) -> bool {
         self.live() && self.banner.is_none() && !self.game_running && self.launch.is_none()
     }
@@ -1459,7 +1524,7 @@ impl AppState {
             } else {
                 self.note.as_str()
             };
-            store::save_lmb_checked(&self.root, &self.cfg, summary, || {
+            store::save_lmb_checked(&self.root, &self.cfg, summary, None, || {
                 ensure!(
                     file_stamp(&self.root) == self.stamp,
                     "lmb.toml changed outside the launcher"
@@ -1678,7 +1743,6 @@ impl AppState {
         match key {
             "fg_backend" => &["fg"],
             "latency_mode" => &["latency_mode", "frame_warp"],
-            "movies" => &["movies.off"],
             "shader_replace" => &["shader_replace.missing"],
             "tree_tessellation" => &["graphics.tree_tessellation"],
             "rt_gi_ultra" => &["rt_gi_ultra"],
@@ -1705,8 +1769,6 @@ impl AppState {
     fn row_badge(&self, i: usize) -> Option<&'static str> {
         if self.overridden(i) {
             Some("Overridden by [overrides]")
-        } else if ROWS[i].key == "rr_raw" && self.beer_rr_inactive() {
-            Some(beer_rr::INACTIVE)
         } else {
             None
         }
@@ -1733,50 +1795,11 @@ impl AppState {
         }
         Ok(())
     }
-    pub(crate) fn home_dlc_owned(&self, chip: u32) -> bool {
-        let addon = if chip == HOME_DLC_EDITION {
-            ADDON_EXTRA_EDITION
-        } else {
-            ADDON_EXTRA_PACK
-        };
-        frontier::addon_owned(&self.cfg, addon)
-    }
-    fn toggle_home_dlc(&mut self, chip: u32) -> Result<()> {
-        let next = !self.home_dlc_owned(chip);
-        let name = if chip == HOME_DLC_EDITION {
-            "Extra edition"
-        } else {
-            "Extra pack"
-        };
-        let state = if next { "enabled" } else { "disabled" };
-        let overridden = frontier::owned_override(&self.cfg).is_some();
-        let note = if overridden {
-            format!(
-                "{name} DLC {state} · removed the {} override that was blocking your DLC choices",
-                frontier::OWNED_OVERRIDE
-            )
-        } else {
-            format!("{name} DLC {state}")
-        };
-        self.save_now(&note, |c| {
-            frontier::reconcile_addons(c);
-            if chip == HOME_DLC_EDITION {
-                c.addons.extra_edition = next;
-            } else {
-                c.addons.extra_pack = next;
-            }
-            Ok(())
-        })
-    }
-    fn beer_rr_inactive(&self) -> bool {
-        frontier::beer_rr_requested(&self.settings)
-            && !frontier::beer_rr_active(&self.settings, &self.pipeline)
-    }
     fn beer_rr_offered(&self) -> bool {
         frontier::rtx_capable(&self.hw)
     }
     fn enable_beer_rr(&mut self) -> Result<()> {
-        ensure!(self.enabled(rows::index("rr_raw")), "Setting unavailable");
+        ensure!(self.enabled(rows::index("ray_reconstruction")), "Setting unavailable");
         ensure!(
             self.hw.vendor.is_none() || self.beer_rr_offered(),
             beer_rr::NEEDS_RTX
@@ -1801,7 +1824,7 @@ impl AppState {
                 let preset = self.presets[i].clone();
                 self.edit("Better ray tracing off", |cfg| cfg.edit_document(|doc| beer_rr::as_preset(doc, &preset)))
             }
-            None => self.set_row(rows::index("rr_raw"), "off"),
+            None => self.set_row(rows::index("ray_reconstruction"), "off"),
         }
     }
     pub(crate) fn items(&self) -> Vec<Item> {
@@ -1912,14 +1935,8 @@ impl AppState {
     fn set_row(&mut self, i: usize, v: &str) -> Result<()> {
         let row = ROWS[i];
         ensure!(self.enabled(i) && row.accepts(v), "Setting unavailable");
-        if row.key == "rr_raw" && v == "on" {
-            return self.enable_beer_rr();
-        }
         let note = format!("{} · {}", row.title, row.label(v));
         self.edit(&note, |cfg| {
-            if row.grants_addon() {
-                frontier::canonicalize_addons(cfg);
-            }
             row.set(cfg, v)
         })?;
         let caps = frontier::system_caps(&self.root, &self.hw, &self.cfg);
@@ -2049,6 +2066,7 @@ impl AppState {
                 PLAY
             }
             Page::Setup(1) => NEXT,
+            Page::NativeSetup => self.native_setup_initial_focus(),
             Page::Setup(_) => {
                 PRESET
                     + self
@@ -2276,6 +2294,9 @@ impl AppState {
             self.mod_delete_arm = None;
         }
         self.background_jobs();
+        if self.poll_native_setup() {
+            return self.request_play();
+        }
         self.fetch_needed_mfg();
         self.fetch_needed_nr();
         if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
@@ -2478,6 +2499,7 @@ impl AppState {
                     None,
                 )
             }
+            Job::InstallMoved(exe) => return Ok(Action::Restart(exe)),
             Job::Imported(r) => {
                 self.refresh_saves();
                 self.toast(
@@ -2630,7 +2652,7 @@ impl AppState {
         } else {
             Page::Home
         };
-        match launching::outcome(&self.root, code, started, canceled) {
+        match launching::outcome(&self.root, code, started, canceled, self.hw.vendor_name()) {
             Outcome::Success => {
                 self.goto(after);
                 self.toast("Game closed · Settings reloaded".into(), None);
@@ -2655,6 +2677,7 @@ impl AppState {
         self.toast(format!("Play now · Retry in Tools · {e:#}"), None);
     }
     pub fn closing(&mut self) {
+        self.cancel_native_worker();
         self.stop_catalog_carry();
         self.cleanup.cancel();
         self.after = None;
@@ -3042,6 +3065,35 @@ impl AppState {
             }
         }
         Ok(())
+    }
+    /// Play from Home or from Native Setup. A native install plays only once its setup is
+    /// ready; a hosted one asks for the game folder first if it has none.
+    fn request_play(&mut self) -> Result<Action> {
+        if self.native_setup.play_pending || self.launch.is_some() {
+            return Ok(Action::None);
+        }
+        ensure!(self.task.is_none(), "Wait for the current operation");
+        if self.native_install() {
+            if self.native_setup.scanning || !self.native_setup.ready_to_play {
+                self.show_native_setup(false)?;
+                return Ok(Action::None);
+            }
+        } else {
+            ensure!(!self.native_busy(), "Wait for the current operation");
+            if self.game.is_none() && self.writable() {
+                self.goto(Page::Setup(1));
+                return Ok(Action::None);
+            }
+        }
+        if let Some(reason) = &self.banner {
+            bail!("{reason}");
+        }
+        self.commit_edits(false)?;
+        self.flush()?;
+        if self.defer_play_for_shader_bake() {
+            return Ok(Action::None);
+        }
+        Ok(Action::Play)
     }
     pub(crate) fn crash_fixes(&self) -> Vec<Fix> {
         self.crash
@@ -3552,16 +3604,10 @@ impl AppState {
                     .get(c_idx)
                     .context("Conflict no longer present")?
                     .clone();
-                let mut cfg_copy = self.cfg.clone();
-                let note = mods::inventory::resolve_conflict(&root, &conflict, &mut cfg_copy)?;
-                if cfg_copy != self.cfg {
-                    self.save_now(&note, |c| {
-                        *c = cfg_copy;
-                        Ok(())
-                    })?;
-                } else {
-                    self.toast(note, None);
-                }
+                // The click on the fix is the player's yes: a file it deletes is the one it names.
+                let approved = conflict.fix.as_ref().and_then(|fix| fix.deletes(&root));
+                let note = mods::inventory::resolve_conflict(&root, &conflict, approved.as_deref())?;
+                self.toast(note, None);
                 self.refresh_mods();
                 self.recheck();
             }
@@ -3576,7 +3622,13 @@ impl AppState {
                 fs::create_dir_all(&dir)?;
                 return Ok(Action::Open(dir));
             }
+            GAME if self.native_install() => self.show_native_setup(true)?,
             GAME if !self.writable() => bail!("Read only"),
+            OPEN_NATIVE_SETUP => self.show_native_setup(false)?,
+            NATIVE_SETUP_BROWSE_SOURCE..=NATIVE_SETUP_MOVE_INSTALL => {
+                return self.activate_native_setup(id);
+            }
+            BACK if self.page == NativeSetup => self.leave_native_setup()?,
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
             CORE_ISOLATION => return Ok(Action::CoreIsolation),
@@ -3636,14 +3688,8 @@ impl AppState {
                     }
                 } else if id == DONE {
                     self.goto(Home)
-                } else if self.game.is_none() && self.writable() {
-                    self.goto(Setup(1))
-                } else if let Some(reason) = &self.banner {
-                    bail!("{reason}");
                 } else {
-                    self.commit_edits(false)?;
-                    self.flush()?;
-                    return Ok(Action::Play);
+                    return self.request_play();
                 }
             }
             CANCEL => {
@@ -3791,7 +3837,12 @@ impl AppState {
                     .clone();
                 let mut note_override = None;
                 self.save_now(&fix.label, |c| {
-                    note_override = frontier::apply_guardrail_fix_with_root(&root, c, &fix.action)?;
+                    // The click on the fix is the player's yes for a file it deletes.
+                    let approved = match &fix.action {
+                        frontier::GuardrailFixAction::ModConflictFix(f) => f.deletes(&root),
+                        _ => None,
+                    };
+                    note_override = frontier::apply_guardrail_fix_with_root(&root, c, &fix.action, approved.as_deref())?;
                     Ok(())
                 })?;
                 self.refresh_mods();
@@ -3833,9 +3884,6 @@ impl AppState {
                 self.switch_version(entry)?;
             }
             OVERLAY_PAGE => self.goto(Overlay),
-            HOME_DLC_EDITION | HOME_DLC_PACK if self.writable() => {
-                self.toggle_home_dlc(id)?
-            }
             MFG_DOWNLOAD => self.download_mfg_unlocker(Arc::new(updater::WinHttpClient), |net| mfg_unlocker::RELEASE.download(net))?,
             MFG_INSTALL => {
                 ensure!(!self.busy(), "Wait for the current operation");
@@ -4108,13 +4156,14 @@ impl AppState {
         self.mask = self.packet.slot_mask();
     }
     pub fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.native_busy()
     }
     pub fn finishing(&self) -> bool {
         self.busy() || self.carry_job.is_some()
     }
     pub fn polling(&self) -> bool {
         self.busy()
+            || self.native_polling()
             || self.multi.working()
             || self.carry_job.is_some()
             || self.probe.is_some()
@@ -4160,7 +4209,21 @@ impl AppState {
         if let Some(reason) = &self.banner {
             bail!("{reason}")
         }
-        if let Err(e) = launch::preflight(&self.root, &self.hw) {
+        if self.native_install() {
+            // The play process verifies the converted files and prepares the launch.
+            ensure!(
+                self.native_setup.ready_to_play && !self.native_setup.scanning,
+                "Complete Native Setup before playing"
+            );
+            let result = core::native_setup::recorded_source(&self.root)
+                .context("Select the source folder in Native Setup")
+                .and_then(|source| core::native_setup::require_texture_bake(&self.root, &source));
+            if result.is_err() {
+                self.native_setup.ready_to_play = false;
+                self.show_native_setup(false)?;
+            }
+            result?;
+        } else if let Err(e) = launch::preflight(&self.root, &self.hw) {
             let reason = format!("{e:#}");
             if reason.contains("Select target executable") {
                 self.game = None;

@@ -214,6 +214,16 @@ pub unsafe fn selecting(view: View) {
     unsafe { hold(view.mode) };
 }
 
+/// The view mode alone, held as [`selecting`] holds it (Larp More Better's native route, which
+/// knows no camera distances).
+///
+/// # Safety
+/// `mode` is the title's, readable and writable, on the thread that selects the camera.
+pub unsafe fn selecting_mode(mode: *mut u32) {
+    // SAFETY: the caller's.
+    unsafe { hold(mode) };
+}
+
 /// # Safety
 /// As [`selecting`].
 unsafe fn hold(mode: *mut u32) {

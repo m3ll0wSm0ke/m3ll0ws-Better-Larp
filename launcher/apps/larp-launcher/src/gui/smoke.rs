@@ -61,6 +61,7 @@ pub(super) fn fixture(root: &Path, source: Option<&Path>, art: PathBuf) -> Resul
             cpu_variant: "x86-64-v3".into(),
             version_info: None,
             custom_binary_bypass: false,
+            target: discover::LaunchTarget::Hosted,
         });
         app.banner = None;
         app.load_config();
@@ -101,7 +102,7 @@ fn seek(a: &mut AppState, id: u32) -> Result<()> {
     }
     let on = match id {
         _ if (NAV + 1..=NAV + 6).contains(&id) => Page::Graphics,
-        GAME | STEAM | HOME_DLC_EDITION | HOME_DLC_PACK if a.page == Page::Home => Page::Tools,
+        GAME | STEAM if a.page == Page::Home => Page::Tools,
         BEER_RR | PRESET_USE if a.page == Page::Home => Page::Presets,
         _ if (PRESET_LIST..PRESET_LIST + 100).contains(&id) => Page::Presets,
         LOOK_PAGE | RAW_PAGE => Page::Graphics,
@@ -434,9 +435,16 @@ fn smoke(source: &Path, out: &Path) -> Result<String> {
     draw(&mut a, "")?;
     click(&mut a, TOP_ACHIEVEMENTS)?;
     ensure!(a.page == Page::Achievements);
-    a.crash = Some(preflight::decode_crash(0x887A0005_u32 as i32, root));
+    a.crash = Some(preflight::decode_crash(0x887A0005_u32 as i32, root, "nvidia"));
     a.goto(Page::Crash);
     draw(&mut a, "10_crash")?;
+    // Native Setup (Larp More Better 0.9's page) in our frame: the hardware check still running.
+    a.crash = None;
+    a.native_backend = Some(Default::default());
+    a.native_setup.begin_check(super::native_setup_backend::checking_badges());
+    a.goto(Page::NativeSetup);
+    draw(&mut a, "11_native_setup")?;
+    a.goto(Page::Home);
     if dropin {
         discover::verify(root)?;
     }

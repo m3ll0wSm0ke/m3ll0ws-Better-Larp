@@ -75,7 +75,13 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
-pub(crate) fn outcome(root: &Path, code: i32, started: i64, canceled: bool) -> Outcome {
+pub(crate) fn outcome(
+    root: &Path,
+    code: i32,
+    started: i64,
+    canceled: bool,
+    gpu_vendor: &str,
+) -> Outcome {
     if code == 0 {
         return Outcome::Success;
     }
@@ -91,7 +97,7 @@ pub(crate) fn outcome(root: &Path, code: i32, started: i64, canceled: bool) -> O
             && !s["spawn_failed"].as_bool().unwrap_or(false)
     });
     if game_exited {
-        return Outcome::Crash(preflight::decode_crash(code, root));
+        return Outcome::Crash(preflight::decode_crash(code, root, gpu_vendor));
     }
     let reason = fs::read_to_string(root.join("logs/play.log.err"))
         .ok()

@@ -813,13 +813,7 @@ fn dlc_dualsense_vodka_and_hdr_steps() -> Result<()> {
     let mut a = app(d.path())?;
     click(&mut a, NAV + 6)?;
     frame(&mut a)?;
-    for name in ["ultimate_edition", "vice_city_pack"] {
-        show(&mut a, name)?;
-        click(&mut a, row_id(name))?;
-    }
     a.flush()?;
-    let s = saved(&a)?;
-    assert!(s.addons.extra_edition && s.addons.extra_pack);
     click(&mut a, NAV + 3)?;
     frame(&mut a)?;
     show(&mut a, "preset")?;
@@ -1000,7 +994,6 @@ fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     assert_eq!(a.cfg.display.frame_rate, 0);
     frame(&mut a)?;
     click(&mut a, NAV + 1)?;
-    a.typing = Some((key("extra_ids"), "ABCD1234,WXYZ9876".into()));
     frame(&mut a)?;
     click(&mut a, NAV + 0)?;
     frame(&mut a)?;
@@ -1008,7 +1001,6 @@ fn typed_values_commit_on_blur_tab_switch_and_play() -> Result<()> {
     assert_eq!(click(&mut a, PLAY)?, Action::Play);
     let s = saved(&a)?;
     assert_eq!(s.display.frame_rate, 200);
-    assert_eq!(s.addons.extra_ids, vec!["ABCD1234", "WXYZ9876"]);
     Ok(())
 }
 
@@ -2233,7 +2225,7 @@ fn mods_tab_dnd_gamepad_home_pill_and_crash_clean_launch() -> Result<()> {
         d.path().join("logs/session.json"),
         r#"{"mods_active":true,"clean_launch":false,"exit_code":-1073741819}"#,
     )?;
-    a.crash = Some(preflight::decode_crash(0xC0000005u32 as i32, d.path()));
+    a.crash = Some(preflight::decode_crash(0xC0000005u32 as i32, d.path(), "nvidia"));
     a.goto(Page::Crash);
     frame(&mut a)?;
     assert_eq!(a.crash_fixes()[0], Fix::CleanLaunch);
@@ -2826,194 +2818,8 @@ fn task4_sync_interval_hdr_1nit_tonemappers_and_classic_overlay_schema() -> Resu
     Ok(())
 }
 
-fn override_keys_on_disk(a: &AppState) -> Result<Vec<String>> {
-    let text = fs::read_to_string(a.root.join("lmb.toml"))?;
-    Ok(larp_settings_core::toml::LmbDoc::parse(&text)
-        .section("overrides")
-        .map(|(key, _)| key.to_owned())
-        .collect())
-}
-
-fn reopened_at_home(dir: &Path) -> Result<AppState> {
-    let mut a = fixture(dir, None, dir.join("art"))?;
-    a.goto(Page::Home);
-    a.until = 0.;
-    frame(&mut a)?;
-    Ok(a)
-}
-
 #[test]
-fn home_dlc_chip_click_folds_a_blocking_owned_override_into_addons() -> Result<()> {
-    for (key, list, edition_shown, pack_shown, carried) in [
-        (
-            "LARP_OWNED",
-            "9PN4LLBR8RCH, abcd1234",
-            true,
-            false,
-            vec!["ABCD1234"],
-        ),
-        ("larp_owned", "", false, false, vec![]),
-        ("larp_owned", "9PN4LLBR8RCH", true, false, vec![]),
-        ("Larp_Owned", "9PLVSSH8849X", false, true, vec![]),
-        ("LARP_OWNED", "9PLVSSH8849X,NONE", false, true, vec![]),
-    ] {
-        let d = tempfile::tempdir()?;
-        let mut a = app(d.path())?;
-        a.save_now("Stale override", |c| {
-            c.addons.extra_edition = !edition_shown;
-            c.addons.extra_pack = !pack_shown;
-            c.addons.extra_ids = vec!["KEEP5678".into()];
-            c.overrides.insert(key.into(), list.into());
-            c.overrides
-                .insert("LARP_CUSTOM_FLAG".into(), "hello".into());
-            Ok(())
-        })?;
-        assert_eq!(frontier::owned_override(&saved(&a)?), Some(list), "{key}");
-        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG", key]);
-        drop(a);
-        let mut a = reopened_at_home(d.path())?;
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_EDITION),
-            edition_shown,
-            "{list}"
-        );
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_PACK),
-            pack_shown,
-            "{list}"
-        );
-
-        click(&mut a, HOME_DLC_PACK)?;
-        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG"], "{key}");
-        assert!(
-            !fs::read_to_string(a.root.join("lmb.toml"))?
-                .to_ascii_lowercase()
-                .contains("larp_owned"),
-            "{key}"
-        );
-        let disk = saved(&a)?;
-        assert!(frontier::owned_override(&disk).is_none(), "{list}");
-        assert_eq!(disk.overrides["LARP_CUSTOM_FLAG"], "hello");
-        assert_eq!(disk.overrides.len(), 1, "{list}");
-        assert_eq!(disk.addons.extra_edition, edition_shown, "{list}");
-        assert_eq!(disk.addons.extra_pack, !pack_shown, "{list}");
-        let mut extras = vec!["KEEP5678"];
-        extras.extend(&carried);
-        assert_eq!(disk.addons.extra_ids, extras, "{list}");
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_EDITION),
-            edition_shown,
-            "{list}"
-        );
-        assert_eq!(
-            a.home_dlc_owned(HOME_DLC_PACK),
-            !pack_shown,
-            "{list}"
-        );
-        let state = if pack_shown {
-            "disabled"
-        } else {
-            "enabled"
-        };
-        assert_eq!(
-            a.message,
-            format!(
-                "Extra pack DLC {state} · removed the LARP_OWNED override that was blocking your DLC choices"
-            )
-        );
-        let (env, _) = frontier::v07_env(&a.root, &disk, &frontier::Host::default())?;
-        assert!(!env.contains_key("LARP_OWNED"), "{list}");
-
-        frame(&mut a)?;
-        click(&mut a, HOME_DLC_EDITION)?;
-        let disk = saved(&a)?;
-        assert_eq!(disk.addons.extra_edition, !edition_shown, "{list}");
-        assert_eq!(disk.addons.extra_pack, !pack_shown, "{list}");
-        let state = if edition_shown {
-            "disabled"
-        } else {
-            "enabled"
-        };
-        assert_eq!(a.message, format!("Extra edition DLC {state}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn a_built_in_dlc_listed_in_extra_ids_turns_off_from_home_and_pre_launch() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.save_now("Listed DLC", |c| {
-        c.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
-        Ok(())
-    })?;
-    drop(a);
-    let mut a = reopened_at_home(d.path())?;
-    assert!(a.home_dlc_owned(HOME_DLC_PACK) && !a.cfg.addons.extra_pack);
-
-    click(&mut a, HOME_DLC_PACK)?;
-    assert_eq!(a.message, "Extra pack DLC disabled");
-    assert!(!a.home_dlc_owned(HOME_DLC_PACK));
-    let disk = saved(&a)?;
-    assert!(!disk.addons.extra_pack && !disk.addons.extra_edition);
-    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
-    assert_eq!(disk.owned_addon_ids(), ["CUSTOM77"]);
-    assert!(!fs::read_to_string(a.root.join("lmb.toml"))?.contains("9PLVSSH8849X"));
-
-    frame(&mut a)?;
-    click(&mut a, HOME_DLC_PACK)?;
-    assert!(a.home_dlc_owned(HOME_DLC_PACK));
-    let disk = saved(&a)?;
-    assert!(disk.addons.extra_pack);
-    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
-
-    a.save_now("Listed DLC", |c| {
-        c.addons.extra_ids = vec!["custom77, 9pn4llbr8rch".into()];
-        Ok(())
-    })?;
-    drop(a);
-    let mut a = reopened_at_home(d.path())?;
-    assert!(a.home_dlc_owned(HOME_DLC_EDITION) && !a.cfg.addons.extra_edition);
-    click(&mut a, NAV + 6)?;
-    frame(&mut a)?;
-    show(&mut a, "ultimate_edition")?;
-    click(&mut a, row_id("ultimate_edition"))?;
-    a.flush()?;
-    let disk = saved(&a)?;
-    assert!(disk.addons.extra_edition && disk.addons.extra_pack);
-    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
-    show(&mut a, "ultimate_edition")?;
-    click(&mut a, row_id("ultimate_edition"))?;
-    a.flush()?;
-    let disk = saved(&a)?;
-    assert!(!disk.addons.extra_edition && disk.addons.extra_pack);
-    assert_eq!(disk.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
-    assert!(
-        !fs::read_to_string(a.root.join("lmb.toml"))?
-            .to_ascii_uppercase()
-            .contains("9PN4LLBR8RCH")
-    );
-    Ok(())
-}
-
-#[test]
-fn home_dlc_chips_toggle_addons_and_recomplauncher_manifest_is_valid() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let mut a = app(d.path())?;
-    a.goto(Page::Home);
-    frame(&mut a)?;
-
-    assert!(!a.cfg.addons.extra_edition);
-    assert!(!a.cfg.addons.extra_pack);
-    click(&mut a, HOME_DLC_EDITION)?;
-    click(&mut a, HOME_DLC_PACK)?;
-    let disk = saved(&a)?;
-    assert!(disk.addons.extra_edition);
-    assert!(disk.addons.extra_pack);
-    let owned = disk.owned_addon_ids();
-    assert!(owned.contains(&larp_settings::lmb_config::ADDON_EXTRA_EDITION.to_string()));
-    assert!(owned.contains(&larp_settings::lmb_config::ADDON_EXTRA_PACK.to_string()));
-
+fn recomplauncher_manifest_is_valid() -> Result<()> {
     // Verify official recomplauncher.json at workspace root (#148)
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recomplauncher.json");
     let raw = fs::read(&manifest_path).context("recomplauncher.json missing at workspace root")?;

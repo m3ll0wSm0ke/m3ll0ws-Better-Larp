@@ -526,7 +526,6 @@ impl AppState {
         let on = |key: &str| ROWS[rows::index(key)].value(&self.settings);
         match ROWS[i].key {
             "latency_mode" if on("latency_mode") != "off" && on("fg_multiplier") != "off" => Some("On for frame generation"),
-            "ray_reconstruction" if on("rr_raw") == "on" && on("ray_reconstruction") == "on" => Some("On for better ray tracing"),
             _ => None,
         }
     }

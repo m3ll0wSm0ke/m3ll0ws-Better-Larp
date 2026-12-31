@@ -994,6 +994,23 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     a.choose(dir)?;
                 }
             }
+            Action::PickNativeSource => {
+                if let Some(dir) = folder(hwnd, w!("Select source game folder"))
+                    .context("Could not open folder picker")?
+                {
+                    a.choose_native_source(dir)?;
+                }
+            }
+            Action::PickNativeInstall => {
+                if let Some(dir) = folder(hwnd, w!("Select extracted Native installation"))
+                    .context("Could not open folder picker")?
+                {
+                    return Ok(match a.choose_native_install(&dir)? {
+                        Action::None => None,
+                        action => Some(action),
+                    });
+                }
+            }
             Action::PickCache => {
                 if let Some(dir) = folder(hwnd, w!("Select shader cache folder"))
                     .context("Could not open folder picker")?
