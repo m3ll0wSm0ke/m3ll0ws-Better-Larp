@@ -1241,6 +1241,7 @@ extern "system" fn present(
     if crate::flicker::enabled() {
         crate::flicker_indirect::poll_mesh();
     }
+    crate::argswatch::poll();
     if frame == 1 {
         larp_core::large_pages::log_guest_startup();
     }

@@ -946,6 +946,70 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     sends.finish();
 }
 
+/// The pages a batch of the async compute queue names, at its enqueue: its freed pages, and those its
+/// context filled and left since its kick before but still holds, which the lists read as they do on
+/// the graphics queue ([`enqueue_pages`]). Only the freed ones went up here once: CS_Visibility then
+/// read its constants (loop counts) as the page's earlier lifetime had left them, and one thread
+/// group ran for seconds. The context's kept page is on the chain too: [`kicking_async`] sent it up
+/// from its cursor and marked it. The enqueue may run on another thread than the kick, so the mark
+/// tells the pages apart and not a note of the thread.
+///
+/// # Safety
+/// As [`walk_freed`].
+unsafe fn enqueue_async_pages(t: &HeapEvents, image: usize, batch: usize) {
+    let tp = &t.transient;
+    let mut freed = Vec::new();
+    let mut sends = Sends::new(heapfeed::direct_batch_on(), heapfeed::written, heapfeed::written_all);
+    // SAFETY: by the contract.
+    unsafe {
+        walk_freed(t, image, batch, |pool, memory, page| {
+            freed.push(memory);
+            if let Some((from, len)) = released(pool, memory, page) {
+                sends.send(from, len, Event::TransientRelease);
+            }
+        });
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
+            let mark = pool.and_then(|p| p.mark(memory)).map_or(0, |mark| mark.load(Ordering::Acquire));
+            if never_sent(memory, mark, &freed) {
+                heapfeed::async_page(memory, page);
+                sends.send(memory, page, Event::TransientRetired);
+            }
+        });
+    }
+    sends.finish();
+}
+
+/// Whether a page an async batch took has not gone up yet: not freed with the batch, and never kept
+/// at a kick.
+fn never_sent(memory: usize, mark: usize, freed: &[usize]) -> bool {
+    memory != 0 && mark == 0 && !freed.contains(&memory)
+}
+
+/// `LARP_ASYNC_PAGES=0`: async batches send up their freed pages only, as before.
+fn async_pages_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_ASYNC_PAGES").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// At an async kick: the page the context kept at its kick before, if it has left it since and still
+/// holds it, below the cursor it had there (the rest went up then).
+fn async_left(t: &HeapEvents, image: usize, cmdbuf: usize, now: Option<PageState>) {
+    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = match now {
+        Some(now) => last.insert(cmdbuf, (now.memory, now.cursor)).filter(|b| b.0 != now.memory),
+        None => last.remove(&cmdbuf),
+    };
+    drop(last);
+    if let Some((memory, cursor)) = before
+        && cursor > memory
+        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && mark.load(Ordering::Acquire) == cursor
+    {
+        heapfeed::async_page(memory, cursor - memory);
+        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+    }
+}
+
 struct Sends {
     batched: Option<Vec<(usize, usize, Event)>>,
     write: fn(usize, usize, Event),
@@ -1167,7 +1231,8 @@ pub(crate) extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize)
 }
 
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
-/// batch's freed pages are final; then the function.
+/// batch's freed pages are final, and those its context filled and still
+/// holds ([`enqueue_async_pages`]); then the function.
 pub(crate) extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
@@ -1176,7 +1241,13 @@ pub(crate) extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: us
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe {
+            if async_pages_on() {
+                enqueue_async_pages(t, *image, batch);
+            } else {
+                release_freed(t, *image, batch);
+            }
+        }
     }
     original(queue, batch, c)
 }
@@ -1256,6 +1327,9 @@ pub(crate) extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: u
     // SAFETY: the context's page state the title passed, alive for this
     // call and after it (its context's).
     let entry = unsafe { kept(t, *image, cmdbuf) };
+    if async_pages_on() {
+        async_left(t, *image, cmdbuf, entry);
+    }
     let result = original(cmdbuf, token, cctx);
     if let Some(entry) = entry {
         // SAFETY: as above.
@@ -1265,6 +1339,9 @@ pub(crate) extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: u
             heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
+            }
+            if async_pages_on() {
+                LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner).insert(cmdbuf, (now.memory, now.cursor));
             }
             seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }
@@ -2660,6 +2737,20 @@ mod setter_shard_tests {
         let woke = waiter.join().unwrap();
         assert!(woke >= released);
         assert_eq!(setters(a).waiters.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod async_pages_tests {
+    use super::*;
+
+    #[test]
+    fn an_async_batch_sends_the_pages_its_context_filled_and_left() {
+        let (filled, kept, freed) = (0x1_0000, 0x2_0000, 0x3_0000);
+        assert!(never_sent(filled, 0, &[freed]));
+        assert!(!never_sent(kept, kept + 0x4000, &[freed]), "the kick sent it and marked it");
+        assert!(!never_sent(freed, 0, &[freed]), "its release sent it");
+        assert!(!never_sent(0, 0, &[]));
     }
 }
 

@@ -152,6 +152,7 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 pub(crate) mod drawcount;
+mod argswatch;
 mod fillclose;
 mod formatviews;
 mod hags;

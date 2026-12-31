@@ -68,7 +68,7 @@ struct Sum {
 }
 
 struct Pending {
-    fence: crate::queue::Done,
+    fence: crate::host::QueueFence,
     buffer: ID3D12Resource,
     hash: u64,
     kind: u32,
@@ -78,9 +78,23 @@ struct Pending {
     frame: u64,
 }
 
+/// Constants read of a dispatch, still on the card.
+struct Read {
+    fence: crate::host::QueueFence,
+    /// The words the card's copy held, if the constants have one.
+    card: Option<ID3D12Resource>,
+    hash: u64,
+    address: u64,
+    recorded: Option<[u32; 4]>,
+    frame: u64,
+}
+
 #[derive(Default)]
 struct State {
     pending: Vec<Pending>,
+    reads: Vec<Read>,
+    /// Per program: dispatches whose constants were read, those odd, and the largest words.
+    constants: HashMap<u64, (u64, u64, [u32; 4], u64)>,
     sums: HashMap<(u64, u32), Sum>,
     lines: u32,
     since: Option<Instant>,
@@ -155,12 +169,110 @@ pub(crate) fn direct(hash: u64, groups: [u32; 3]) {
     }
 }
 
+/// CS_Visibility: its loops run words 0 (planes) times word 1 (emitters, by 64) of the constants
+/// at dword 96 of its table.
+const VISIBILITY: u64 = 0x369c_be90_6ea7_2764;
+/// Its plane test reads one bit of 32, and more emitters than this were never meant.
+const MOST: [u32; 2] = [32, 4096];
+
+/// The dword of root table 0 at which a watched program's loop counts lie.
+pub(crate) fn constants_at(hash: u64) -> Option<u32> {
+    (hash == VISIBILITY).then_some(96)
+}
+
+fn odd(words: &[u32; 4]) -> bool {
+    words[0] > MOST[0] || words[1] > MOST[1]
+}
+
+/// The pages the async batches sent up last that their contexts still held.
+static ASYNC: Mutex<std::collections::VecDeque<(u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+pub(crate) fn async_page(address: usize, len: usize) {
+    if watched().is_empty() {
+        return;
+    }
+    let mut pages = ASYNC.lock().unwrap_or_else(|e| e.into_inner());
+    if pages.len() == 1024 {
+        pages.pop_front();
+    }
+    pages.push_back((address as u64, (address + len) as u64, crate::frame::current()));
+}
+
+/// Whether the constants lie in a page sent up so within two frames of their dispatch: without that
+/// the card would have read what the page held before.
+fn in_async_page(address: u64, frame: u64) -> bool {
+    let pages = ASYNC.lock().unwrap_or_else(|e| e.into_inner());
+    pages.iter().any(|&(from, to, at)| (from..to).contains(&address) && at.abs_diff(frame) <= 2)
+}
+
+fn title_words(address: u64) -> Option<[u32; 4]> {
+    let mut words = [0u32; 4];
+    crate::safecopy::copy_known(address as *const u8, words.as_mut_ptr().cast(), 16).then_some(words)
+}
+
+/// Before a dispatch of a watched program: its constants as the title has them now, and a copy of
+/// what the card holds.
+pub(crate) fn constants(list: &HostList, hash: u64, address: u64) {
+    let recorded = title_words(address);
+    let card = crate::shadow::peek_existing(address, 16).and_then(|copy| {
+        let readback = crate::host::host()?.read_back_buffer(crate::hostmem::Pool::ReadBack, 16)?;
+        crate::barriers::flush(list);
+        crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+        // SAFETY: the copy holds the 16 bytes at the address, and the list keeps both buffers.
+        unsafe { list.list().CopyBufferRegion(&readback, 0, &copy.buffer, copy.buffer_offset(address), 16) };
+        crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+        crate::barriers::flush(list);
+        list.keep(&copy.buffer);
+        list.keep(&readback);
+        Some(readback)
+    });
+    let frame = crate::frame::current();
+    list.after_signal(move |fence| state().reads.push(Read { fence, card, hash, address, recorded, frame }));
+}
+
+fn poll_constants(s: &mut State) {
+    let mut done = Vec::new();
+    let mut k = 0;
+    while k < s.reads.len() {
+        if s.reads[k].fence.is_complete() { done.push(s.reads.swap_remove(k)) } else { k += 1 }
+    }
+    for read in done {
+        let card = read.card.as_ref().and_then(|buffer| {
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: the fence has passed the copy into this read-back buffer of 16 bytes.
+            unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut ptr)) }.ok()?;
+            let words = (!ptr.is_null()).then(|| unsafe { ptr.cast::<[u32; 4]>().read_unaligned() });
+            unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+            words
+        });
+        let after = title_words(read.address);
+        let all = [read.recorded, card, after];
+        let is_odd = all[..2].iter().flatten().any(odd) || card.is_some() && read.recorded.is_some() && card != read.recorded;
+        let entry = s.constants.entry(read.hash).or_default();
+        entry.0 += 1;
+        entry.1 += u64::from(is_odd);
+        entry.3 += u64::from(in_async_page(read.address, read.frame));
+        for words in all[..2].iter().flatten() {
+            for (most, word) in entry.2.iter_mut().zip(words) { *most = (*most).max(*word) }
+        }
+        if is_odd && s.lines < MOST_LINES {
+            s.lines += 1;
+            tracing::warn!(
+                program = %format_args!("{:016x}", read.hash), title_frame = read.frame, address = %format_args!("{:#x}", read.address),
+                recorded = ?read.recorded, card = ?card, after = ?after,
+                "argument watch: odd constants for a dispatch (LARP_ARGS_WATCH)"
+            );
+        }
+    }
+}
+
 /// Reads what finished, says big records at once and a summary every 5 s.
 pub(crate) fn poll() {
     if watched().is_empty() {
         return;
     }
     let mut s = state();
+    poll_constants(&mut s);
     let mut done = Vec::new();
     s.pending.retain(|p| {
         if !p.fence.is_complete() {
@@ -206,6 +318,12 @@ pub(crate) fn poll() {
         return;
     }
     s.since = Some(now);
+    for (hash, (read, odd, most, async_page)) in s.constants.drain() {
+        tracing::info!(
+            program = %format_args!("{hash:016x}"), read, odd, async_page, most = ?most,
+            "argument watch: constants read in the last 5 s (LARP_ARGS_WATCH)"
+        );
+    }
     let mut sums: Vec<_> = s.sums.drain().collect();
     sums.sort_by_key(|((h, k), _)| (*h, *k));
     for ((hash, kind), sum) in sums {
@@ -226,6 +344,14 @@ mod tests {
         assert_eq!(parse(Some("ed734c953c0eac78, 369cbe906ea72764")), vec![0xed73_4c95_3c0e_ac78, 0x369c_be90_6ea7_2764]);
         assert!(parse(None).is_empty());
         assert!(parse(Some("")).is_empty());
+    }
+
+    #[test]
+    fn constants_past_what_the_loops_can_mean_are_odd() {
+        assert!(!odd(&[6, 200, 65536, 0]));
+        assert!(!odd(&[32, 4096, u32::MAX, 0]));
+        assert!(odd(&[33, 1, 0, 0]));
+        assert!(odd(&[1, 4097, 0, 0]));
     }
 
     #[test]

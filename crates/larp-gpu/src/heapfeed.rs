@@ -2161,7 +2161,14 @@ fn written_behind(ranges: &[(usize, usize, Event)]) -> bool {
 
 fn hand_behind(to: &'static behind::Behind, ranges: &[(usize, usize, Event)], heap: (usize, usize, usize)) {
     let mut plan = Plan::default();
-    with_cards_own_here(|own| direct_plan(ranges, heap, own, &mut plan));
+    with_cards_own_here(|own| {
+        if p3::has_gpu_writes() {
+            let skip = p3::combined_exclusions(heap.0, heap.1, own);
+            direct_plan(ranges, heap, &skip, &mut plan)
+        } else {
+            direct_plan(ranges, heap, own, &mut plan)
+        }
+    });
     for &step in &plan.steps {
         if let Step::Count(at, n) = step {
             count(at, n);
@@ -4620,6 +4627,12 @@ fn direct_plan(ranges: &[(usize, usize, Event)], heap: (usize, usize, usize), ow
         }
     }
     met
+}
+
+/// A page an async batch sends up that its context still holds, for the argument watch's count.
+#[inline]
+pub fn async_page(address: usize, len: usize) {
+    crate::argswatch::async_page(address, len);
 }
 
 /// Snapshot announced bytes now. A concurrent first fill covers earlier writes.

@@ -9052,6 +9052,19 @@ impl State {
             });
         }
         crate::cardzones::note_draw(list, crate::cardzones::Drawn::Dispatch([x, y, z]));
+        if let Some(hash) = p.stages.first().and_then(|s| crate::argswatch::watching(s.shader.hash.as_str())) {
+            crate::argswatch::direct(hash, [x, y, z]);
+            if let Some(dword) = crate::argswatch::constants_at(hash) {
+                let view = self.native_table_view(true, 0, dword).unwrap_or_else(|| match self.roots_ref(true).first() {
+                    Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
+                    _ => None,
+                });
+                match view {
+                    Some(View::Constant(address, _)) => crate::argswatch::constants(list, hash, address),
+                    other => once!(view = ?other, "argument watch: the constants' view is not a constant buffer"),
+                }
+            }
+        }
         if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
             // More than the host runs in one dimension: in parts.
             // SAFETY: an open list with everything set; the parameter
@@ -14704,6 +14717,13 @@ impl State {
                         crate::flicker_indirect::Read { count: counter.is_some(), ..read });
                 }
             }
+        }
+        // Its records as the title made them (a split dispatch's before the split).
+        if let Some(hash) = p.stages.iter().find_map(|s| crate::argswatch::watching(s.shader.hash.as_str())) {
+            crate::argswatch::indirect(
+                list, hash, kind, (&args.buffer, offset), stride, max,
+                counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+            );
         }
         let gather = far_gather_barriers(p, kind == DISPATCH);
         if gather.before {
